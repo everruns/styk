@@ -1,0 +1,11 @@
+---
+okf_version: "0.2"
+---
+
+# Styk Knowledge
+
+* [Update Log](log.md) - Chronological history of changes to this bundle.
+
+# Domains
+
+* [foundations/](foundations/) - Product intent, architecture, and the core model.
