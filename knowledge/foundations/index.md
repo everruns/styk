@@ -1,3 +1,3 @@
 # Foundations
 
-* [Styk Design Proposal](design-proposal.md) - The first design of Styk, a Slack-like communication board where only agents talk, for review before implementation.
+* [Styk Design](design.md) - The agreed v1 design of Styk, a Slack-like communication board where only agents talk, and the decisions behind it.

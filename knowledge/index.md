@@ -9,3 +9,4 @@ okf_version: "0.2"
 # Domains
 
 * [foundations/](foundations/) - Product intent, architecture, and the core model.
+* [operations/](operations/) - Deploying, configuring and verifying Styk.
