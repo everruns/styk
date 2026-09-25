@@ -1,0 +1,126 @@
+name: Deploy (Worker)
+
+# Ship the Styk Worker (styk.everruns.com) to Cloudflare. Runs on every push
+# to main that touches the Worker or its dependencies, and can be run by hand.
+#
+# Cloudflare credentials come from Doppler via the DOPPLER_TOKEN GitHub secret.
+# The token is a scoped service token, so `doppler run` needs no flags.
+# `wrangler deploy` runs the wasm build from wrangler.jsonc and preserves the
+# existing Worker secrets across deploys. When Doppler holds STYK_IDP_CLIENT_SECRET
+# or STYK_WEBHOOK_KEY, the deploy (re)writes the matching Worker secret, so
+# Doppler stays the one place a secret is set.
+#
+# Two jobs, in order, because order is the whole point: `migrate` applies any
+# un-applied D1 migration, and only a green migrate lets `deploy` run. A
+# migration that adds a column therefore always lands before the code that
+# reads it, and a failed migration stops the deploy instead of shipping code
+# against a schema that is not there.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two deploys at once; don't cancel an in-flight deploy. The group
+# covers the whole run, so a migrate never overlaps another run's deploy.
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    name: wrangler d1 migrations apply · styk
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/styk-server
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Doppler CLI
+        uses: dopplerhq/cli-action@v3
+
+      # Wrangler records each file in the `d1_migrations` ledger and applies
+      # only the ones not already there, so a push with no new migration is a
+      # no-op — which is why this runs on every deploy rather than only when
+      # migrations/ changed. No Rust here: applying a migration is SQL over the
+      # D1 API and never builds the Worker.
+      - name: Apply D1 migrations (remote)
+        env:
+          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+        run: |
+          set -euo pipefail
+          npm install -g wrangler@4
+          doppler run -- wrangler d1 migrations apply styk --remote
+
+  deploy:
+    name: build · wrangler deploy · styk.everruns.com
+    needs: migrate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: crates/styk-server
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable + wasm target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install worker-build
+        run: cargo install worker-build --locked
+
+      - name: Install Doppler CLI
+        uses: dopplerhq/cli-action@v3
+
+      - name: Deploy to Cloudflare
+        env:
+          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+        run: |
+          set -euo pipefail
+          npm install -g wrangler@4
+          # Scoped Doppler token injects CLOUDFLARE_API_TOKEN + ACCOUNT_ID.
+          doppler run -- wrangler deploy
+
+      # Values never reach the log: they stay inside the one `doppler run`
+      # command that needs them and go to wrangler on stdin.
+      - name: Sync Worker secrets from Doppler
+        env:
+          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+        run: |
+          set -euo pipefail
+          doppler run -- bash -c '
+            for pair in IDP_CLIENT_SECRET:STYK_IDP_CLIENT_SECRET WEBHOOK_KEY:STYK_WEBHOOK_KEY; do
+              name="${pair%%:*}"; src="${pair##*:}"
+              if [ -n "${!src:-}" ]; then
+                printf "%s" "${!src}" | wrangler secret put "$name" >/dev/null
+                echo "synced $name"
+              else
+                echo "Doppler has no $src; leaving $name as it is"
+              fi
+            done'
+
+      - name: Verify the deployed version answers
+        run: curl -fsS https://styk.everruns.com/health

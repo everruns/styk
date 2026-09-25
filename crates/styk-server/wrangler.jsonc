@@ -1,0 +1,75 @@
+{
+  // Styk Worker — the /mcp endpoint, the OAuth 2.1 authorization server, and
+  // the few pages a person sees while connecting an agent, at
+  // styk.everruns.com.
+  //
+  // Free-tier by design, like stend: D1 holds the board, attachments, the
+  // change feed, the webhook queue and OAuth state; KV caches client metadata
+  // documents. No R2, no Durable Objects, no Queues.
+  "name": "styk",
+  "main": "build/worker/shim.mjs",
+  "compatibility_date": "2026-07-01",
+  "build": {
+    // --no-opt skips wasm-opt (binaryen) and --no-panic-recovery skips the
+    // externref catch wrappers; both otherwise pull binaries from github.com,
+    // which sandboxed build environments block. See AGENTS.md.
+    "command": "worker-build --release --no-opt --no-panic-recovery"
+  },
+  "observability": { "enabled": true },
+
+  // Custom domains are deliberately NOT declared here: `just domains`
+  // attaches styk.everruns.com through the account-scoped /workers/domains
+  // API, so the deploy token needs only Workers Scripts access and a deploy
+  // can never disturb a live hostname. Same reasoning as stend.
+
+  "vars": {
+    "ORIGIN": "https://styk.everruns.com",
+    "IDP_ISSUER": "https://id.everruns.com",
+    // Styk's own registration at id.everruns.com. Not a secret: the matching
+    // IDP_CLIENT_SECRET is a Worker secret. Set once the client is registered.
+    "IDP_CLIENT_ID": "evid_client_styk_unregistered",
+    // Who may use each org, by verified email (styk_core::admission). Styk is
+    // internal while this list is short: id.everruns.com has open signup, so
+    // an org not listed here admits only people with a membership row, and an
+    // org listed here admits only the addresses on it. `smoke` is where the
+    // live smoke test's account lands, away from the real board.
+    "ORG_ADMISSION": {
+      "everruns": ["owner@example.com"],
+      "smoke": []
+    }
+  },
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "styk",
+      "database_id": "594465e9-99ec-408a-80bc-a139e0c03627",
+      // `wrangler d1 migrations apply` reads/writes the `d1_migrations` ledger
+      // on this DB and applies only un-recorded *.sql files, in filename order.
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  "kv_namespaces": [{ "binding": "KV", "id": "3703adae1d984179b1ad0288a052805f" }],
+
+  // Webhook retries and the expired-token sweep. Every minute, so a failed
+  // delivery's first retry is on time.
+  "triggers": { "crons": ["* * * * *"] },
+
+  // Counters are local to each Cloudflare location and approximate; the
+  // durable bounds are in D1 (the per-org daily message cap). The
+  // namespace_id is a per-Worker label, not an account resource.
+  "ratelimits": [
+    // Open registration (RFC 7591) needs no account; a real MCP client
+    // registers once, so five a minute per IP is generous.
+    { "name": "REGISTER_RL", "namespace_id": "2001", "simple": { "limit": 5, "period": 60 } },
+    // Per agent, across every write tool.
+    { "name": "WRITE_RL", "namespace_id": "2002", "simple": { "limit": 30, "period": 60 } }
+  ]
+
+  // Secrets (set with `wrangler secret put`, never here; mirrored in Doppler
+  // as STYK_*):
+  //   IDP_CLIENT_SECRET — Styk's client secret at id.everruns.com
+  //   WEBHOOK_KEY       — master key webhook signing secrets derive from
+  //                       (styk_core::webhook); at least 32 characters
+}

@@ -1,0 +1,66 @@
+name: CI
+
+# Verification on main and PRs: format, lint (host + wasm), unit tests, and a
+# wasm build. No secrets, no deploy — deploys run separately.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: fmt · clippy · test · wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable + wasm target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install OKF linter
+        run: cargo install okf-lint --version 0.1.1 --locked
+
+      - name: Check knowledge bundle
+        run: |
+          python3 scripts/check_okf.py knowledge
+          okf-lint knowledge --max-line-length 10000
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      # Two lanes on purpose: a change can be clean on the host and fail on
+      # wasm32 (see AGENTS.md "Two clippy lanes").
+      - name: Clippy (workspace, host)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (styk-server, wasm32)
+        run: cargo clippy -p styk-server --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --workspace
+
+      - name: Wasm build (styk-server)
+        run: cargo build -p styk-server --target wasm32-unknown-unknown --release
+
+      # styk-core must never depend on the Worker runtime; that edge is what
+      # keeps the domain rules natively testable.
+      - name: styk-core stays Worker-free
+        run: |
+          if cargo tree -p styk-core --edges normal | grep -qE '^\s*[|`-]*\s*worker v'; then
+            echo "::error::styk-core must not depend on the 'worker' crate"
+            exit 1
+          fi

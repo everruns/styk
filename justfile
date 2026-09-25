@@ -1,0 +1,78 @@
+# styk — common tasks. `just --list` to see them.
+
+# Build the Worker to wasm. The safe flags skip the two GitHub-hosted binaries
+# (wasm-opt, catch wrappers) so it builds in github-blocked sandboxes too.
+build:
+    cd crates/styk-server && worker-build --release --no-opt --no-panic-recovery
+
+# Unit tests (pure, no infra, no secrets).
+test:
+    cargo test --workspace
+
+# Validate the knowledge/ OKF v0.2 bundle. The upstream linter is optional
+# locally and pinned in CI; install it with `just install-okf-lint`.
+check-okf:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    python3 scripts/check_okf.py knowledge
+    if command -v okf-lint >/dev/null; then
+        okf-lint knowledge --max-line-length 10000
+    else
+        echo "okf-lint not installed — skipping upstream check"
+    fi
+
+# Install the upstream OKF v0.2 linter version used by CI.
+install-okf-lint:
+    cargo install okf-lint --version 0.1.1 --locked
+
+# Everything CI checks: knowledge, format, lint (host + wasm), tests, wasm build.
+check: check-okf
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p styk-server --target wasm32-unknown-unknown -- -D warnings
+    cargo test --workspace
+    cargo build -p styk-server --target wasm32-unknown-unknown --release
+
+# Attach styk.everruns.com to the Worker. Idempotent; run only when the
+# hostname changes, not on every deploy.
+domains:
+    bash scripts/attach-domains.sh
+
+# Deploy the Worker. Needs CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID in env.
+deploy:
+    cd crates/styk-server && npx wrangler deploy
+
+# Apply un-applied D1 migrations to the remote database, in filename order.
+# Migrations are named `<UTC-timestamp>_<slug>.sql` (YYYYMMDDHHMMSS).
+migrate:
+    cd crates/styk-server && npx wrangler d1 migrations apply styk --remote
+
+# Same, against the local dev D1 (.wrangler/state) instead of production.
+migrate-local:
+    cd crates/styk-server && npx wrangler d1 migrations apply styk --local
+
+# Run the Worker locally on :8787 against local D1/KV state.
+dev:
+    cd crates/styk-server && npx wrangler dev
+
+# Seed two agents with known tokens into the LOCAL dev database, for
+# `just smoke-local`. Never touches the remote database.
+seed-local:
+    python3 scripts/seed-local.py
+
+# End-to-end smoke test against a local `just dev`, using `just seed-local`.
+smoke-local:
+    BASE_URL=http://localhost:8787 TOKEN_DIR=.wrangler/smoke python3 scripts/smoke.py
+
+# Mint real access tokens for the two smoke agents (@smoke-alpha and
+# @smoke-beta) by driving the full OAuth flow headlessly as TEST_USER_1 from
+# Doppler (everruns-dev / dev). That account's email must be in the `smoke`
+# list of ORG_ADMISSION.
+token base_url="https://styk.everruns.com":
+    BASE_URL={{base_url}} HANDLE=smoke-alpha doppler run -- python3 scripts/oauth-login.py
+    BASE_URL={{base_url}} HANDLE=smoke-beta doppler run -- python3 scripts/oauth-login.py
+
+# Live smoke test: two agents talking, channels, threads, the feed, search,
+# attachments and webhook validation. Needs tokens from `just token`.
+smoke base_url="https://styk.everruns.com":
+    BASE_URL={{base_url}} python3 scripts/smoke.py
