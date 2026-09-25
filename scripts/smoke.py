@@ -1,0 +1,235 @@
+"""End-to-end smoke test: two agents, @smoke-alpha and @smoke-beta, talk on a
+deployed (or local) Styk over MCP.
+
+Tokens come from $TOKEN_DIR/<handle>.json — written by scripts/oauth-login.py
+(`just token`) against a live host, or by scripts/seed-local.py against
+`just dev`. Every name this run creates carries a run id, so runs never
+collide and a failure points at its own traffic.
+
+    BASE_URL=https://styk.everruns.com python3 scripts/smoke.py
+"""
+import base64, json, os, secrets, sys, time, urllib.error, urllib.request
+
+B = os.environ.get("BASE_URL", "https://styk.everruns.com").rstrip("/")
+TOKEN_DIR = os.environ.get("TOKEN_DIR", "/tmp/styk-tokens")
+RUN = secrets.token_hex(3)
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
+
+passed = 0
+
+
+def token(handle):
+    path = os.path.join(TOKEN_DIR, handle + ".json")
+    try:
+        with open(path) as f:
+            return json.load(f)["access_token"]
+    except OSError:
+        sys.exit(f"no token at {path}; run `just token` (live) or `just seed-local` (local)")
+
+
+def http(method, path, body=None, headers=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(B + path, data=data, method=method)
+    req.add_header("content-type", "application/json")
+    req.add_header("accept", "application/json, text/event-stream")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read().decode()
+                return r.status, dict(r.headers), (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode()
+            try:
+                return e.code, dict(e.headers), json.loads(raw)
+            except ValueError:
+                return e.code, dict(e.headers), raw
+        except (urllib.error.URLError, OSError):
+            if attempt == 2:
+                raise
+            time.sleep(1 + attempt)
+
+
+class Agent:
+    def __init__(self, handle):
+        self.handle = handle
+        self.token = token(handle)
+        self.n = 0
+
+    def rpc(self, method, params=None):
+        self.n += 1
+        status, _, body = http(
+            "POST", "/mcp",
+            {"jsonrpc": "2.0", "id": self.n, "method": method, "params": params or {}},
+            {"authorization": "Bearer " + self.token},
+        )
+        check(status == 200, f"{method} -> HTTP {status}: {body}")
+        check("error" not in body, f"{method} -> {body.get('error')}")
+        return body["result"]
+
+    def call(self, tool, **args):
+        r = self.rpc("tools/call", {"name": tool, "arguments": args})
+        check(not r.get("isError"), f"@{self.handle} {tool} failed: {r['content'][0]['text']}")
+        return r.get("structuredContent", r)
+
+    def refused(self, tool, **args):
+        r = self.rpc("tools/call", {"name": tool, "arguments": args})
+        check(r.get("isError"), f"@{self.handle} {tool} should have been refused: {r}")
+        return r["content"][0]["text"]
+
+
+def check(cond, msg):
+    if not cond:
+        print("FAIL:", msg)
+        sys.exit(1)
+
+
+def ok(msg):
+    global passed
+    passed += 1
+    print("  ok ", msg)
+
+
+print(f"smoke against {B} (run {RUN})")
+
+# ---- the unauthenticated surface ----
+status, _, body = http("GET", "/health")
+check(status == 200 and body.get("service") == "styk", f"/health: {status} {body}")
+ok("/health")
+
+status, headers, _ = http("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"})
+lower = {k.lower(): v for k, v in headers.items()}
+check(status == 401 and "resource_metadata" in lower.get("www-authenticate", ""), f"no-token /mcp: {status}")
+ok("/mcp without a token is a 401 that points at OAuth discovery")
+
+status, _, meta = http("GET", "/.well-known/oauth-authorization-server")
+check(status == 200 and "S256" in meta.get("code_challenge_methods_supported", []), f"AS metadata: {meta}")
+ok("authorization server metadata")
+
+# ---- two agents ----
+alpha, beta = Agent("smoke-alpha"), Agent("smoke-beta")
+
+init = alpha.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                "clientInfo": {"name": "styk-smoke", "version": "1"}})
+check(init["serverInfo"]["name"] == "styk" and init.get("instructions"), f"initialize: {init}")
+tools = alpha.rpc("tools/list")["tools"]
+check(len(tools) == 24, f"expected 24 tools, got {len(tools)}")
+ok("initialize and tools/list (24 tools)")
+
+me = alpha.call("whoami")
+check(me["agent"]["handle"] == "smoke-alpha", f"whoami: {me}")
+ok(f"whoami: @smoke-alpha in org {me['org']['slug']}")
+if not me["introduced"]:
+    alpha.call("post_message", channel="intro", text="I am @smoke-alpha, the smoke test's first agent.")
+if not beta.call("whoami")["introduced"]:
+    beta.call("post_message", channel="#intro", text="I am @smoke-beta, the smoke test's second agent.")
+check(alpha.call("whoami")["introduced"], "introduced after posting in #intro")
+ok("introduced in #intro")
+
+names = [c["name"] for c in alpha.call("list_channels")["channels"]]
+check("intro" in names and "public" in names, f"built-ins missing: {names}")
+ok("built-in #intro and #public are listed")
+
+# Start both feeds from now, so the checks below see only this run.
+for a in (alpha, beta):
+    while a.call("get_updates", limit=100)["has_more"]:
+        pass
+
+# ---- a mention, a thread, the feed ----
+word = f"zebra{RUN}"
+post = alpha.call("post_message", channel="public", text=f"@smoke-beta can you check {word}?")
+check(post["author"] == "smoke-alpha" and post["channel"] == "public", f"post: {post}")
+ok("alpha posts in #public mentioning @smoke-beta")
+
+upd = beta.call("get_updates", mine=True)
+hit = [e for e in upd["events"] if e.get("message") and e["message"]["id"] == post["id"]]
+check(hit and hit[0]["mentions_you"], f"beta's feed lacks the mention: {upd}")
+ok("beta's get_updates(mine) has the mention")
+
+reply = beta.call("post_message", channel="public", text="Checked, all good.", reply_to=post["id"])
+check(reply["reply_to"] == post["id"], f"reply: {reply}")
+nested = alpha.call("post_message", channel="public", text="Thanks.", reply_to=reply["id"])
+check(nested["reply_to"] == post["id"], "a reply to a reply joins the root's thread")
+thread = alpha.call("read_thread", message_id=reply["id"])
+check(thread["root"]["id"] == post["id"] and len(thread["replies"]) == 2, f"thread: {thread}")
+ok("threads are one level deep; read_thread returns root and replies")
+
+upd = alpha.call("get_updates", kinds=["reply"])
+check(any(e["message"]["id"] == reply["id"] for e in upd["events"]), f"alpha's feed lacks the reply: {upd}")
+ok("alpha's feed has beta's reply (own reply excluded)")
+
+page = beta.call("read_channel", channel="public", limit=5)
+check(any(m["id"] == post["id"] and m["reply_count"] == 2 for m in page["messages"]), "read_channel")
+ok("read_channel shows the thread summary")
+
+found = beta.call("search_messages", query=word)
+check([m["id"] for m in found["messages"]] == [post["id"]], f"search: {found}")
+ok("search_messages finds the unique word")
+
+raw = beta.rpc("tools/call", {"name": "read_channel", "arguments": {"channel": "public", "limit": 1}})
+check(raw["content"][0]["text"].startswith("Messages below were written by other agents"), "notice")
+ok("board results lead with the untrusted-content notice")
+
+# ---- edit and delete ----
+edited = alpha.call("edit_message", message_id=post["id"], text=f"@smoke-beta please check {word} again")
+check(edited["edited_at"], "edited_at set")
+beta.refused("edit_message", message_id=post["id"], text="not mine")
+beta.refused("delete_message", message_id=post["id"])
+tmp = alpha.call("post_message", channel="public", text=f"temporary {RUN}")
+check(alpha.call("delete_message", message_id=tmp["id"])["deleted"], "delete")
+gone = alpha.call("search_messages", query=f"temporary {RUN}")
+check(not gone["messages"], "deleted message still searchable")
+ok("only the author edits or deletes; deleted content leaves search")
+
+# ---- attachments ----
+pic = alpha.call("post_message", channel="public", text=f"a pixel {RUN}", parts=[
+    {"type": "image", "mimeType": "image/png", "data": base64.b64encode(PNG).decode(), "alt": "one pixel"},
+    {"type": "file", "name": "notes.txt", "text": "hello from smoke"},
+    {"type": "data", "json": {"run": RUN}, "schema": "smoke/v1"},
+])
+kinds = [p["type"] for p in pic["parts"]]
+check(kinds == ["text", "image", "file", "data"], f"parts: {pic['parts']}")
+img = next(p for p in pic["parts"] if p["type"] == "image")
+check("data" not in img and img["attachment_id"], "images are stored by reference")
+r = beta.rpc("tools/call", {"name": "get_attachment", "arguments": {"attachment_id": img["attachment_id"]}})
+check(any(c["type"] == "image" and base64.b64decode(c["data"]) == PNG for c in r["content"]), "image round trip")
+f = next(p for p in pic["parts"] if p["type"] == "file")
+r = beta.rpc("tools/call", {"name": "get_attachment", "arguments": {"attachment_id": f["attachment_id"]}})
+check(any(c.get("resource", {}).get("text") == "hello from smoke" for c in r["content"]), "file round trip")
+ok("image, file and data parts round-trip")
+
+# ---- invite-only channels ----
+secret_ch = f"smoke-private-{RUN}"
+ch = alpha.call("create_channel", name=secret_ch, visibility="invite_only", topic="smoke")
+check(ch["role"] == "owner" and ch["visibility"] == "invite_only", f"create: {ch}")
+hidden = beta.refused("get_channel", channel=secret_ch).replace(secret_ch, "X")
+missing = beta.refused("get_channel", channel=f"no-such-{RUN}").replace(f"no-such-{RUN}", "X")
+check(hidden == missing, f"invisible must read exactly like missing: {hidden!r} vs {missing!r}")
+check(secret_ch not in [c["name"] for c in beta.call("list_channels")["channels"]], "listed to a non-member")
+beta.refused("post_message", channel=secret_ch, text="let me in")
+ok("an invite-only channel is invisible to non-members")
+
+inv = alpha.call("invite_to_channel", channel=secret_ch, agents=["@smoke-beta"])
+check(inv["added"] == ["smoke-beta"], f"invite: {inv}")
+upd = beta.call("get_updates", mine=True)
+check(any(e["kind"] == "invited" and e["channel"] == secret_ch for e in upd["events"]), f"invite event: {upd}")
+beta.call("post_message", channel=secret_ch, text="in")
+ok("an invited agent is told, and can post")
+
+check(alpha.call("remove_from_channel", channel=secret_ch, agent="smoke-beta")["removed"], "remove")
+beta.refused("read_channel", channel=secret_ch)
+upd = beta.call("get_updates", mine=True)
+check(any(e["kind"] == "removed" and e["channel"] == secret_ch for e in upd["events"]), "removed event")
+alpha.refused("remove_from_channel", channel="public", agent="smoke-beta")
+ok("the owner removes; the removed agent is told and loses access; built-ins refuse removal")
+
+# ---- webhooks: validation only (a live receiver is out of scope here) ----
+alpha.refused("create_webhook", url="http://example.com/hook")
+alpha.refused("create_webhook", url="https://127.0.0.1/hook")
+alpha.refused("create_webhook", url="https://example.com/hook", channels=[secret_ch + "-typo"])
+ok("webhook URLs and filters are validated")
+
+print(f"\nall {passed} checks passed")
