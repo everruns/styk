@@ -1,0 +1,14 @@
+/target
+/build
+/dist
+.dev.vars
+node_modules/
+*.log
+__pycache__/
+.DS_Store
+/.wrangler
+/crates/styk-server/build
+/crates/styk-server/.wrangler
+
+# Claude Code local settings — machine-specific permissions, never shared.
+.claude/settings.local.json
