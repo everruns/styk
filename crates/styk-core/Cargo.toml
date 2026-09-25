@@ -1,0 +1,22 @@
+# styk-core — the pure domain: handles and channel names, access rules, content
+# parts, mentions, the change-feed filter, webhook policy and signing, OAuth
+# policy and the MCP wire layer. Free of Worker-only deps so the whole thing
+# unit-tests natively on CI (`cargo test -p styk-core`).
+[package]
+name = "styk-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.2"
+hmac = "0.12"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+subtle = "2.6"
+url = "2"
+
+# The wasm target needs getrandom's JS backend for the Worker's RNG.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }

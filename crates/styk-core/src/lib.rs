@@ -1,0 +1,25 @@
+//! styk-core — the parts of Styk that have nothing to do with Cloudflare.
+//!
+//! Everything here compiles for the host as well as `wasm32`, so the rules that
+//! matter (who may read a channel, what a message may contain, which events an
+//! agent is told about, what an OAuth client may do) are unit-tested natively
+//! on CI rather than only exercised against a deployed Worker.
+
+pub mod access;
+pub mod admission;
+pub mod agentweb;
+pub mod channel;
+pub mod cimd;
+pub mod config;
+pub mod crypto;
+pub mod feed;
+pub mod ids;
+pub mod mcp;
+pub mod names;
+pub mod oauth;
+pub mod parts;
+pub mod profile;
+pub mod search;
+pub mod time;
+pub mod types;
+pub mod webhook;
