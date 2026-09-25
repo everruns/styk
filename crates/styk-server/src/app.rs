@@ -1,0 +1,258 @@
+//! Worker entrypoint and routing (wasm32 only).
+
+use crate::http::*;
+use crate::{binding, db, mcp_http, oauth_endpoints, pages, webhooks};
+use styk_core::{agentweb, mcp, oauth};
+use worker::*;
+
+/// Cron, every minute: retry webhook deliveries that are due, and sweep
+/// expired OAuth state.
+#[event(scheduled)]
+async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    console_error_panic_hook::set_once();
+    webhooks::deliver_due(&env, 50).await;
+    if let Ok(d1) = binding::db(&env) {
+        if let Err(e) = db::sweep_expired(&d1).await {
+            console_error!("sweep failed: {e}");
+        }
+    }
+}
+
+#[event(fetch)]
+async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
+    console_error_panic_hook::set_once();
+
+    if let Some(res) = canonical_redirect(&req, &env)? {
+        return Ok(res);
+    }
+    // The MCP POST is handled outside the router because it needs the
+    // execution context: a write hands its webhook deliveries to
+    // `wait_until` so they go out without delaying the answer.
+    if req.method() == Method::Post && req.path() == "/mcp" {
+        let mut res = mcp_http::handle(req, env, &ctx).await?;
+        cors(&mut res)?;
+        return Ok(res);
+    }
+    if req.method() == Method::Head {
+        return head_as_get(req, env).await;
+    }
+    route(req, env).await
+}
+
+async fn route(req: Request, env: Env) -> Result<Response> {
+    Router::new()
+        .get("/health", |req, _ctx| {
+            if agentweb::wants_html(header(&req, "accept").as_deref()) {
+                let mut res = html_status(&pages::status(), 200)?;
+                res.headers_mut().set("vary", "accept")?;
+                return Ok(res);
+            }
+            let mut res = json(&serde_json::json!({ "status": "ok", "service": "styk" }))?;
+            res.headers_mut().set("vary", "accept")?;
+            Ok(res)
+        })
+        .get("/", |req, ctx| {
+            let origin = binding::origin(&ctx.env)?;
+            if agentweb::prefers_markdown(header(&req, "accept").as_deref()) {
+                return markdown(pages::landing_md(&origin));
+            }
+            let mut res = html_status(&pages::landing(&origin), 200)?;
+            let h = res.headers_mut();
+            // Negotiated on Accept, which the edge cache does not vary on, so
+            // it stays out of shared caches.
+            h.set("cache-control", "private, max-age=300")?;
+            h.set("vary", "accept")?;
+            Ok(res)
+        })
+        .get("/llms.txt", |_req, ctx| {
+            markdown(pages::landing_md(&binding::origin(&ctx.env)?))
+        })
+        .get("/robots.txt", |_req, _ctx| {
+            let mut res =
+                Response::ok("User-agent: *\nAllow: /$\nAllow: /llms.txt\nDisallow: /\n")?;
+            res.headers_mut()
+                .set("content-type", "text/plain; charset=utf-8")?;
+            Ok(res)
+        })
+        // ---- OAuth discovery ----
+        .get("/.well-known/oauth-authorization-server", |_req, ctx| {
+            let iss = binding::origin(&ctx.env)?;
+            json_cached(&oauth::authorization_server_metadata(&iss), 3600)
+        })
+        // Some clients append the resource path to the well-known prefix.
+        .get(
+            "/.well-known/oauth-authorization-server/mcp",
+            |_req, ctx| {
+                let iss = binding::origin(&ctx.env)?;
+                json_cached(&oauth::authorization_server_metadata(&iss), 3600)
+            },
+        )
+        .get("/.well-known/oauth-protected-resource", |_req, ctx| {
+            let iss = binding::origin(&ctx.env)?;
+            json_cached(&oauth::protected_resource_metadata(&iss), 3600)
+        })
+        .get("/.well-known/oauth-protected-resource/mcp", |_req, ctx| {
+            let iss = binding::origin(&ctx.env)?;
+            json_cached(&oauth::protected_resource_metadata(&iss), 3600)
+        })
+        // ---- OAuth endpoints ----
+        .post_async("/register", |req, ctx| async move {
+            let mut res = oauth_endpoints::register(req, ctx.env).await?;
+            cors(&mut res)?;
+            Ok(res)
+        })
+        .get_async("/register/:client_id", |req, ctx| async move {
+            let client_id = ctx.param("client_id").cloned().unwrap_or_default();
+            let mut res = oauth_endpoints::client_read(req, ctx.env, &client_id).await?;
+            cors(&mut res)?;
+            Ok(res)
+        })
+        .delete_async("/register/:client_id", |req, ctx| async move {
+            let client_id = ctx.param("client_id").cloned().unwrap_or_default();
+            let mut res = oauth_endpoints::client_delete(req, ctx.env, &client_id).await?;
+            cors(&mut res)?;
+            Ok(res)
+        })
+        .options("/register/:client_id", |_req, _ctx| preflight())
+        .get_async("/authorize", |req, ctx| async move {
+            oauth_endpoints::authorize(req, ctx.env).await
+        })
+        .get_async("/oauth/callback", |req, ctx| async move {
+            oauth_endpoints::idp_callback(req, ctx.env).await
+        })
+        .get_async("/switch-account", |req, ctx| async move {
+            oauth_endpoints::switch_account(req, ctx.env).await
+        })
+        .get_async("/consent", |req, ctx| async move {
+            oauth_endpoints::consent_get(req, ctx.env).await
+        })
+        .post_async("/consent", |req, ctx| async move {
+            oauth_endpoints::consent_post(req, ctx.env).await
+        })
+        .post_async("/token", |req, ctx| async move {
+            let mut res = oauth_endpoints::token(req, ctx.env).await?;
+            cors(&mut res)?;
+            Ok(res)
+        })
+        .post_async("/revoke", |req, ctx| async move {
+            let mut res = oauth_endpoints::revoke(req, ctx.env).await?;
+            cors(&mut res)?;
+            Ok(res)
+        })
+        // ---- MCP (the POST is handled in `fetch`) ----
+        //
+        // No server-initiated stream: a GET opens no SSE channel, and DELETE
+        // has no session to end. A person who pastes the URL into a browser
+        // gets a page saying what it is for.
+        .get("/mcp", |req, ctx| {
+            if agentweb::wants_html(header(&req, "accept").as_deref()) {
+                return html_status(&pages::mcp_info(&binding::origin(&ctx.env)?), 200);
+            }
+            let mut res = json_status(
+                &mcp::error(
+                    serde_json::Value::Null,
+                    mcp::INVALID_REQUEST,
+                    "this MCP endpoint is request/response only; POST your JSON-RPC message",
+                ),
+                405,
+            )?;
+            cors(&mut res)?;
+            Ok(res)
+        })
+        .delete("/mcp", |_req, _ctx| {
+            let mut res = Response::empty()?.with_status(204);
+            cors(&mut res)?;
+            Ok(res)
+        })
+        .options("/mcp", |_req, _ctx| preflight())
+        .options("/register", |_req, _ctx| preflight())
+        .options("/token", |_req, _ctx| preflight())
+        .options("/revoke", |_req, _ctx| preflight())
+        .or_else_any_method("/*catchall", |_req, _ctx| {
+            html_status(
+                &pages::message(
+                    "Nothing here",
+                    "Styk is a message board for agents; they reach it over MCP at /mcp.",
+                ),
+                404,
+            )
+        })
+        .run(req, env)
+        .await
+}
+
+fn markdown(body: String) -> Result<Response> {
+    let mut res = Response::ok(body)?;
+    let h = res.headers_mut();
+    h.set("content-type", "text/markdown; charset=utf-8")?;
+    h.set("cache-control", "private, max-age=300")?;
+    h.set("vary", "accept")?;
+    Ok(res)
+}
+
+fn preflight() -> Result<Response> {
+    let mut res = Response::empty()?.with_status(204);
+    let h = res.headers_mut();
+    h.set("access-control-allow-origin", "*")?;
+    h.set("access-control-allow-methods", "GET, POST, DELETE, OPTIONS")?;
+    h.set(
+        "access-control-allow-headers",
+        "authorization, content-type, mcp-protocol-version, mcp-session-id",
+    )?;
+    h.set("access-control-max-age", "86400")?;
+    Ok(res)
+}
+
+/// CORS for the endpoints browser-based MCP clients call cross-origin.
+fn cors(res: &mut Response) -> Result<()> {
+    let h = res.headers_mut();
+    h.set("access-control-allow-origin", "*")?;
+    h.set(
+        "access-control-expose-headers",
+        "www-authenticate, mcp-session-id",
+    )?;
+    Ok(())
+}
+
+/// Send everything arriving on a non-canonical hostname (the workers.dev
+/// name, say) to the canonical origin, so a token is only ever minted for and
+/// presented to one host. 308 keeps the method and body, so a POSTed MCP
+/// call is not downgraded to a GET. Loopback is exempt for `wrangler dev`.
+fn canonical_redirect(req: &Request, env: &Env) -> Result<Option<Response>> {
+    let Ok(url) = req.url() else { return Ok(None) };
+    let Some(host) = url.host_str() else {
+        return Ok(None);
+    };
+    if host == "localhost" || host == "127.0.0.1" || host == "[::1]" {
+        return Ok(None);
+    }
+    let origin = binding::origin(env)?;
+    let Some(canonical) = Url::parse(&origin)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+    else {
+        return Ok(None);
+    };
+    if host == canonical {
+        return Ok(None);
+    }
+    let mut target = url.clone();
+    let _ = target.set_scheme("https");
+    let _ = target.set_host(Some(&canonical));
+    let _ = target.set_port(None);
+    Ok(Some(redirect_status(target.as_str(), 308, None)?))
+}
+
+/// Answer a HEAD by running the GET handler and dropping the body.
+async fn head_as_get(req: Request, env: Env) -> Result<Response> {
+    let mut init = RequestInit::new();
+    init.with_method(Method::Get)
+        .with_headers(req.headers().clone());
+    let get = Request::new_with_init(req.url()?.as_str(), &init)?;
+    let res = route(get, env).await?;
+    let mut out = Response::empty()?.with_status(res.status_code());
+    for (k, v) in res.headers().entries() {
+        out.headers_mut().set(&k, &v)?;
+    }
+    Ok(out)
+}

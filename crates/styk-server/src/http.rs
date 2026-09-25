@@ -1,0 +1,92 @@
+//! Response helpers (wasm32 / worker).
+
+use worker::*;
+
+pub fn json(v: &serde_json::Value) -> Result<Response> {
+    let mut res = Response::from_json(v)?;
+    res.headers_mut().set("cache-control", "no-store")?;
+    Ok(res)
+}
+
+pub fn json_status(v: &serde_json::Value, status: u16) -> Result<Response> {
+    Ok(json(v)?.with_status(status))
+}
+
+/// Metadata documents are public and cacheable, unlike everything else here.
+pub fn json_cached(v: &serde_json::Value, seconds: u64) -> Result<Response> {
+    let mut res = Response::from_json(v)?;
+    let headers = res.headers_mut();
+    headers.set("cache-control", &format!("public, max-age={seconds}"))?;
+    headers.set("access-control-allow-origin", "*")?;
+    Ok(res)
+}
+
+/// Content Security Policy for every page Styk renders itself: the landing
+/// page, the consent screen, error pages. Nothing frames them (a page that
+/// framed the consent screen and drew its own chrome around it would be a
+/// phishing kit on the right domain), and they load nothing from anywhere
+/// else. No `form-action`: the consent form's answer is a redirect to the MCP
+/// client, and browsers apply `form-action` to where a submission redirects.
+pub const PAGE_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; \
+     frame-ancestors 'none'; base-uri 'none'";
+
+pub fn html_status(body: &str, status: u16) -> Result<Response> {
+    let mut res = Response::from_html(body)?.with_status(status);
+    let h = res.headers_mut();
+    h.set("cache-control", "no-store")?;
+    h.set("content-security-policy", PAGE_CSP)?;
+    h.set("referrer-policy", "no-referrer")?;
+    Ok(res)
+}
+
+pub fn oauth_error(error: &str, description: &str, status: u16) -> Result<Response> {
+    json_status(
+        &serde_json::json!({ "error": error, "error_description": description }),
+        status,
+    )
+}
+
+pub fn redirect(location: &str) -> Result<Response> {
+    redirect_status(location, 302, None)
+}
+
+pub fn redirect_status(location: &str, status: u16, set_cookie: Option<&str>) -> Result<Response> {
+    let mut res = Response::empty()?.with_status(status);
+    let headers = res.headers_mut();
+    headers.set("location", location)?;
+    headers.set("cache-control", "no-store")?;
+    if let Some(c) = set_cookie {
+        headers.set("set-cookie", c)?;
+    }
+    Ok(res)
+}
+
+/// Redirect back to an already-validated redirect_uri carrying an OAuth error.
+pub fn redirect_oauth_error(
+    redirect_uri: &str,
+    error: &str,
+    description: &str,
+    state: Option<&str>,
+) -> Result<Response> {
+    let mut url = Url::parse(redirect_uri).map_err(|e| Error::RustError(e.to_string()))?;
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("error", error);
+        q.append_pair("error_description", description);
+        if let Some(s) = state {
+            q.append_pair("state", s);
+        }
+    }
+    redirect(url.as_str())
+}
+
+pub fn header(req: &Request, name: &str) -> Option<String> {
+    req.headers().get(name).ok().flatten()
+}
+
+pub fn query_param(req: &Request, key: &str) -> Option<String> {
+    let url = req.url().ok()?;
+    url.query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}

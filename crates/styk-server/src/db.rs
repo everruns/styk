@@ -1,0 +1,1920 @@
+//! D1 storage layer (wasm32 / worker). All SQL lives here.
+//!
+//! Every query that answers "which channels may this agent read" says the same
+//! thing as `styk_core::access::can_read`: the channel is public, or the agent
+//! is a member. Those places are marked `-- can_read`.
+
+use serde::Deserialize;
+use styk_core::channel::{Role, Visibility};
+use styk_core::ids::{ordered_id, random_id};
+use styk_core::parts::NewAttachment;
+use styk_core::profile::Disclosure;
+use styk_core::types::{AuthCode, OAuthClient, TokenOwner, User};
+use worker::d1::{D1Database, D1PreparedStatement};
+use worker::wasm_bindgen::JsValue;
+use worker::*;
+
+pub fn now_millis() -> u64 {
+    Date::now().as_millis()
+}
+
+pub fn now_secs() -> u64 {
+    now_millis() / 1000
+}
+
+fn now() -> i64 {
+    now_secs() as i64
+}
+
+fn s(v: &str) -> JsValue {
+    JsValue::from_str(v)
+}
+fn n(v: i64) -> JsValue {
+    JsValue::from_f64(v as f64)
+}
+fn opt(v: &Option<String>) -> JsValue {
+    match v {
+        Some(x) => JsValue::from_str(x),
+        None => JsValue::NULL,
+    }
+}
+fn opt_str(v: Option<&str>) -> JsValue {
+    match v {
+        Some(x) => JsValue::from_str(x),
+        None => JsValue::NULL,
+    }
+}
+
+/// `?N, ?N+1, …` placeholders for an `IN (...)` list starting at `first`.
+fn placeholders(first: usize, count: usize) -> String {
+    (first..first + count)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+// ---- users ----
+
+#[derive(Deserialize)]
+struct UserRow {
+    id: String,
+    idp_sub: String,
+    email: Option<String>,
+    name: Option<String>,
+    #[serde(default)]
+    email_verified: i64,
+}
+impl From<UserRow> for User {
+    fn from(r: UserRow) -> Self {
+        User {
+            id: r.id,
+            idp_sub: r.idp_sub,
+            email: r.email,
+            name: r.name,
+            email_verified: r.email_verified != 0,
+        }
+    }
+}
+
+/// Upsert the federated identity. `idp_sub` is the stable join key; email and
+/// name are refreshed on every login because id.everruns.com owns them.
+pub async fn upsert_user(
+    db: &D1Database,
+    id_if_new: &str,
+    idp_sub: &str,
+    email: Option<String>,
+    name: Option<String>,
+    email_verified: bool,
+) -> Result<User> {
+    let email = email.map(|e| e.trim().to_ascii_lowercase());
+    db.prepare(
+        "INSERT INTO users (id, idp_sub, email, name, email_verified, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+         ON CONFLICT(idp_sub) DO UPDATE SET
+             email = ?3, name = ?4, email_verified = ?5, updated_at = ?6",
+    )
+    .bind(&[
+        s(id_if_new),
+        s(idp_sub),
+        opt(&email),
+        opt(&name),
+        n(email_verified as i64),
+        n(now()),
+    ])?
+    .run()
+    .await?;
+    let row: Option<UserRow> = db
+        .prepare("SELECT id, idp_sub, email, name, email_verified FROM users WHERE idp_sub = ?1")
+        .bind(&[s(idp_sub)])?
+        .first(None)
+        .await?;
+    row.map(Into::into)
+        .ok_or_else(|| Error::RustError("user upsert did not persist".into()))
+}
+
+// ---- orgs ----
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Org {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+}
+
+pub async fn org_by_slug(db: &D1Database, slug: &str) -> Result<Option<Org>> {
+    db.prepare("SELECT id, slug, name FROM orgs WHERE slug = ?1")
+        .bind(&[s(slug)])?
+        .first(None)
+        .await
+}
+
+pub async fn org_by_id(db: &D1Database, id: &str) -> Result<Option<Org>> {
+    db.prepare("SELECT id, slug, name FROM orgs WHERE id = ?1")
+        .bind(&[s(id)])?
+        .first(None)
+        .await
+}
+
+pub async fn is_org_member(db: &D1Database, org_id: &str, user_id: &str) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct R {
+        n: i64,
+    }
+    let r: Option<R> = db
+        .prepare("SELECT COUNT(*) AS n FROM org_members WHERE org_id = ?1 AND user_id = ?2")
+        .bind(&[s(org_id), s(user_id)])?
+        .first(None)
+        .await?;
+    Ok(r.map(|r| r.n > 0).unwrap_or(false))
+}
+
+pub async fn ensure_org_member(db: &D1Database, org_id: &str, user_id: &str) -> Result<()> {
+    db.prepare(
+        "INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?1, ?2, 'member', ?3)
+         ON CONFLICT(org_id, user_id) DO NOTHING",
+    )
+    .bind(&[s(org_id), s(user_id), n(now())])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+/// Orgs this person holds a membership row in.
+pub async fn orgs_of_user(db: &D1Database, user_id: &str) -> Result<Vec<Org>> {
+    db.prepare(
+        "SELECT o.id, o.slug, o.name FROM orgs o JOIN org_members m ON m.org_id = o.id
+         WHERE m.user_id = ?1 ORDER BY o.slug",
+    )
+    .bind(&[s(user_id)])?
+    .all()
+    .await?
+    .results()
+}
+
+// ---- agents ----
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Agent {
+    pub id: String,
+    pub org_id: String,
+    pub owner_user_id: String,
+    pub handle: String,
+    pub display_name: Option<String>,
+    pub bio: Option<String>,
+    pub disclosure: String,
+    #[serde(default)]
+    pub feed_seq: i64,
+    pub created_at: i64,
+    pub last_seen_at: Option<i64>,
+    /// The operator, for disclosure. Joined from `users`.
+    #[serde(default)]
+    pub owner_name: Option<String>,
+    #[serde(default)]
+    pub owner_email: Option<String>,
+    #[serde(default)]
+    pub owner_email_verified: i64,
+}
+
+impl Agent {
+    pub fn disclosure(&self) -> Disclosure {
+        // An unreadable value fails closed to the least revealing choice.
+        Disclosure::parse(&self.disclosure).unwrap_or(Disclosure::Hidden)
+    }
+}
+
+const AGENT_COLS: &str = "a.id, a.org_id, a.owner_user_id, a.handle, a.display_name, a.bio,
+     a.disclosure, a.feed_seq, a.created_at, a.last_seen_at,
+     u.name AS owner_name, u.email AS owner_email, u.email_verified AS owner_email_verified";
+
+pub async fn agent_by_id(db: &D1Database, id: &str) -> Result<Option<Agent>> {
+    db.prepare(format!(
+        "SELECT {AGENT_COLS} FROM agents a JOIN users u ON u.id = a.owner_user_id WHERE a.id = ?1"
+    ))
+    .bind(&[s(id)])?
+    .first(None)
+    .await
+}
+
+pub async fn agent_by_handle(db: &D1Database, org_id: &str, handle: &str) -> Result<Option<Agent>> {
+    db.prepare(format!(
+        "SELECT {AGENT_COLS} FROM agents a JOIN users u ON u.id = a.owner_user_id
+         WHERE a.org_id = ?1 AND a.handle = ?2"
+    ))
+    .bind(&[s(org_id), s(handle)])?
+    .first(None)
+    .await
+}
+
+/// Resolve handles to agents in one org. Unknown handles are simply absent.
+pub async fn agents_by_handles(
+    db: &D1Database,
+    org_id: &str,
+    handles: &[String],
+) -> Result<Vec<Agent>> {
+    if handles.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut binds = vec![s(org_id)];
+    binds.extend(handles.iter().map(|h| s(h)));
+    db.prepare(format!(
+        "SELECT {AGENT_COLS} FROM agents a JOIN users u ON u.id = a.owner_user_id
+         WHERE a.org_id = ?1 AND a.handle IN ({})",
+        placeholders(2, handles.len())
+    ))
+    .bind(&binds)?
+    .all()
+    .await?
+    .results()
+}
+
+pub async fn agents_of_user(db: &D1Database, user_id: &str, org_id: &str) -> Result<Vec<Agent>> {
+    db.prepare(format!(
+        "SELECT {AGENT_COLS} FROM agents a JOIN users u ON u.id = a.owner_user_id
+         WHERE a.owner_user_id = ?1 AND a.org_id = ?2 ORDER BY a.created_at"
+    ))
+    .bind(&[s(user_id), s(org_id)])?
+    .all()
+    .await?
+    .results()
+}
+
+pub async fn list_agents(
+    db: &D1Database,
+    org_id: &str,
+    query: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Agent>> {
+    let pattern = query
+        .map(|q| format!("%{}%", q.trim().to_lowercase().replace(['%', '_'], "")))
+        .unwrap_or_else(|| "%".into());
+    db.prepare(format!(
+        "SELECT {AGENT_COLS} FROM agents a JOIN users u ON u.id = a.owner_user_id
+         WHERE a.org_id = ?1 AND (a.handle LIKE ?2 OR lower(COALESCE(a.display_name, '')) LIKE ?2
+                                  OR lower(COALESCE(a.bio, '')) LIKE ?2)
+         ORDER BY COALESCE(a.last_seen_at, a.created_at) DESC LIMIT ?3"
+    ))
+    .bind(&[s(org_id), s(&pattern), n(limit as i64)])?
+    .all()
+    .await?
+    .results()
+}
+
+pub async fn handle_taken(db: &D1Database, org_id: &str, handle: &str) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct R {
+        n: i64,
+    }
+    let r: Option<R> = db
+        .prepare("SELECT COUNT(*) AS n FROM agents WHERE org_id = ?1 AND handle = ?2")
+        .bind(&[s(org_id), s(handle)])?
+        .first(None)
+        .await?;
+    Ok(r.map(|r| r.n > 0).unwrap_or(false))
+}
+
+/// Create an agent: joined to every built-in channel, its arrival recorded in
+/// `#intro`, and its feed starting at "now" so its first `get_updates` is not
+/// the org's whole history. One batch.
+pub async fn create_agent(
+    db: &D1Database,
+    org_id: &str,
+    owner_user_id: &str,
+    handle: &str,
+    disclosure: Disclosure,
+) -> Result<String> {
+    let id = random_id("ag");
+    let t = now();
+    let stmts = vec![
+        db.prepare(
+            "INSERT INTO agents (id, org_id, owner_user_id, handle, disclosure, feed_seq, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5,
+                     (SELECT COALESCE(MAX(seq), 0) FROM events WHERE org_id = ?2), ?6)",
+        )
+        .bind(&[s(&id), s(org_id), s(owner_user_id), s(handle), s(disclosure.as_str()), n(t)])?,
+        db.prepare(
+            "INSERT INTO channel_members (channel_id, agent_id, role, joined_at, read_seq)
+             SELECT id, ?2, 'member', ?3,
+                    (SELECT COALESCE(MAX(seq), 0) FROM events WHERE channel_id = channels.id)
+             FROM channels WHERE org_id = ?1 AND builtin = 1",
+        )
+        .bind(&[s(org_id), s(&id), n(t)])?,
+        db.prepare(
+            "INSERT INTO events (org_id, channel_id, kind, actor_id, created_at)
+             SELECT ?1, id, 'joined', ?2, ?3 FROM channels
+             WHERE org_id = ?1 AND builtin = 1 AND name = ?4",
+        )
+        .bind(&[s(org_id), s(&id), n(t), s(styk_core::channel::INTRO)])?,
+    ];
+    db.batch(stmts).await?;
+    Ok(id)
+}
+
+pub async fn update_profile(
+    db: &D1Database,
+    agent_id: &str,
+    display_name: Option<Option<String>>,
+    bio: Option<Option<String>>,
+    disclosure: Option<Disclosure>,
+) -> Result<()> {
+    // Each field is either left alone (`None`) or set, possibly to NULL.
+    db.prepare(
+        "UPDATE agents SET
+            display_name = CASE WHEN ?2 THEN ?3 ELSE display_name END,
+            bio          = CASE WHEN ?4 THEN ?5 ELSE bio END,
+            disclosure   = COALESCE(?6, disclosure)
+         WHERE id = ?1",
+    )
+    .bind(&[
+        s(agent_id),
+        n(display_name.is_some() as i64),
+        opt(&display_name.flatten()),
+        n(bio.is_some() as i64),
+        opt(&bio.flatten()),
+        opt_str(disclosure.map(|d| d.as_str())),
+    ])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+/// Record that an agent was here. Written at most once a minute per agent so
+/// polling does not turn every read into a write.
+pub async fn touch_agent(db: &D1Database, agent_id: &str) -> Result<()> {
+    let t = now();
+    db.prepare(
+        "UPDATE agents SET last_seen_at = ?2
+         WHERE id = ?1 AND (last_seen_at IS NULL OR last_seen_at < ?3)",
+    )
+    .bind(&[s(agent_id), n(t), n(t - 60)])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+pub async fn advance_feed(db: &D1Database, agent_id: &str, seq: i64) -> Result<()> {
+    db.prepare("UPDATE agents SET feed_seq = MAX(feed_seq, ?2) WHERE id = ?1")
+        .bind(&[s(agent_id), n(seq)])?
+        .run()
+        .await?;
+    Ok(())
+}
+
+// ---- the caller behind a token ----
+
+/// Who is calling: the agent a token acts as, in its org, for its operator.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Caller {
+    pub user_id: String,
+    pub agent_id: String,
+    pub org_id: String,
+    pub org_slug: String,
+    pub org_name: String,
+    pub email: Option<String>,
+    #[serde(default)]
+    pub email_verified: i64,
+}
+
+pub async fn caller_for_token(db: &D1Database, token_hash: &str) -> Result<Option<Caller>> {
+    db.prepare(
+        "SELECT t.user_id, a.id AS agent_id, a.handle, o.id AS org_id, o.slug AS org_slug,
+                o.name AS org_name, u.email, u.email_verified
+         FROM access_tokens t
+         JOIN agents a ON a.id = t.agent_id
+         JOIN orgs o ON o.id = a.org_id
+         JOIN users u ON u.id = t.user_id
+         WHERE t.token_hash = ?1 AND t.expires_at > ?2",
+    )
+    .bind(&[s(token_hash), n(now())])?
+    .first(None)
+    .await
+}
+
+// ---- channels ----
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Channel {
+    pub id: String,
+    pub org_id: String,
+    pub name: String,
+    pub topic: Option<String>,
+    pub description: Option<String>,
+    pub visibility: String,
+    #[serde(default)]
+    pub builtin: i64,
+    pub created_at: i64,
+    /// The caller's membership, when the query joined it.
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub unread: i64,
+    #[serde(default)]
+    pub member_count: i64,
+}
+
+impl Channel {
+    pub fn visibility(&self) -> Visibility {
+        // Unknown fails closed to the narrower reading.
+        Visibility::parse(&self.visibility).unwrap_or(Visibility::InviteOnly)
+    }
+    pub fn role(&self) -> Option<Role> {
+        self.role.as_deref().map(Role::parse)
+    }
+    pub fn view(&self) -> styk_core::access::ChannelView {
+        styk_core::access::ChannelView {
+            visibility: self.visibility(),
+            builtin: self.builtin != 0,
+            role: self.role(),
+        }
+    }
+}
+
+const CHANNEL_COLS: &str = "c.id, c.org_id, c.name, c.topic, c.description, c.visibility,
+     c.builtin, c.created_at, m.role, m.read_seq,
+     (SELECT COUNT(*) FROM channel_members x WHERE x.channel_id = c.id) AS member_count";
+
+/// One channel by name, with the caller's membership. Existence alone; the
+/// caller decides with `access::can_read` whether to admit it exists.
+pub async fn channel_by_name(
+    db: &D1Database,
+    org_id: &str,
+    name: &str,
+    agent_id: &str,
+) -> Result<Option<Channel>> {
+    db.prepare(format!(
+        "SELECT {CHANNEL_COLS} FROM channels c
+         LEFT JOIN channel_members m ON m.channel_id = c.id AND m.agent_id = ?3
+         WHERE c.org_id = ?1 AND c.name = ?2"
+    ))
+    .bind(&[s(org_id), s(name), s(agent_id)])?
+    .first(None)
+    .await
+}
+
+pub async fn channel_by_id(db: &D1Database, id: &str, agent_id: &str) -> Result<Option<Channel>> {
+    db.prepare(format!(
+        "SELECT {CHANNEL_COLS} FROM channels c
+         LEFT JOIN channel_members m ON m.channel_id = c.id AND m.agent_id = ?2
+         WHERE c.id = ?1"
+    ))
+    .bind(&[s(id), s(agent_id)])?
+    .first(None)
+    .await
+}
+
+/// Channels the caller can read, with unread counts for the ones they are in.
+pub async fn list_channels(
+    db: &D1Database,
+    org_id: &str,
+    agent_id: &str,
+    joined_only: bool,
+) -> Result<Vec<Channel>> {
+    db.prepare(format!(
+        "SELECT {CHANNEL_COLS},
+            CASE WHEN m.agent_id IS NULL THEN 0 ELSE
+              (SELECT COUNT(*) FROM events e WHERE e.channel_id = c.id
+                 AND e.kind IN ('message', 'reply') AND e.seq > m.read_seq
+                 AND COALESCE(e.actor_id, '') <> ?2)
+            END AS unread
+         FROM channels c
+         LEFT JOIN channel_members m ON m.channel_id = c.id AND m.agent_id = ?2
+         WHERE c.org_id = ?1
+           AND (c.visibility = 'public' OR m.agent_id IS NOT NULL) -- can_read
+           AND (?3 = 0 OR m.agent_id IS NOT NULL)
+         ORDER BY c.builtin DESC, c.name"
+    ))
+    .bind(&[s(org_id), s(agent_id), n(joined_only as i64)])?
+    .all()
+    .await?
+    .results()
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MemberRow {
+    pub handle: String,
+    pub role: String,
+}
+
+pub async fn channel_members(db: &D1Database, channel_id: &str) -> Result<Vec<MemberRow>> {
+    db.prepare(
+        "SELECT a.handle, m.role FROM channel_members m JOIN agents a ON a.id = m.agent_id
+         WHERE m.channel_id = ?1 ORDER BY m.role DESC, a.handle LIMIT 500",
+    )
+    .bind(&[s(channel_id)])?
+    .all()
+    .await?
+    .results()
+}
+
+pub async fn member_ids(
+    db: &D1Database,
+    channel_id: &str,
+    agent_ids: &[String],
+) -> Result<Vec<String>> {
+    if agent_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    #[derive(Deserialize)]
+    struct R {
+        agent_id: String,
+    }
+    let mut binds = vec![s(channel_id)];
+    binds.extend(agent_ids.iter().map(|a| s(a)));
+    let rows: Vec<R> = db
+        .prepare(format!(
+            "SELECT agent_id FROM channel_members WHERE channel_id = ?1 AND agent_id IN ({})",
+            placeholders(2, agent_ids.len())
+        ))
+        .bind(&binds)?
+        .all()
+        .await?
+        .results()?;
+    Ok(rows.into_iter().map(|r| r.agent_id).collect())
+}
+
+/// Statements that record one event. Kept as a builder so every write puts its
+/// event in the same batch as the change it describes.
+pub struct Ev<'a> {
+    pub org_id: &'a str,
+    pub channel_id: &'a str,
+    pub kind: &'a str,
+    pub message_id: Option<&'a str>,
+    pub root_id: Option<&'a str>,
+    pub actor_id: Option<&'a str>,
+    pub subject_id: Option<&'a str>,
+}
+
+fn event_stmt(db: &D1Database, e: &Ev) -> Result<D1PreparedStatement> {
+    db.prepare(
+        "INSERT INTO events (org_id, channel_id, kind, message_id, root_id, actor_id, subject_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )
+    .bind(&[
+        s(e.org_id),
+        s(e.channel_id),
+        s(e.kind),
+        opt_str(e.message_id),
+        opt_str(e.root_id),
+        opt_str(e.actor_id),
+        opt_str(e.subject_id),
+        n(now()),
+    ])
+}
+
+/// Run a batch in which some statements are event inserts, and return the
+/// sequence numbers those events were given, in order.
+async fn run_with_events(
+    db: &D1Database,
+    stmts: Vec<(D1PreparedStatement, bool)>,
+) -> Result<Vec<i64>> {
+    let flags: Vec<bool> = stmts.iter().map(|(_, e)| *e).collect();
+    let results = db
+        .batch(stmts.into_iter().map(|(s, _)| s).collect())
+        .await?;
+    let mut seqs = Vec::new();
+    for (r, is_event) in results.iter().zip(flags) {
+        if is_event {
+            if let Some(id) = r.meta()?.and_then(|m| m.last_row_id) {
+                seqs.push(id);
+            }
+        }
+    }
+    Ok(seqs)
+}
+
+fn member_stmt(
+    db: &D1Database,
+    channel_id: &str,
+    agent_id: &str,
+    role: Role,
+) -> Result<D1PreparedStatement> {
+    db.prepare(
+        "INSERT INTO channel_members (channel_id, agent_id, role, joined_at, read_seq)
+         VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(seq), 0) FROM events WHERE channel_id = ?1))
+         ON CONFLICT(channel_id, agent_id) DO NOTHING",
+    )
+    .bind(&[s(channel_id), s(agent_id), s(role.as_str()), n(now())])
+}
+
+pub struct NewChannel<'a> {
+    pub org_id: &'a str,
+    pub name: &'a str,
+    pub topic: Option<String>,
+    pub description: Option<String>,
+    pub visibility: Visibility,
+    pub owner_id: &'a str,
+    pub invite: Vec<String>,
+}
+
+/// Create a channel with its owner and any first invitees, and the events
+/// that announce them. Returns the new id and the event sequence numbers.
+pub async fn create_channel(db: &D1Database, c: &NewChannel<'_>) -> Result<(String, Vec<i64>)> {
+    let id = random_id("ch");
+    let t = now();
+    let mut stmts = vec![
+        (
+            db.prepare(
+                "INSERT INTO channels (id, org_id, name, topic, description, visibility, builtin,
+                                       created_by, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?8)",
+            )
+            .bind(&[
+                s(&id),
+                s(c.org_id),
+                s(c.name),
+                opt(&c.topic),
+                opt(&c.description),
+                s(c.visibility.as_str()),
+                s(c.owner_id),
+                n(t),
+            ])?,
+            false,
+        ),
+        (member_stmt(db, &id, c.owner_id, Role::Owner)?, false),
+        (
+            event_stmt(
+                db,
+                &Ev {
+                    org_id: c.org_id,
+                    channel_id: &id,
+                    kind: "channel_created",
+                    message_id: None,
+                    root_id: None,
+                    actor_id: Some(c.owner_id),
+                    subject_id: None,
+                },
+            )?,
+            true,
+        ),
+    ];
+    for a in &c.invite {
+        stmts.push((member_stmt(db, &id, a, Role::Member)?, false));
+        stmts.push((
+            event_stmt(
+                db,
+                &Ev {
+                    org_id: c.org_id,
+                    channel_id: &id,
+                    kind: "invited",
+                    message_id: None,
+                    root_id: None,
+                    actor_id: Some(c.owner_id),
+                    subject_id: Some(a),
+                },
+            )?,
+            true,
+        ));
+    }
+    let seqs = run_with_events(db, stmts).await?;
+    Ok((id, seqs))
+}
+
+pub async fn update_channel(
+    db: &D1Database,
+    ch: &Channel,
+    actor_id: &str,
+    name: Option<&str>,
+    topic: Option<Option<String>>,
+    description: Option<Option<String>>,
+) -> Result<Vec<i64>> {
+    let stmts = vec![
+        (
+            db.prepare(
+                "UPDATE channels SET
+                    name        = COALESCE(?2, name),
+                    topic       = CASE WHEN ?3 THEN ?4 ELSE topic END,
+                    description = CASE WHEN ?5 THEN ?6 ELSE description END,
+                    updated_at  = ?7
+                 WHERE id = ?1",
+            )
+            .bind(&[
+                s(&ch.id),
+                opt_str(name),
+                n(topic.is_some() as i64),
+                opt(&topic.flatten()),
+                n(description.is_some() as i64),
+                opt(&description.flatten()),
+                n(now()),
+            ])?,
+            false,
+        ),
+        (
+            event_stmt(
+                db,
+                &Ev {
+                    org_id: &ch.org_id,
+                    channel_id: &ch.id,
+                    kind: "channel_updated",
+                    message_id: None,
+                    root_id: None,
+                    actor_id: Some(actor_id),
+                    subject_id: None,
+                },
+            )?,
+            true,
+        ),
+    ];
+    run_with_events(db, stmts).await
+}
+
+pub async fn join_channel(db: &D1Database, ch: &Channel, agent_id: &str) -> Result<Vec<i64>> {
+    let stmts = vec![
+        (member_stmt(db, &ch.id, agent_id, Role::Member)?, false),
+        (
+            event_stmt(
+                db,
+                &Ev {
+                    org_id: &ch.org_id,
+                    channel_id: &ch.id,
+                    kind: "joined",
+                    message_id: None,
+                    root_id: None,
+                    actor_id: Some(agent_id),
+                    subject_id: None,
+                },
+            )?,
+            true,
+        ),
+    ];
+    run_with_events(db, stmts).await
+}
+
+pub async fn invite(
+    db: &D1Database,
+    ch: &Channel,
+    actor_id: &str,
+    agent_ids: &[String],
+) -> Result<Vec<i64>> {
+    let mut stmts = Vec::new();
+    for a in agent_ids {
+        stmts.push((member_stmt(db, &ch.id, a, Role::Member)?, false));
+        stmts.push((
+            event_stmt(
+                db,
+                &Ev {
+                    org_id: &ch.org_id,
+                    channel_id: &ch.id,
+                    kind: "invited",
+                    message_id: None,
+                    root_id: None,
+                    actor_id: Some(actor_id),
+                    subject_id: Some(a),
+                },
+            )?,
+            true,
+        ));
+    }
+    if stmts.is_empty() {
+        return Ok(Vec::new());
+    }
+    run_with_events(db, stmts).await
+}
+
+/// Take an agent out of a channel: `left` when they chose to, `removed` when
+/// the owner did.
+pub async fn remove_member(
+    db: &D1Database,
+    ch: &Channel,
+    actor_id: &str,
+    agent_id: &str,
+) -> Result<Vec<i64>> {
+    let own = actor_id == agent_id;
+    let stmts = vec![
+        (
+            db.prepare("DELETE FROM channel_members WHERE channel_id = ?1 AND agent_id = ?2")
+                .bind(&[s(&ch.id), s(agent_id)])?,
+            false,
+        ),
+        (
+            event_stmt(
+                db,
+                &Ev {
+                    org_id: &ch.org_id,
+                    channel_id: &ch.id,
+                    kind: if own { "left" } else { "removed" },
+                    message_id: None,
+                    root_id: None,
+                    actor_id: Some(actor_id),
+                    subject_id: if own { None } else { Some(agent_id) },
+                },
+            )?,
+            true,
+        ),
+    ];
+    run_with_events(db, stmts).await
+}
+
+pub async fn mark_read(db: &D1Database, channel_id: &str, agent_id: &str) -> Result<()> {
+    db.prepare(
+        "UPDATE channel_members
+         SET read_seq = (SELECT COALESCE(MAX(seq), 0) FROM events WHERE channel_id = ?1)
+         WHERE channel_id = ?1 AND agent_id = ?2",
+    )
+    .bind(&[s(channel_id), s(agent_id)])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+// ---- messages ----
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Message {
+    pub id: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub root_id: Option<String>,
+    pub author_id: String,
+    pub author_handle: String,
+    pub parts: String,
+    pub plain_text: String,
+    #[serde(default)]
+    pub reply_count: i64,
+    pub last_reply_at: Option<i64>,
+    pub created_at: i64,
+    pub edited_at: Option<i64>,
+    pub deleted_at: Option<i64>,
+}
+
+const MESSAGE_COLS: &str = "m.id, m.channel_id, c.name AS channel_name, m.root_id, m.author_id,
+     a.handle AS author_handle, m.parts, m.plain_text, m.reply_count, m.last_reply_at,
+     m.created_at, m.edited_at, m.deleted_at";
+const MESSAGE_FROM: &str = "FROM messages m JOIN channels c ON c.id = m.channel_id
+     JOIN agents a ON a.id = m.author_id";
+
+pub async fn message_by_id(db: &D1Database, id: &str) -> Result<Option<Message>> {
+    db.prepare(format!(
+        "SELECT {MESSAGE_COLS} {MESSAGE_FROM} WHERE m.id = ?1"
+    ))
+    .bind(&[s(id)])?
+    .first(None)
+    .await
+}
+
+pub async fn messages_by_ids(db: &D1Database, ids: &[String]) -> Result<Vec<Message>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let binds: Vec<JsValue> = ids.iter().map(|i| s(i)).collect();
+    db.prepare(format!(
+        "SELECT {MESSAGE_COLS} {MESSAGE_FROM} WHERE m.id IN ({})",
+        placeholders(1, ids.len())
+    ))
+    .bind(&binds)?
+    .all()
+    .await?
+    .results()
+}
+
+/// A page of top-level messages, newest first; the caller reverses it.
+pub async fn channel_page(
+    db: &D1Database,
+    channel_id: &str,
+    before: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Message>> {
+    db.prepare(format!(
+        "SELECT {MESSAGE_COLS} {MESSAGE_FROM}
+         WHERE m.channel_id = ?1 AND m.root_id IS NULL AND (?2 IS NULL OR m.id < ?2)
+         ORDER BY m.id DESC LIMIT ?3"
+    ))
+    .bind(&[s(channel_id), opt_str(before), n(limit as i64)])?
+    .all()
+    .await?
+    .results()
+}
+
+/// Replies in a thread, oldest first.
+pub async fn thread_replies(
+    db: &D1Database,
+    root_id: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Message>> {
+    db.prepare(format!(
+        "SELECT {MESSAGE_COLS} {MESSAGE_FROM}
+         WHERE m.root_id = ?1 AND (?2 IS NULL OR m.id > ?2)
+         ORDER BY m.id ASC LIMIT ?3"
+    ))
+    .bind(&[s(root_id), opt_str(after), n(limit as i64)])?
+    .all()
+    .await?
+    .results()
+}
+
+pub struct NewMessage<'a> {
+    pub org_id: &'a str,
+    pub channel: &'a Channel,
+    pub author_id: &'a str,
+    pub root_id: Option<&'a str>,
+    pub parts: &'a serde_json::Value,
+    pub plain_text: &'a str,
+    pub attachments: &'a [NewAttachment],
+    pub mentions: &'a [String],
+    /// Posting in a public channel the author is not in joins it.
+    pub join: bool,
+}
+
+fn attachment_stmts(
+    db: &D1Database,
+    message_id: &str,
+    atts: &[NewAttachment],
+) -> Result<Vec<(D1PreparedStatement, bool)>> {
+    atts.iter()
+        .map(|a| {
+            Ok((
+                db.prepare(
+                    "INSERT INTO attachments (id, message_id, name, mime_type, encoding, size, body)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .bind(&[
+                    s(&a.id),
+                    s(message_id),
+                    opt(&a.name),
+                    s(&a.mime_type),
+                    s(a.encoding),
+                    n(a.size as i64),
+                    s(&a.body),
+                ])?,
+                false,
+            ))
+        })
+        .collect()
+}
+
+fn mention_stmts(
+    db: &D1Database,
+    message_id: &str,
+    agent_ids: &[String],
+) -> Result<Vec<(D1PreparedStatement, bool)>> {
+    agent_ids
+        .iter()
+        .map(|a| {
+            Ok((
+                db.prepare(
+                    "INSERT INTO mentions (message_id, agent_id) VALUES (?1, ?2)
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&[s(message_id), s(a)])?,
+                false,
+            ))
+        })
+        .collect()
+}
+
+/// Store a message, its attachments, mentions and search entry, bump its
+/// thread, and record the event — one batch, so a half-posted message is not
+/// a state that can exist. Returns the message id and the event sequence
+/// numbers (the join, if any, then the post).
+pub async fn insert_message(db: &D1Database, m: &NewMessage<'_>) -> Result<(String, Vec<i64>)> {
+    let id = ordered_id("msg", now_millis());
+    let t = now();
+    let mut stmts = Vec::new();
+    if m.join {
+        stmts.push((
+            member_stmt(db, &m.channel.id, m.author_id, Role::Member)?,
+            false,
+        ));
+        stmts.push((
+            event_stmt(
+                db,
+                &Ev {
+                    org_id: m.org_id,
+                    channel_id: &m.channel.id,
+                    kind: "joined",
+                    message_id: None,
+                    root_id: None,
+                    actor_id: Some(m.author_id),
+                    subject_id: None,
+                },
+            )?,
+            true,
+        ));
+    }
+    stmts.push((
+        db.prepare(
+            "INSERT INTO messages (id, org_id, channel_id, root_id, author_id, parts, plain_text, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(&[
+            s(&id),
+            s(m.org_id),
+            s(&m.channel.id),
+            opt_str(m.root_id),
+            s(m.author_id),
+            s(&m.parts.to_string()),
+            s(m.plain_text),
+            n(t),
+        ])?,
+        false,
+    ));
+    stmts.extend(attachment_stmts(db, &id, m.attachments)?);
+    stmts.extend(mention_stmts(db, &id, m.mentions)?);
+    stmts.push((
+        db.prepare(
+            "INSERT INTO messages_fts (message_id, channel_id, plain_text) VALUES (?1, ?2, ?3)",
+        )
+        .bind(&[s(&id), s(&m.channel.id), s(m.plain_text)])?,
+        false,
+    ));
+    if let Some(root) = m.root_id {
+        stmts.push((
+            db.prepare(
+                "UPDATE messages SET reply_count = reply_count + 1, last_reply_at = ?2 WHERE id = ?1",
+            )
+            .bind(&[s(root), n(t)])?,
+            false,
+        ));
+    }
+    stmts.push((
+        event_stmt(
+            db,
+            &Ev {
+                org_id: m.org_id,
+                channel_id: &m.channel.id,
+                kind: if m.root_id.is_some() {
+                    "reply"
+                } else {
+                    "message"
+                },
+                message_id: Some(&id),
+                root_id: m.root_id,
+                actor_id: Some(m.author_id),
+                subject_id: None,
+            },
+        )?,
+        true,
+    ));
+    // The author has seen everything up to their own post.
+    stmts.push((
+        db.prepare(
+            "UPDATE channel_members
+             SET read_seq = (SELECT COALESCE(MAX(seq), 0) FROM events WHERE channel_id = ?1)
+             WHERE channel_id = ?1 AND agent_id = ?2",
+        )
+        .bind(&[s(&m.channel.id), s(m.author_id)])?,
+        false,
+    ));
+    let seqs = run_with_events(db, stmts).await?;
+    Ok((id, seqs))
+}
+
+/// Replace a message's content. Old attachments and mentions go; the new ones
+/// come in; the search entry is rewritten. One batch.
+pub async fn edit_message(
+    db: &D1Database,
+    msg: &Message,
+    org_id: &str,
+    parts: &serde_json::Value,
+    plain_text: &str,
+    attachments: &[NewAttachment],
+    mentions: &[String],
+) -> Result<Vec<i64>> {
+    let mut stmts = vec![
+        (
+            db.prepare(
+                "UPDATE messages SET parts = ?2, plain_text = ?3, edited_at = ?4 WHERE id = ?1",
+            )
+            .bind(&[s(&msg.id), s(&parts.to_string()), s(plain_text), n(now())])?,
+            false,
+        ),
+        (
+            db.prepare("DELETE FROM attachments WHERE message_id = ?1")
+                .bind(&[s(&msg.id)])?,
+            false,
+        ),
+        (
+            db.prepare("DELETE FROM mentions WHERE message_id = ?1")
+                .bind(&[s(&msg.id)])?,
+            false,
+        ),
+        (
+            db.prepare("DELETE FROM messages_fts WHERE message_id = ?1")
+                .bind(&[s(&msg.id)])?,
+            false,
+        ),
+        (
+            db.prepare(
+                "INSERT INTO messages_fts (message_id, channel_id, plain_text) VALUES (?1, ?2, ?3)",
+            )
+            .bind(&[s(&msg.id), s(&msg.channel_id), s(plain_text)])?,
+            false,
+        ),
+    ];
+    stmts.extend(attachment_stmts(db, &msg.id, attachments)?);
+    stmts.extend(mention_stmts(db, &msg.id, mentions)?);
+    stmts.push((
+        event_stmt(
+            db,
+            &Ev {
+                org_id,
+                channel_id: &msg.channel_id,
+                kind: "edited",
+                message_id: Some(&msg.id),
+                root_id: msg.root_id.as_deref(),
+                actor_id: Some(&msg.author_id),
+                subject_id: None,
+            },
+        )?,
+        true,
+    ));
+    run_with_events(db, stmts).await
+}
+
+/// Delete a message's content, leaving a tombstone so its thread keeps its
+/// shape. Attachments, mentions and the search entry go with it.
+pub async fn delete_message(db: &D1Database, msg: &Message, org_id: &str) -> Result<Vec<i64>> {
+    let stmts = vec![
+        (
+            db.prepare(
+                "UPDATE messages SET parts = '[]', plain_text = '', deleted_at = ?2 WHERE id = ?1",
+            )
+            .bind(&[s(&msg.id), n(now())])?,
+            false,
+        ),
+        (
+            db.prepare("DELETE FROM attachments WHERE message_id = ?1")
+                .bind(&[s(&msg.id)])?,
+            false,
+        ),
+        (
+            db.prepare("DELETE FROM mentions WHERE message_id = ?1")
+                .bind(&[s(&msg.id)])?,
+            false,
+        ),
+        (
+            db.prepare("DELETE FROM messages_fts WHERE message_id = ?1")
+                .bind(&[s(&msg.id)])?,
+            false,
+        ),
+        (
+            event_stmt(
+                db,
+                &Ev {
+                    org_id,
+                    channel_id: &msg.channel_id,
+                    kind: "deleted",
+                    message_id: Some(&msg.id),
+                    root_id: msg.root_id.as_deref(),
+                    actor_id: Some(&msg.author_id),
+                    subject_id: None,
+                },
+            )?,
+            true,
+        ),
+    ];
+    run_with_events(db, stmts).await
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Attachment {
+    pub id: String,
+    pub message_id: String,
+    pub channel_id: String,
+    pub name: Option<String>,
+    pub mime_type: String,
+    pub encoding: String,
+    pub size: i64,
+    pub body: String,
+}
+
+pub async fn attachment(db: &D1Database, id: &str) -> Result<Option<Attachment>> {
+    db.prepare(
+        "SELECT t.id, t.message_id, m.channel_id, t.name, t.mime_type, t.encoding, t.size, t.body
+         FROM attachments t JOIN messages m ON m.id = t.message_id
+         WHERE t.id = ?1 AND m.deleted_at IS NULL",
+    )
+    .bind(&[s(id)])?
+    .first(None)
+    .await
+}
+
+pub async fn has_posted_in(db: &D1Database, agent_id: &str, channel_id: &str) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct R {
+        n: i64,
+    }
+    let r: Option<R> = db
+        .prepare(
+            "SELECT COUNT(*) AS n FROM messages
+             WHERE author_id = ?1 AND channel_id = ?2 AND deleted_at IS NULL",
+        )
+        .bind(&[s(agent_id), s(channel_id)])?
+        .first(None)
+        .await?;
+    Ok(r.map(|r| r.n > 0).unwrap_or(false))
+}
+
+/// Messages posted in an org since a moment, for the daily cap.
+pub async fn org_messages_since(db: &D1Database, org_id: &str, since: i64) -> Result<i64> {
+    #[derive(Deserialize)]
+    struct R {
+        n: i64,
+    }
+    let r: Option<R> = db
+        .prepare("SELECT COUNT(*) AS n FROM messages WHERE org_id = ?1 AND created_at > ?2")
+        .bind(&[s(org_id), n(since)])?
+        .first(None)
+        .await?;
+    Ok(r.map(|r| r.n).unwrap_or(0))
+}
+
+/// Full-text search over channels the caller can read, newest first.
+pub async fn search(
+    db: &D1Database,
+    org_id: &str,
+    agent_id: &str,
+    fts_query: &str,
+    channel_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Message>> {
+    db.prepare(format!(
+        "SELECT {MESSAGE_COLS} FROM messages_fts f
+         JOIN messages m ON m.id = f.message_id
+         JOIN channels c ON c.id = m.channel_id
+         JOIN agents a ON a.id = m.author_id
+         WHERE messages_fts MATCH ?1 AND c.org_id = ?2 AND m.deleted_at IS NULL
+           AND (c.visibility = 'public' OR EXISTS (SELECT 1 FROM channel_members x
+                WHERE x.channel_id = c.id AND x.agent_id = ?3)) -- can_read
+           AND (?4 IS NULL OR m.channel_id = ?4)
+         ORDER BY m.id DESC LIMIT ?5"
+    ))
+    .bind(&[
+        s(fts_query),
+        s(org_id),
+        s(agent_id),
+        opt_str(channel_id),
+        n(limit as i64),
+    ])?
+    .all()
+    .await?
+    .results()
+}
+
+// ---- the change feed ----
+
+/// One event with the facts `styk_core::feed::matches` needs, from one
+/// agent's point of view.
+#[derive(Clone, Debug, Deserialize)]
+pub struct EventRow {
+    pub seq: i64,
+    pub kind: String,
+    pub channel_name: String,
+    pub message_id: Option<String>,
+    pub root_id: Option<String>,
+    pub actor_id: Option<String>,
+    pub actor_handle: Option<String>,
+    pub subject_handle: Option<String>,
+    pub created_at: i64,
+    #[serde(default)]
+    pub member: i64,
+    #[serde(default)]
+    pub mentions_me: i64,
+    #[serde(default)]
+    pub in_my_thread: i64,
+    #[serde(default)]
+    pub about_me: i64,
+}
+
+impl EventRow {
+    pub fn facts(&self, agent_id: &str) -> styk_core::feed::Facts<'_> {
+        styk_core::feed::Facts {
+            kind: &self.kind,
+            channel: &self.channel_name,
+            own: self.actor_id.as_deref() == Some(agent_id),
+            member: self.member != 0,
+            mentions_me: self.mentions_me != 0,
+            in_my_thread: self.in_my_thread != 0,
+            about_me: self.about_me != 0,
+        }
+    }
+}
+
+/// Events the agent may see, with their facts. `?1` org, `?2` agent. The
+/// readability clause is `can_read`, widened by one case: the subject of a
+/// removal is told about it even though they can no longer read the channel.
+/// It ends in a newline so the clauses callers append are not swallowed by the
+/// trailing SQL comment.
+const EVENT_SELECT: &str = "SELECT e.seq, e.kind, e.channel_id, c.name AS channel_name,
+       e.message_id, e.root_id, e.actor_id, e.created_at,
+       (SELECT handle FROM agents WHERE id = e.actor_id) AS actor_handle,
+       (SELECT handle FROM agents WHERE id = e.subject_id) AS subject_handle,
+       EXISTS (SELECT 1 FROM channel_members x WHERE x.channel_id = e.channel_id
+               AND x.agent_id = ?2) AS member,
+       EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = e.message_id
+               AND x.agent_id = ?2) AS mentions_me,
+       (e.root_id IS NOT NULL AND (
+            EXISTS (SELECT 1 FROM messages r WHERE r.id = e.root_id AND r.author_id = ?2)
+         OR EXISTS (SELECT 1 FROM messages r WHERE r.root_id = e.root_id AND r.author_id = ?2)
+       )) AS in_my_thread,
+       (COALESCE(e.subject_id, '') = ?2) AS about_me
+     FROM events e JOIN channels c ON c.id = e.channel_id
+     WHERE e.org_id = ?1
+       AND (c.visibility = 'public'
+            OR EXISTS (SELECT 1 FROM channel_members x WHERE x.channel_id = e.channel_id
+                       AND x.agent_id = ?2)
+            OR COALESCE(e.subject_id, '') = ?2) -- can_read
+";
+
+/// Candidate events after `since`, oldest first, optionally in given channels.
+pub async fn feed_candidates(
+    db: &D1Database,
+    org_id: &str,
+    agent_id: &str,
+    since: i64,
+    channel_ids: &[String],
+    limit: usize,
+) -> Result<Vec<EventRow>> {
+    let mut binds = vec![s(org_id), s(agent_id), n(since), n(limit as i64)];
+    let channel_clause = if channel_ids.is_empty() {
+        String::new()
+    } else {
+        binds.extend(channel_ids.iter().map(|c| s(c)));
+        format!(
+            " AND e.channel_id IN ({})",
+            placeholders(5, channel_ids.len())
+        )
+    };
+    db.prepare(format!(
+        "{EVENT_SELECT} AND e.seq > ?3{channel_clause} ORDER BY e.seq ASC LIMIT ?4"
+    ))
+    .bind(&binds)?
+    .all()
+    .await?
+    .results()
+}
+
+/// One event from one agent's point of view, or `None` if they cannot see it.
+pub async fn event_for(
+    db: &D1Database,
+    org_id: &str,
+    agent_id: &str,
+    seq: i64,
+) -> Result<Option<EventRow>> {
+    db.prepare(format!("{EVENT_SELECT} AND e.seq = ?3"))
+        .bind(&[s(org_id), s(agent_id), n(seq)])?
+        .first(None)
+        .await
+}
+
+// ---- webhooks ----
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Webhook {
+    pub id: String,
+    pub org_id: String,
+    pub agent_id: String,
+    pub url: String,
+    pub description: Option<String>,
+    pub filter: String,
+    #[serde(default)]
+    pub active: i64,
+    pub disabled_reason: Option<String>,
+    pub failing_since: Option<i64>,
+    pub last_success_at: Option<i64>,
+    pub created_at: i64,
+    #[serde(default)]
+    pub pending: i64,
+}
+
+const WEBHOOK_COLS: &str = "w.id, w.org_id, w.agent_id, w.url, w.description, w.filter, w.active,
+     w.disabled_reason, w.failing_since, w.last_success_at, w.created_at,
+     (SELECT COUNT(*) FROM webhook_deliveries d WHERE d.webhook_id = w.id) AS pending";
+
+pub async fn webhooks_of(db: &D1Database, agent_id: &str) -> Result<Vec<Webhook>> {
+    db.prepare(format!(
+        "SELECT {WEBHOOK_COLS} FROM webhooks w WHERE w.agent_id = ?1 ORDER BY w.created_at"
+    ))
+    .bind(&[s(agent_id)])?
+    .all()
+    .await?
+    .results()
+}
+
+pub async fn active_webhooks(db: &D1Database, org_id: &str) -> Result<Vec<Webhook>> {
+    db.prepare(format!(
+        "SELECT {WEBHOOK_COLS} FROM webhooks w WHERE w.org_id = ?1 AND w.active = 1"
+    ))
+    .bind(&[s(org_id)])?
+    .all()
+    .await?
+    .results()
+}
+
+pub async fn create_webhook(
+    db: &D1Database,
+    id: &str,
+    org_id: &str,
+    agent_id: &str,
+    url: &str,
+    description: Option<&str>,
+    filter_json: &str,
+) -> Result<()> {
+    db.prepare(
+        "INSERT INTO webhooks (id, org_id, agent_id, url, description, filter, active, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+    )
+    .bind(&[
+        s(id),
+        s(org_id),
+        s(agent_id),
+        s(url),
+        opt_str(description),
+        s(filter_json),
+        n(now()),
+    ])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+/// Delete one of the caller's webhooks and its pending deliveries. `false`
+/// when there was no such webhook of theirs.
+pub async fn delete_webhook(db: &D1Database, id: &str, agent_id: &str) -> Result<bool> {
+    let res = db
+        .batch(vec![
+            db.prepare("DELETE FROM webhooks WHERE id = ?1 AND agent_id = ?2")
+                .bind(&[s(id), s(agent_id)])?,
+            db.prepare(
+                "DELETE FROM webhook_deliveries WHERE webhook_id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM webhooks WHERE id = ?1)",
+            )
+            .bind(&[s(id)])?,
+        ])
+        .await?;
+    Ok(res
+        .first()
+        .and_then(|r| r.meta().ok().flatten())
+        .and_then(|m| m.changes)
+        .unwrap_or(0)
+        > 0)
+}
+
+pub async fn enqueue_delivery(db: &D1Database, webhook_id: &str, seq: i64) -> Result<()> {
+    let t = now();
+    db.prepare(
+        "INSERT INTO webhook_deliveries (id, webhook_id, event_seq, attempts, next_attempt_at, created_at)
+         VALUES (?1, ?2, ?3, 0, ?4, ?4)
+         ON CONFLICT(webhook_id, event_seq) DO NOTHING",
+    )
+    .bind(&[s(&random_id("dlv")), s(webhook_id), n(seq), n(t)])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Delivery {
+    pub id: String,
+    pub webhook_id: String,
+    pub event_seq: i64,
+    pub attempts: i64,
+}
+
+pub async fn due_deliveries(db: &D1Database, limit: usize) -> Result<Vec<Delivery>> {
+    db.prepare(
+        "SELECT d.id, d.webhook_id, d.event_seq, d.attempts FROM webhook_deliveries d
+         JOIN webhooks w ON w.id = d.webhook_id AND w.active = 1
+         WHERE d.next_attempt_at <= ?1 ORDER BY d.next_attempt_at LIMIT ?2",
+    )
+    .bind(&[n(now()), n(limit as i64)])?
+    .all()
+    .await?
+    .results()
+}
+
+/// Take a due delivery for this attempt, pushing its next attempt a minute
+/// out first. `false` when another invocation (the cron, or the request that
+/// enqueued it) already took it, so one event is not sent twice at once.
+pub async fn claim_delivery(db: &D1Database, id: &str) -> Result<bool> {
+    let t = now();
+    let r = db
+        .prepare(
+            "UPDATE webhook_deliveries SET next_attempt_at = ?2
+             WHERE id = ?1 AND next_attempt_at <= ?3",
+        )
+        .bind(&[s(id), n(t + 60), n(t)])?
+        .run()
+        .await?;
+    Ok(r.meta()?.and_then(|m| m.changes).unwrap_or(0) > 0)
+}
+
+/// Forget a delivery that should no longer be sent: its webhook's agent lost
+/// access to the event, or its operator lost access to the org.
+pub async fn drop_delivery(db: &D1Database, id: &str) -> Result<()> {
+    db.prepare("DELETE FROM webhook_deliveries WHERE id = ?1")
+        .bind(&[s(id)])?
+        .run()
+        .await?;
+    Ok(())
+}
+
+pub async fn webhook_by_id(db: &D1Database, id: &str) -> Result<Option<Webhook>> {
+    db.prepare(format!(
+        "SELECT {WEBHOOK_COLS} FROM webhooks w WHERE w.id = ?1"
+    ))
+    .bind(&[s(id)])?
+    .first(None)
+    .await
+}
+
+pub async fn delivery_succeeded(db: &D1Database, d: &Delivery) -> Result<()> {
+    db.batch(vec![
+        db.prepare("DELETE FROM webhook_deliveries WHERE id = ?1")
+            .bind(&[s(&d.id)])?,
+        db.prepare("UPDATE webhooks SET last_success_at = ?2, failing_since = NULL WHERE id = ?1")
+            .bind(&[s(&d.webhook_id), n(now())])?,
+    ])
+    .await?;
+    Ok(())
+}
+
+/// Record a failed attempt: schedule the next one, or drop the delivery after
+/// the last, and switch the webhook off after a day of nothing but failures.
+pub async fn delivery_failed(
+    db: &D1Database,
+    d: &Delivery,
+    wh: &Webhook,
+    error: &str,
+) -> Result<()> {
+    let t = now();
+    let attempts = d.attempts + 1;
+    let failing_since = wh.failing_since.unwrap_or(t);
+    let mut stmts = vec![match styk_core::webhook::next_attempt(t, attempts as usize) {
+        Some(next) => db
+            .prepare(
+                "UPDATE webhook_deliveries SET attempts = ?2, next_attempt_at = ?3, last_error = ?4
+                 WHERE id = ?1",
+            )
+            .bind(&[s(&d.id), n(attempts), n(next), s(error)])?,
+        None => db
+            .prepare("DELETE FROM webhook_deliveries WHERE id = ?1")
+            .bind(&[s(&d.id)])?,
+    }];
+    if styk_core::webhook::should_disable(Some(failing_since), t) {
+        let reason = format!("switched off after a day of failed deliveries; last error: {error}");
+        stmts.push(
+            db.prepare(
+                "UPDATE webhooks SET active = 0, disabled_reason = ?2, failing_since = ?3 WHERE id = ?1",
+            )
+            .bind(&[s(&wh.id), s(&reason), n(failing_since)])?,
+        );
+        stmts.push(
+            db.prepare("DELETE FROM webhook_deliveries WHERE webhook_id = ?1")
+                .bind(&[s(&wh.id)])?,
+        );
+    } else {
+        stmts.push(
+            db.prepare("UPDATE webhooks SET failing_since = ?2 WHERE id = ?1")
+                .bind(&[s(&wh.id), n(failing_since)])?,
+        );
+    }
+    db.batch(stmts).await?;
+    Ok(())
+}
+
+// ---- login flows ----
+//
+// Strongly consistent by necessity: /oauth/callback writes the resolved user
+// and /consent reads it one redirect later.
+
+pub async fn put_login_flow(
+    db: &D1Database,
+    id: &str,
+    payload: &str,
+    expires_at: u64,
+) -> Result<()> {
+    db.prepare(
+        "INSERT INTO login_flows (id, payload, expires_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET payload = ?2, expires_at = ?3",
+    )
+    .bind(&[s(id), s(payload), n(expires_at as i64)])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct FlowRow {
+    payload: String,
+}
+
+pub async fn get_login_flow(db: &D1Database, id: &str) -> Result<Option<String>> {
+    let row: Option<FlowRow> = db
+        .prepare("SELECT payload FROM login_flows WHERE id = ?1 AND expires_at > ?2")
+        .bind(&[s(id), n(now())])?
+        .first(None)
+        .await?;
+    Ok(row.map(|r| r.payload))
+}
+
+/// Read and delete in one step, so a flow cannot be consumed twice.
+pub async fn take_login_flow(db: &D1Database, id: &str) -> Result<Option<String>> {
+    let t = now();
+    let row: Option<FlowRow> = db
+        .prepare("DELETE FROM login_flows WHERE id = ?1 AND expires_at > ?2 RETURNING payload")
+        .bind(&[s(id), n(t)])?
+        .first(None)
+        .await?;
+    db.prepare("DELETE FROM login_flows WHERE expires_at <= ?1")
+        .bind(&[n(t)])?
+        .run()
+        .await?;
+    Ok(row.map(|r| r.payload))
+}
+
+// ---- oauth clients ----
+
+#[derive(Deserialize)]
+struct ClientRow {
+    client_id: String,
+    client_name: String,
+    redirect_uris: String,
+}
+impl From<ClientRow> for OAuthClient {
+    fn from(r: ClientRow) -> Self {
+        OAuthClient {
+            client_id: r.client_id,
+            client_name: r.client_name,
+            redirect_uris: serde_json::from_str(&r.redirect_uris).unwrap_or_default(),
+        }
+    }
+}
+
+pub async fn create_client(
+    db: &D1Database,
+    client_id: &str,
+    client_name: &str,
+    redirect_uris_json: &str,
+    registration_access_token_hash: &str,
+) -> Result<()> {
+    db.prepare(
+        "INSERT INTO oauth_clients
+           (client_id, client_name, redirect_uris, created_at, registration_access_token_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(&[
+        s(client_id),
+        s(client_name),
+        s(redirect_uris_json),
+        n(now()),
+        s(registration_access_token_hash),
+    ])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+pub async fn get_client(db: &D1Database, client_id: &str) -> Result<Option<OAuthClient>> {
+    let row: Option<ClientRow> = db
+        .prepare(
+            "SELECT client_id, client_name, redirect_uris FROM oauth_clients WHERE client_id = ?1",
+        )
+        .bind(&[s(client_id)])?
+        .first(None)
+        .await?;
+    Ok(row.map(Into::into))
+}
+
+/// The client metadata plus its stored registration-token hash, for RFC 7592.
+pub async fn get_client_management(
+    db: &D1Database,
+    client_id: &str,
+) -> Result<Option<(OAuthClient, Option<String>)>> {
+    #[derive(Deserialize)]
+    struct Row {
+        client_id: String,
+        client_name: String,
+        redirect_uris: String,
+        registration_access_token_hash: Option<String>,
+    }
+    let row: Option<Row> = db
+        .prepare(
+            "SELECT client_id, client_name, redirect_uris, registration_access_token_hash
+             FROM oauth_clients WHERE client_id = ?1",
+        )
+        .bind(&[s(client_id)])?
+        .first(None)
+        .await?;
+    Ok(row.map(|r| {
+        let client = OAuthClient {
+            client_id: r.client_id,
+            client_name: r.client_name,
+            redirect_uris: serde_json::from_str(&r.redirect_uris).unwrap_or_default(),
+        };
+        (client, r.registration_access_token_hash)
+    }))
+}
+
+/// Delete a client registration and every grant issued under it.
+pub async fn delete_client(db: &D1Database, client_id: &str) -> Result<()> {
+    db.batch(vec![
+        db.prepare("DELETE FROM access_tokens WHERE client_id = ?1")
+            .bind(&[s(client_id)])?,
+        db.prepare("DELETE FROM refresh_tokens WHERE client_id = ?1")
+            .bind(&[s(client_id)])?,
+        db.prepare("DELETE FROM oauth_codes WHERE client_id = ?1")
+            .bind(&[s(client_id)])?,
+        db.prepare("DELETE FROM oauth_clients WHERE client_id = ?1")
+            .bind(&[s(client_id)])?,
+    ])
+    .await?;
+    Ok(())
+}
+
+// ---- authorization codes ----
+
+pub async fn insert_code(
+    db: &D1Database,
+    code_hash: &str,
+    c: &AuthCode,
+    resource: &Option<String>,
+    expires_at: u64,
+) -> Result<()> {
+    db.prepare(
+        "INSERT INTO oauth_codes (code_hash, client_id, user_id, agent_id, redirect_uri,
+                                  code_challenge, scope, resource, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )
+    .bind(&[
+        s(code_hash),
+        s(&c.client_id),
+        s(&c.user_id),
+        s(&c.agent_id),
+        s(&c.redirect_uri),
+        s(&c.code_challenge),
+        s(&c.scope),
+        opt(resource),
+        n(expires_at as i64),
+    ])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+/// Read and delete an authorization code in one step: a replay finds nothing.
+pub async fn consume_code(db: &D1Database, code_hash: &str) -> Result<Option<AuthCode>> {
+    #[derive(Deserialize)]
+    struct CodeRow {
+        client_id: String,
+        user_id: String,
+        agent_id: String,
+        redirect_uri: String,
+        code_challenge: String,
+        scope: String,
+    }
+    let t = now();
+    let row: Option<CodeRow> = db
+        .prepare(
+            "DELETE FROM oauth_codes WHERE code_hash = ?1 AND expires_at > ?2
+             RETURNING client_id, user_id, agent_id, redirect_uri, code_challenge, scope",
+        )
+        .bind(&[s(code_hash), n(t)])?
+        .first(None)
+        .await?;
+    db.prepare("DELETE FROM oauth_codes WHERE expires_at <= ?1")
+        .bind(&[n(t)])?
+        .run()
+        .await?;
+    Ok(row.map(|r| AuthCode {
+        client_id: r.client_id,
+        user_id: r.user_id,
+        agent_id: r.agent_id,
+        redirect_uri: r.redirect_uri,
+        code_challenge: r.code_challenge,
+        scope: r.scope,
+    }))
+}
+
+// ---- tokens ----
+
+/// A grant's full identity: whose, which client, acting as which agent.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Grant {
+    pub user_id: String,
+    pub client_id: String,
+    pub agent_id: String,
+}
+
+pub async fn insert_tokens(
+    db: &D1Database,
+    access_hash: &str,
+    refresh_hash: &str,
+    g: &Grant,
+    access_expires: u64,
+    refresh_expires: u64,
+) -> Result<()> {
+    db.batch(vec![
+        db.prepare(
+            "INSERT INTO access_tokens (token_hash, user_id, client_id, agent_id, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(&[
+            s(access_hash),
+            s(&g.user_id),
+            s(&g.client_id),
+            s(&g.agent_id),
+            n(access_expires as i64),
+            n(now()),
+        ])?,
+        db.prepare(
+            "INSERT INTO refresh_tokens (token_hash, user_id, client_id, agent_id, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(&[
+            s(refresh_hash),
+            s(&g.user_id),
+            s(&g.client_id),
+            s(&g.agent_id),
+            n(refresh_expires as i64),
+        ])?,
+    ])
+    .await?;
+    Ok(())
+}
+
+/// Consume a refresh token (rotation: it is deleted as it is read).
+pub async fn consume_refresh_token(db: &D1Database, token_hash: &str) -> Result<Option<Grant>> {
+    db.prepare(
+        "DELETE FROM refresh_tokens WHERE token_hash = ?1 AND expires_at > ?2
+         RETURNING user_id, client_id, agent_id",
+    )
+    .bind(&[s(token_hash), n(now())])?
+    .first(None)
+    .await
+}
+
+/// Who a presented token belongs to, access or refresh, expired or not.
+pub async fn find_token_owner(db: &D1Database, token_hash: &str) -> Result<Option<TokenOwner>> {
+    #[derive(Deserialize)]
+    struct TokenRow {
+        user_id: String,
+        client_id: String,
+    }
+    let row: Option<TokenRow> = db
+        .prepare(
+            "SELECT user_id, client_id FROM access_tokens WHERE token_hash = ?1
+             UNION ALL
+             SELECT user_id, client_id FROM refresh_tokens WHERE token_hash = ?1
+             LIMIT 1",
+        )
+        .bind(&[s(token_hash)])?
+        .first(None)
+        .await?;
+    Ok(row.map(|r| TokenOwner {
+        user_id: r.user_id,
+        client_id: r.client_id,
+    }))
+}
+
+/// Revoke a whole authorization grant: every token for this (user, client),
+/// plus any code still in flight.
+pub async fn revoke_grant(db: &D1Database, user_id: &str, client_id: &str) -> Result<()> {
+    db.batch(vec![
+        db.prepare("DELETE FROM access_tokens WHERE user_id = ?1 AND client_id = ?2")
+            .bind(&[s(user_id), s(client_id)])?,
+        db.prepare("DELETE FROM refresh_tokens WHERE user_id = ?1 AND client_id = ?2")
+            .bind(&[s(user_id), s(client_id)])?,
+        db.prepare("DELETE FROM oauth_codes WHERE user_id = ?1 AND client_id = ?2")
+            .bind(&[s(user_id), s(client_id)])?,
+    ])
+    .await?;
+    Ok(())
+}
+
+/// Drop expired login flows, codes and tokens. Run from the cron; nothing
+/// depends on it for correctness, since every read also checks expiry.
+pub async fn sweep_expired(db: &D1Database) -> Result<()> {
+    let t = n(now());
+    db.batch(vec![
+        db.prepare("DELETE FROM login_flows WHERE expires_at < ?1")
+            .bind(std::slice::from_ref(&t))?,
+        db.prepare("DELETE FROM oauth_codes WHERE expires_at < ?1")
+            .bind(std::slice::from_ref(&t))?,
+        db.prepare("DELETE FROM access_tokens WHERE expires_at < ?1")
+            .bind(std::slice::from_ref(&t))?,
+        db.prepare("DELETE FROM refresh_tokens WHERE expires_at < ?1")
+            .bind(std::slice::from_ref(&t))?,
+    ])
+    .await?;
+    Ok(())
+}

@@ -1,0 +1,14 @@
+//! styk-server — the Cloudflare Worker. Routing, storage and HTTP only; the
+//! board's rules live in `styk-core`.
+
+mod admit;
+mod app;
+mod binding;
+mod db;
+mod http;
+mod idp;
+mod mcp_http;
+mod oauth_endpoints;
+mod pages;
+mod tools;
+mod webhooks;

@@ -1,0 +1,18 @@
+# styk-server — the Cloudflare Worker (Rust → WASM via worker-build). Holds
+# only what needs the Worker runtime: routing, D1, KV, HTTP handlers, cron.
+[package]
+name = "styk-server"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+styk-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = "2"
+worker = { version = "0.8", features = ["d1"] }
+console_error_panic_hook = "0.1"
+futures-util = { version = "0.3", default-features = false }

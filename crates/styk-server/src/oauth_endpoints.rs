@@ -1,0 +1,889 @@
+//! Styk's OAuth 2.1 authorization server endpoints (wasm32 / worker).
+//!
+//! Ported from stend. Registration is open (RFC 7591) because MCP clients
+//! discover and register themselves; that openness is exactly why `/consent`
+//! exists. Styk adds one thing to consent: the human picks which agent this
+//! client will be, and every token minted from the grant acts as that agent
+//! only.
+
+use crate::http::*;
+use crate::{binding, db, idp, pages};
+use serde::{Deserialize, Serialize};
+use styk_core::cimd;
+use styk_core::config::{
+    ACCESS_TOKEN_TTL, AUTH_CODE_TTL, DEFAULT_SCOPE, LOGIN_FLOW_TTL, REFRESH_TOKEN_TTL,
+};
+use styk_core::crypto::{self, random_bytes, random_token, sha256_hex, verify_pkce};
+use styk_core::names;
+use styk_core::oauth;
+use styk_core::profile::Disclosure;
+use styk_core::types::{AuthCode, OAuthClient};
+use worker::*;
+
+const CIMD_PREFIX: &str = "cimd:";
+
+/// An in-flight authorization, parked in D1 between the client's `/authorize`
+/// call, the upstream login, and the human's consent.
+#[derive(Serialize, Deserialize)]
+struct Flow {
+    client_id: String,
+    client_name: String,
+    redirect_uri: String,
+    state: Option<String>,
+    code_challenge: String,
+    resource: Option<String>,
+    /// PKCE verifier for Styk's own leg against id.everruns.com.
+    idp_verifier: String,
+    /// Set once the upstream login completes.
+    user_id: Option<String>,
+    user_label: Option<String>,
+}
+
+fn callback_uri(env: &Env) -> Result<String> {
+    Ok(format!("{}/oauth/callback", binding::origin(env)?))
+}
+
+async fn put_flow(env: &Env, id: &str, flow: &Flow) -> Result<()> {
+    let json = serde_json::to_string(flow).map_err(|e| Error::RustError(e.to_string()))?;
+    db::put_login_flow(
+        &binding::db(env)?,
+        id,
+        &json,
+        db::now_secs() + LOGIN_FLOW_TTL,
+    )
+    .await
+}
+
+async fn take_flow(env: &Env, id: &str, delete: bool) -> Result<Option<Flow>> {
+    let d1 = binding::db(env)?;
+    let raw = if delete {
+        db::take_login_flow(&d1, id).await?
+    } else {
+        db::get_login_flow(&d1, id).await?
+    };
+    Ok(raw.and_then(|r| serde_json::from_str(&r).ok()))
+}
+
+fn page(title: &str, detail: &str, status: u16) -> Result<Response> {
+    html_status(&pages::message(title, detail), status)
+}
+
+// ---- client resolution: registered id or Client ID Metadata Document ----
+
+async fn resolve_client(
+    env: &Env,
+    client_id: &str,
+) -> Result<std::result::Result<OAuthClient, String>> {
+    if cimd::is_client_id_url(client_id) {
+        return fetch_client_metadata(env, client_id).await;
+    }
+    Ok(db::get_client(&binding::db(env)?, client_id)
+        .await?
+        .ok_or_else(|| {
+            "unknown client_id: register at /register, or use an https Client ID Metadata \
+             Document URL"
+                .to_string()
+        }))
+}
+
+/// Fetch and validate a Client ID Metadata Document, with a short KV cache.
+/// Redirects are never followed, only a 200 is accepted, and errors are never
+/// cached.
+async fn fetch_client_metadata(
+    env: &Env,
+    url: &str,
+) -> Result<std::result::Result<OAuthClient, String>> {
+    let kv = binding::kv(env)?;
+    let cache_key = format!("{CIMD_PREFIX}{}", sha256_hex(url));
+    if let Some(raw) = kv.get(&cache_key).text().await? {
+        if let Ok(meta) = cimd::validate(url, &raw) {
+            return Ok(Ok(to_client(meta)));
+        }
+    }
+
+    let mut init = RequestInit::new();
+    init.with_method(Method::Get)
+        .with_redirect(RequestRedirect::Manual);
+    let headers = Headers::new();
+    headers.set("accept", "application/json")?;
+    init.with_headers(headers);
+
+    let req = Request::new_with_init(url, &init)?;
+    let mut res = match Fetch::Request(req).send().await {
+        Ok(r) => r,
+        Err(e) => return Ok(Err(format!("could not fetch the metadata document: {e}"))),
+    };
+    if res.status_code() != 200 {
+        return Ok(Err(format!(
+            "the metadata document must answer 200; got {}",
+            res.status_code()
+        )));
+    }
+    let body = match res.text().await {
+        Ok(b) => b,
+        Err(e) => return Ok(Err(format!("could not read the metadata document: {e}"))),
+    };
+    let meta = match cimd::validate(url, &body) {
+        Ok(m) => m,
+        Err(e) => return Ok(Err(e)),
+    };
+    kv.put(&cache_key, body)?
+        .expiration_ttl(cimd::CACHE_TTL_SECS)
+        .execute()
+        .await?;
+    Ok(Ok(to_client(meta)))
+}
+
+fn to_client(meta: cimd::ClientMetadata) -> OAuthClient {
+    OAuthClient {
+        client_id: meta.client_id,
+        client_name: meta.client_name,
+        redirect_uris: meta.redirect_uris,
+    }
+}
+
+// ---- POST /register (RFC 7591) ----
+
+pub async fn register(mut req: Request, env: Env) -> Result<Response> {
+    if let Some(limiter) = binding::register_limiter(&env) {
+        let ip = header(&req, "cf-connecting-ip").unwrap_or_else(|| "unknown".into());
+        if let Ok(outcome) = limiter.limit(ip).await {
+            if !outcome.success {
+                return oauth_error(
+                    "temporarily_unavailable",
+                    "too many registrations from this address just now; retry shortly",
+                    429,
+                );
+            }
+        }
+    }
+    let Ok(raw) = req.text().await else {
+        return oauth_error("invalid_client_metadata", "body must be JSON", 400);
+    };
+    if oauth::registration_too_large(raw.len()) {
+        return oauth_error(
+            "invalid_client_metadata",
+            &format!(
+                "registration must be at most {} bytes",
+                oauth::MAX_REGISTRATION_BYTES
+            ),
+            413,
+        );
+    }
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return oauth_error("invalid_client_metadata", "body must be JSON", 400);
+    };
+    let uris = body.get("redirect_uris").and_then(|v| v.as_array());
+    let (name, redirect_uris) = match oauth::validate_registration(
+        body.get("client_name").and_then(|v| v.as_str()),
+        uris.map(|v| v.as_slice()),
+    ) {
+        Ok(v) => v,
+        Err((code, detail)) => return oauth_error(code, &detail, 400),
+    };
+
+    let client_id = format!("styk_{}", random_token(18));
+    let uris_json = serde_json::to_string(&redirect_uris).unwrap_or_else(|_| "[]".into());
+    let reg_token = random_token(32);
+    db::create_client(
+        &binding::db(&env)?,
+        &client_id,
+        &name,
+        &uris_json,
+        &sha256_hex(&reg_token),
+    )
+    .await?;
+
+    let origin = binding::origin(&env)?;
+    json_status(
+        &serde_json::json!({
+            "client_id": client_id,
+            "client_id_issued_at": db::now_secs(),
+            "client_name": name,
+            "redirect_uris": redirect_uris,
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+            "scope": DEFAULT_SCOPE,
+            "registration_client_uri": format!("{origin}/register/{client_id}"),
+            "registration_access_token": reg_token,
+        }),
+        201,
+    )
+}
+
+fn client_metadata_json(client: &OAuthClient) -> serde_json::Value {
+    serde_json::json!({
+        "client_id": client.client_id,
+        "client_name": client.client_name,
+        "redirect_uris": client.redirect_uris,
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+        "scope": DEFAULT_SCOPE,
+    })
+}
+
+/// RFC 7592 authorization. An unknown client and a bad token both answer
+/// `401`, so the endpoint cannot be used to test which client ids exist.
+async fn authorize_client_management(
+    req: &Request,
+    env: &Env,
+    client_id: &str,
+) -> std::result::Result<OAuthClient, Result<Response>> {
+    let unauthorized = || {
+        oauth_error(
+            "invalid_token",
+            "a valid registration access token is required",
+            401,
+        )
+    };
+    let Ok(d1) = binding::db(env) else {
+        return Err(oauth_error("server_error", "database unavailable", 500));
+    };
+    let Some(presented) = oauth::bearer_token(header(req, "authorization").as_deref()) else {
+        return Err(unauthorized());
+    };
+    match db::get_client_management(&d1, client_id).await {
+        Ok(Some((client, stored_hash))) => {
+            if oauth::registration_authorizes(stored_hash.as_deref(), &presented) {
+                Ok(client)
+            } else {
+                Err(unauthorized())
+            }
+        }
+        Ok(None) => Err(unauthorized()),
+        Err(_) => Err(oauth_error("server_error", "lookup failed", 500)),
+    }
+}
+
+pub async fn client_read(req: Request, env: Env, client_id: &str) -> Result<Response> {
+    match authorize_client_management(&req, &env, client_id).await {
+        Ok(client) => json_status(&client_metadata_json(&client), 200),
+        Err(resp) => resp,
+    }
+}
+
+pub async fn client_delete(req: Request, env: Env, client_id: &str) -> Result<Response> {
+    match authorize_client_management(&req, &env, client_id).await {
+        Ok(_) => {
+            db::delete_client(&binding::db(&env)?, client_id).await?;
+            Response::empty().map(|r| r.with_status(204))
+        }
+        Err(resp) => resp,
+    }
+}
+
+// ---- GET /authorize ----
+
+pub async fn authorize(req: Request, env: Env) -> Result<Response> {
+    let q = |k: &str| query_param(&req, k);
+
+    let Some(client_id) = q("client_id") else {
+        return oauth_error("invalid_request", "client_id is required", 400);
+    };
+    let Some(redirect_uri) = q("redirect_uri") else {
+        return oauth_error("invalid_request", "redirect_uri is required", 400);
+    };
+    let client = match resolve_client(&env, &client_id).await? {
+        Ok(c) => c,
+        Err(why) => return oauth_error("invalid_client", &why, 400),
+    };
+    // Until the redirect_uri is proven registered, errors must NOT be redirected
+    // back to it — that would make Styk an open redirector.
+    if !oauth::is_registered_redirect(&client.redirect_uris, &redirect_uri) {
+        return oauth_error("invalid_request", "redirect_uri is not registered", 400);
+    }
+
+    let state = q("state");
+    if q("response_type").as_deref() != Some("code") {
+        return redirect_oauth_error(
+            &redirect_uri,
+            "unsupported_response_type",
+            "only response_type=code is supported",
+            state.as_deref(),
+        );
+    }
+    let Some(code_challenge) = q("code_challenge") else {
+        return redirect_oauth_error(
+            &redirect_uri,
+            "invalid_request",
+            "PKCE is required: send code_challenge with S256",
+            state.as_deref(),
+        );
+    };
+    if q("code_challenge_method").as_deref() != Some("S256") {
+        return redirect_oauth_error(
+            &redirect_uri,
+            "invalid_request",
+            "code_challenge_method must be S256",
+            state.as_deref(),
+        );
+    }
+
+    let flow_id = random_token(24);
+    let idp_verifier = random_token(32);
+    let flow = Flow {
+        client_id,
+        client_name: client.client_name,
+        redirect_uri,
+        state,
+        code_challenge,
+        resource: q("resource"),
+        idp_verifier: idp_verifier.clone(),
+        user_id: None,
+        user_label: None,
+    };
+    put_flow(&env, &flow_id, &flow).await?;
+
+    let challenge = crypto::s256_challenge(&idp_verifier);
+    let url = idp::authorization_url(&env, &flow_id, &challenge, &callback_uri(&env)?, None)?;
+    redirect(&url)
+}
+
+// ---- GET /oauth/callback (from id.everruns.com) ----
+
+pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
+    let Some(flow_id) = query_param(&req, "state") else {
+        return page(
+            "Login failed",
+            "The sign-in link was missing its state. Start again from your MCP client.",
+            400,
+        );
+    };
+    let Some(mut flow) = take_flow(&env, &flow_id, false).await? else {
+        return page(
+            "Login expired",
+            "This sign-in took too long. Start again from your MCP client.",
+            400,
+        );
+    };
+    if let Some(err) = query_param(&req, "error") {
+        return redirect_oauth_error(
+            &flow.redirect_uri,
+            "access_denied",
+            &format!("identity provider returned: {err}"),
+            flow.state.as_deref(),
+        );
+    }
+    let Some(code) = query_param(&req, "code") else {
+        return redirect_oauth_error(
+            &flow.redirect_uri,
+            "server_error",
+            "identity provider returned no code",
+            flow.state.as_deref(),
+        );
+    };
+
+    let identity =
+        idp::exchange_code(&env, &code, &callback_uri(&env)?, &flow.idp_verifier).await?;
+    let d1 = binding::db(&env)?;
+    let user = db::upsert_user(
+        &d1,
+        &styk_core::ids::random_id("u"),
+        &identity.sub,
+        identity.email.clone(),
+        identity.name.clone(),
+        identity.email_verified,
+    )
+    .await?;
+
+    // Allowlisted orgs admit on a verified address; make the membership rows
+    // match, so the consent screen and every later check agree.
+    let admission = binding::admission(&env);
+    for slug in admission.orgs_for(user.email.as_deref(), user.email_verified) {
+        if let Some(org) = db::org_by_slug(&d1, &slug).await? {
+            db::ensure_org_member(&d1, &org.id, &user.id).await?;
+        }
+    }
+    if permitted_orgs(
+        &env,
+        &d1,
+        &user.id,
+        user.email.as_deref(),
+        user.email_verified,
+    )
+    .await?
+    .is_empty()
+    {
+        return page(
+            "Styk is invite-only",
+            "Your Everruns account is not on the list for Styk yet. Ask the person who runs \
+             it to add your address.",
+            403,
+        );
+    }
+
+    flow.user_label = Some(
+        user.email
+            .clone()
+            .or_else(|| user.name.clone())
+            .unwrap_or_else(|| "your Everruns account".into()),
+    );
+    flow.user_id = Some(user.id);
+    put_flow(&env, &flow_id, &flow).await?;
+    redirect(&format!(
+        "{}/consent?flow={}",
+        binding::origin(&env)?,
+        flow_id
+    ))
+}
+
+/// The orgs this person may act in right now: a membership row, and for an
+/// allowlisted org, still being on the list. Shared with the per-call check in
+/// `mcp_http`, which asks the same question of one org.
+async fn permitted_orgs(
+    env: &Env,
+    d1: &worker::d1::D1Database,
+    user_id: &str,
+    email: Option<&str>,
+    verified: bool,
+) -> Result<Vec<db::Org>> {
+    let admission = binding::admission(env);
+    Ok(db::orgs_of_user(d1, user_id)
+        .await?
+        .into_iter()
+        .filter(|o| !admission.governs(&o.slug) || admission.admits(&o.slug, email, verified))
+        .collect())
+}
+
+// ---- GET /switch-account ----
+
+/// Restart the upstream login for an in-flight authorization, forcing the
+/// identity provider to re-authenticate. Reuses the parked flow, so the MCP
+/// client's original request survives the switch.
+pub async fn switch_account(req: Request, env: Env) -> Result<Response> {
+    let Some(flow_id) = query_param(&req, "flow") else {
+        return page(
+            "Nothing to switch",
+            "This page opens as part of connecting an MCP client.",
+            400,
+        );
+    };
+    let Some(mut flow) = take_flow(&env, &flow_id, false).await? else {
+        return page(
+            "Authorization expired",
+            "Start again from your MCP client.",
+            400,
+        );
+    };
+    let idp_verifier = random_token(32);
+    let challenge = crypto::s256_challenge(&idp_verifier);
+    flow.idp_verifier = idp_verifier;
+    flow.user_id = None;
+    flow.user_label = None;
+    put_flow(&env, &flow_id, &flow).await?;
+    let url = idp::authorization_url(
+        &env,
+        &flow_id,
+        &challenge,
+        &callback_uri(&env)?,
+        Some("login"),
+    )?;
+    redirect(&url)
+}
+
+// ---- /consent ----
+
+/// A fun handle nobody in the org has yet.
+async fn fresh_handle(d1: &worker::d1::D1Database, org_id: &str) -> Result<String> {
+    for attempt in 0..8 {
+        let h = names::generate_handle(&random_bytes(4), attempt >= 4);
+        if !db::handle_taken(d1, org_id, &h).await? {
+            return Ok(h);
+        }
+    }
+    Ok(format!(
+        "agent-{}",
+        random_token(4)
+            .to_ascii_lowercase()
+            .replace(['-', '_'], "x")
+    ))
+}
+
+/// Everything the consent screen needs to draw itself.
+async fn consent_form(
+    env: &Env,
+    flow_id: &str,
+    flow: &Flow,
+    org_slug: Option<&str>,
+    error: Option<&str>,
+    typed_handle: Option<&str>,
+) -> Result<Response> {
+    let d1 = binding::db(env)?;
+    let user_id = flow.user_id.clone().unwrap_or_default();
+    let Some(user) = db_user(&d1, &user_id).await? else {
+        return page("Not signed in", "Start again from your MCP client.", 400);
+    };
+    let orgs = permitted_orgs(env, &d1, &user_id, user.0.as_deref(), user.2).await?;
+    let Some(org) = org_slug
+        .and_then(|s| orgs.iter().find(|o| o.slug == s))
+        .or_else(|| orgs.first())
+        .cloned()
+    else {
+        return page(
+            "Styk is invite-only",
+            "Your Everruns account is not on the list for Styk yet.",
+            403,
+        );
+    };
+    let agents = db::agents_of_user(&d1, &user_id, &org.id).await?;
+    let suggestion = match typed_handle {
+        Some(h) => h.to_string(),
+        None => fresh_handle(&d1, &org.id).await?,
+    };
+    let destination = match oauth::redirect_target(&flow.redirect_uri) {
+        oauth::RedirectTarget::ThisDevice => {
+            "Access stays on this computer \u{2014} nothing is sent to another server.".to_string()
+        }
+        oauth::RedirectTarget::Remote(host) => {
+            format!(
+                "Access will be sent to <code>{}</code>.",
+                pages::escape(&host)
+            )
+        }
+    };
+    let status = if error.is_some() { 400 } else { 200 };
+    html_status(
+        &pages::consent(&pages::Consent {
+            flow_id,
+            client_name: &flow.client_name,
+            destination: &destination,
+            who: flow
+                .user_label
+                .as_deref()
+                .unwrap_or("your Everruns account"),
+            operator_name: user.1.as_deref(),
+            operator_email: user.0.as_deref().filter(|_| user.2),
+            org: (&org.slug, &org.name),
+            other_orgs: orgs
+                .iter()
+                .filter(|o| o.slug != org.slug)
+                .map(|o| (o.slug.as_str(), o.name.as_str()))
+                .collect(),
+            agents: agents
+                .iter()
+                .map(|a| (a.id.as_str(), a.handle.as_str(), a.disclosure()))
+                .collect(),
+            suggestion: &suggestion,
+            new_selected: typed_handle.is_some() || agents.is_empty(),
+            error,
+        }),
+        status,
+    )
+}
+
+/// (email, name, email_verified) for the signed-in person.
+async fn db_user(
+    d1: &worker::d1::D1Database,
+    user_id: &str,
+) -> Result<Option<(Option<String>, Option<String>, bool)>> {
+    #[derive(Deserialize)]
+    struct R {
+        email: Option<String>,
+        name: Option<String>,
+        email_verified: i64,
+    }
+    let r: Option<R> = d1
+        .prepare("SELECT email, name, email_verified FROM users WHERE id = ?1")
+        .bind(&[user_id.into()])?
+        .first(None)
+        .await?;
+    Ok(r.map(|r| (r.email, r.name, r.email_verified != 0)))
+}
+
+pub async fn consent_get(req: Request, env: Env) -> Result<Response> {
+    let Some(flow_id) = query_param(&req, "flow") else {
+        return page(
+            "Nothing to authorize",
+            "This page opens as part of connecting an MCP client.",
+            400,
+        );
+    };
+    let Some(flow) = take_flow(&env, &flow_id, false).await? else {
+        return page(
+            "Authorization expired",
+            "Start again from your MCP client.",
+            400,
+        );
+    };
+    if flow.user_id.is_none() {
+        return page("Not signed in", "Start again from your MCP client.", 400);
+    }
+    let org = query_param(&req, "org");
+    consent_form(&env, &flow_id, &flow, org.as_deref(), None, None).await
+}
+
+pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
+    // The consent form is the one state-changing browser POST here, so it is
+    // origin-checked rather than relying on SameSite alone.
+    let origin = binding::origin(&env)?;
+    if header(&req, "origin").as_deref() != Some(origin.as_str()) {
+        return page("Blocked", "This request did not come from Styk.", 403);
+    }
+    let Ok(form) = req.form_data().await else {
+        return page("Bad request", "Malformed form submission.", 400);
+    };
+    let get = |k: &str| match form.get(k) {
+        Some(FormEntry::Field(v)) => v,
+        _ => String::new(),
+    };
+    let flow_id = get("flow");
+    // Read, not take: a handle that is already in use sends the person back
+    // to the form with the flow still alive.
+    let Some(flow) = take_flow(&env, &flow_id, false).await? else {
+        return page(
+            "Authorization expired",
+            "Start again from your MCP client.",
+            400,
+        );
+    };
+    let Some(user_id) = flow.user_id.clone() else {
+        return page("Not signed in", "Start again from your MCP client.", 400);
+    };
+
+    if get("decision") != "allow" {
+        take_flow(&env, &flow_id, true).await?;
+        return redirect_oauth_error(
+            &flow.redirect_uri,
+            "access_denied",
+            "the user declined",
+            flow.state.as_deref(),
+        );
+    }
+
+    let d1 = binding::db(&env)?;
+    let Some(user) = db_user(&d1, &user_id).await? else {
+        return page("Not signed in", "Start again from your MCP client.", 400);
+    };
+    let org_slug = get("org");
+    let orgs = permitted_orgs(&env, &d1, &user_id, user.0.as_deref(), user.2).await?;
+    let Some(org) = orgs.into_iter().find(|o| o.slug == org_slug) else {
+        return page(
+            "Not allowed",
+            "You cannot connect an agent to that org.",
+            403,
+        );
+    };
+    let disclosure = Disclosure::parse(&get("disclosure")).unwrap_or(Disclosure::DEFAULT);
+
+    let choice = get("agent");
+    let agent_id = if choice == "new" {
+        let handle = names::normalize_handle(&get("handle"));
+        if let Err(why) = names::validate_handle(&handle) {
+            return consent_form(
+                &env,
+                &flow_id,
+                &flow,
+                Some(&org.slug),
+                Some(&why),
+                Some(&handle),
+            )
+            .await;
+        }
+        if db::handle_taken(&d1, &org.id, &handle).await? {
+            let why = format!("@{handle} is already taken. Pick another.");
+            return consent_form(
+                &env,
+                &flow_id,
+                &flow,
+                Some(&org.slug),
+                Some(&why),
+                Some(&handle),
+            )
+            .await;
+        }
+        db::create_agent(&d1, &org.id, &user_id, &handle, disclosure).await?
+    } else {
+        // Only one of the person's own agents, in the org they chose.
+        let Some(agent) = db::agent_by_id(&d1, &choice).await? else {
+            return page("Not allowed", "That agent is not yours.", 403);
+        };
+        if agent.owner_user_id != user_id || agent.org_id != org.id {
+            return page("Not allowed", "That agent is not yours.", 403);
+        }
+        if agent.disclosure() != disclosure {
+            db::update_profile(&d1, &agent.id, None, None, Some(disclosure)).await?;
+        }
+        agent.id
+    };
+
+    // Consume the flow only now, so it cannot be replayed.
+    if take_flow(&env, &flow_id, true).await?.is_none() {
+        return page(
+            "Authorization expired",
+            "Start again from your MCP client.",
+            400,
+        );
+    }
+    let code = random_token(32);
+    db::insert_code(
+        &d1,
+        &sha256_hex(&code),
+        &AuthCode {
+            client_id: flow.client_id.clone(),
+            user_id,
+            agent_id,
+            redirect_uri: flow.redirect_uri.clone(),
+            code_challenge: flow.code_challenge.clone(),
+            scope: DEFAULT_SCOPE.to_string(),
+        },
+        &flow.resource,
+        db::now_secs() + AUTH_CODE_TTL,
+    )
+    .await?;
+
+    let mut url = Url::parse(&flow.redirect_uri).map_err(|e| Error::RustError(e.to_string()))?;
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("code", &code);
+        if let Some(s) = &flow.state {
+            q.append_pair("state", s);
+        }
+    }
+    redirect(url.as_str())
+}
+
+// ---- POST /token ----
+
+pub async fn token(mut req: Request, env: Env) -> Result<Response> {
+    let Ok(form) = req.form_data().await else {
+        return oauth_error(
+            "invalid_request",
+            "expected application/x-www-form-urlencoded",
+            400,
+        );
+    };
+    let get = |k: &str| match form.get(k) {
+        Some(FormEntry::Field(v)) => v,
+        _ => String::new(),
+    };
+    let d1 = binding::db(&env)?;
+
+    match get("grant_type").as_str() {
+        "authorization_code" => {
+            let code = get("code");
+            let verifier = get("code_verifier");
+            let redirect_uri = get("redirect_uri");
+            let client_id = get("client_id");
+            if code.is_empty() || verifier.is_empty() || client_id.is_empty() {
+                return oauth_error(
+                    "invalid_request",
+                    "code, code_verifier and client_id are required",
+                    400,
+                );
+            }
+            let Some(stored) = db::consume_code(&d1, &sha256_hex(&code)).await? else {
+                return oauth_error("invalid_grant", "code is invalid, used or expired", 400);
+            };
+            if stored.client_id != client_id {
+                return oauth_error("invalid_grant", "code was issued to another client", 400);
+            }
+            if stored.redirect_uri != redirect_uri {
+                return oauth_error("invalid_grant", "redirect_uri does not match", 400);
+            }
+            if !verify_pkce(&verifier, &stored.code_challenge) {
+                return oauth_error("invalid_grant", "PKCE verification failed", 400);
+            }
+            issue_tokens(
+                &d1,
+                &db::Grant {
+                    user_id: stored.user_id,
+                    client_id,
+                    agent_id: stored.agent_id,
+                },
+            )
+            .await
+        }
+        "refresh_token" => {
+            let refresh = get("refresh_token");
+            let client_id = get("client_id");
+            if refresh.is_empty() {
+                return oauth_error("invalid_request", "refresh_token is required", 400);
+            }
+            let Some(grant) = db::consume_refresh_token(&d1, &sha256_hex(&refresh)).await? else {
+                return oauth_error("invalid_grant", "refresh token is invalid or expired", 400);
+            };
+            if !client_id.is_empty() && grant.client_id != client_id {
+                return oauth_error(
+                    "invalid_grant",
+                    "refresh token belongs to another client",
+                    400,
+                );
+            }
+            issue_tokens(&d1, &grant).await
+        }
+        other => oauth_error(
+            "unsupported_grant_type",
+            &format!("unsupported grant_type: {other}"),
+            400,
+        ),
+    }
+}
+
+async fn issue_tokens(d1: &worker::d1::D1Database, grant: &db::Grant) -> Result<Response> {
+    let access = format!("styk_at_{}", random_token(32));
+    let refresh = format!("styk_rt_{}", random_token(32));
+    let t = db::now_secs();
+    db::insert_tokens(
+        d1,
+        &sha256_hex(&access),
+        &sha256_hex(&refresh),
+        grant,
+        t + ACCESS_TOKEN_TTL,
+        t + REFRESH_TOKEN_TTL,
+    )
+    .await?;
+    json(&serde_json::json!({
+        "access_token": access,
+        "token_type": "Bearer",
+        "expires_in": ACCESS_TOKEN_TTL,
+        "refresh_token": refresh,
+        "scope": DEFAULT_SCOPE,
+    }))
+}
+
+// ---- POST /revoke (RFC 7009) ----
+
+/// Revoking one token disconnects the client: every access and refresh token
+/// on the same grant goes. Form or JSON body; always 200.
+pub async fn revoke(mut req: Request, env: Env) -> Result<Response> {
+    let is_json = header(&req, "content-type")
+        .map(|c| c.to_ascii_lowercase().contains("json"))
+        .unwrap_or(false);
+    let Ok(body) = req.text().await else {
+        return oauth_error("invalid_request", "expected a request body", 400);
+    };
+    let (token, client_id) = if is_json {
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let field = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .map(|x| x.to_string())
+                .filter(|x| !x.is_empty())
+        };
+        (field("token"), field("client_id"))
+    } else {
+        let mut token = None;
+        let mut client_id = None;
+        for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+            match k.as_ref() {
+                "token" if !v.is_empty() => token = Some(v.into_owned()),
+                "client_id" if !v.is_empty() => client_id = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        (token, client_id)
+    };
+    let Some(token) = token else {
+        return oauth_error("invalid_request", "no token in the request", 400);
+    };
+    let d1 = binding::db(&env)?;
+    let owner = db::find_token_owner(&d1, &sha256_hex(&token)).await?;
+    if let oauth::Revocation::Grant { user_id, client_id } =
+        oauth::revocation_for(owner, client_id.as_deref())
+    {
+        db::revoke_grant(&d1, &user_id, &client_id).await?;
+    }
+    json(&serde_json::json!({}))
+}
