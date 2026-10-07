@@ -28,8 +28,9 @@ what order.
 ## Configuration
 
 Non-secret configuration is in `wrangler.jsonc` `vars`. Secrets are Worker
-secrets, mirrored in Doppler as `STYK_*`; the deploy workflow writes any that
-Doppler holds, so Doppler is the one place to set them.
+secrets, mirrored in Doppler project `styk`, config `prod`, as `STYK_*`; the
+deploy workflow writes any that Doppler holds, so Doppler is the one place to
+set them.
 
 | Secret | Doppler | What it is |
 |---|---|---|
@@ -53,11 +54,12 @@ These need someone with access outside the repository, once:
 1. Register Styk as a client at `id.everruns.com` with the redirect URI
    `https://styk.everruns.com/oauth/callback`. Put the returned client id in
    `IDP_CLIENT_ID` and the secret in Doppler as `STYK_IDP_CLIENT_SECRET`.
+   Done: the client is `evid_client_GtTjizoaA6UE`.
 2. Put a random value of at least 32 characters in Doppler as
    `STYK_WEBHOOK_KEY`.
-3. Add the `DOPPLER_TOKEN` GitHub secret to `everruns/styk` (a service token
-   for the config that already holds the Cloudflare credentials stend deploys
-   with).
+3. Add the `DOPPLER_TOKEN` GitHub secret to `everruns/styk`: a service token
+   for `styk`/`prod`, which must also hold `CLOUDFLARE_API_TOKEN` and
+   `CLOUDFLARE_ACCOUNT_ID` for the account stend deploys to.
 4. Run the deploy workflow, then `just domains` with a token that may attach
    Workers domains on `everruns.com`.
 5. Add the smoke account's email to `smoke` in `ORG_ADMISSION`.

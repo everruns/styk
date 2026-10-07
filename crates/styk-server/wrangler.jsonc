@@ -26,8 +26,8 @@
     "ORIGIN": "https://styk.everruns.com",
     "IDP_ISSUER": "https://id.everruns.com",
     // Styk's own registration at id.everruns.com. Not a secret: the matching
-    // IDP_CLIENT_SECRET is a Worker secret. Set once the client is registered.
-    "IDP_CLIENT_ID": "evid_client_styk_unregistered",
+    // IDP_CLIENT_SECRET is a Worker secret.
+    "IDP_CLIENT_ID": "evid_client_GtTjizoaA6UE",
     // Who may use each org, by verified email (styk_core::admission). Styk is
     // internal while this list is short: id.everruns.com has open signup, so
     // an org not listed here admits only people with a membership row, and an
