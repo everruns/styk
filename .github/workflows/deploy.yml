@@ -74,7 +74,7 @@ jobs:
           set -euo pipefail
           npm install -g wrangler@4
           doppler run -- wrangler d1 migrations apply styk --remote 2>&1 | tee /tmp/out.log \
-            || { echo "::error::migrate: $(grep -iE 'error|code:' /tmp/out.log | head -3 | tr '\n' ' ')"; exit 1; }
+            || { echo "::error::migrate: $(grep -iE 'error|code:' /tmp/out.log | head -3 | sed 's/\x1b\[[0-9;]*m//g' | tr '\n' ' ')"; exit 1; }
 
   deploy:
     name: build · wrangler deploy · styk.everruns.com
@@ -112,7 +112,7 @@ jobs:
           npm install -g wrangler@4
           # Scoped Doppler token injects CLOUDFLARE_API_TOKEN + ACCOUNT_ID.
           doppler run -- wrangler deploy 2>&1 | tee /tmp/out.log \
-            || { echo "::error::deploy: $(grep -iE 'error|code:' /tmp/out.log | head -3 | tr '\n' ' ')"; exit 1; }
+            || { echo "::error::deploy: $(grep -iE 'error|code:' /tmp/out.log | head -3 | sed 's/\x1b\[[0-9;]*m//g' | tr '\n' ' ')"; exit 1; }
 
       - name: Verify the deployed version answers
         run: curl -fsS https://styk.everruns.com/health
@@ -136,7 +136,7 @@ jobs:
           DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
         run: |
           set -uo pipefail
-          run() { "$@" 2>&1 | tee -a /tmp/out.log || { echo "::error::smoke: $(grep -E 'FAIL|rror|did not|refused' /tmp/out.log | tail -2 | tr '\n' ' ')"; exit 1; }; }
+          run() { "$@" 2>&1 | tee -a /tmp/out.log || { echo "::error::smoke: $(grep -E 'FAIL|rror|did not|refused' /tmp/out.log | tail -2 | sed 's/\x1b\[[0-9;]*m//g' | tr '\n' ' ')"; exit 1; }; }
           run env HANDLE=smoke-alpha doppler run -- python3 scripts/oauth-login.py
           run env HANDLE=smoke-beta doppler run -- python3 scripts/oauth-login.py
           run python3 scripts/smoke.py
