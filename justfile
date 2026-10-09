@@ -38,6 +38,13 @@ check: check-okf
 domains:
     bash scripts/attach-domains.sh
 
+# Write the Worker secrets from Doppler (styk/prod): once before the first
+# real sign-in, and again only when one is rotated. Values go to wrangler on
+# stdin and never reach the terminal. With a personal Doppler login, run
+# `doppler setup -p styk -c prod` in this repo first.
+secrets:
+    cd crates/styk-server && doppler run -- sh -c 'printf %s "$STYK_IDP_CLIENT_SECRET" | npx wrangler secret put IDP_CLIENT_SECRET && printf %s "$STYK_WEBHOOK_KEY" | npx wrangler secret put WEBHOOK_KEY'
+
 # Deploy the Worker. Needs CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID in env.
 deploy:
     cd crates/styk-server && npx wrangler deploy

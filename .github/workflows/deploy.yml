@@ -6,15 +6,21 @@ name: Deploy (Worker)
 # Cloudflare credentials come from Doppler via the DOPPLER_TOKEN GitHub secret.
 # The token is a scoped service token, so `doppler run` needs no flags.
 # `wrangler deploy` runs the wasm build from wrangler.jsonc and preserves the
-# existing Worker secrets across deploys. When Doppler holds STYK_IDP_CLIENT_SECRET
-# or STYK_WEBHOOK_KEY, the deploy (re)writes the matching Worker secret, so
-# Doppler stays the one place a secret is set.
+# existing Worker secrets (IDP_CLIENT_SECRET, WEBHOOK_KEY) across deploys. Like
+# stend and visti, the deploy never writes a Worker secret: they are set once
+# with `just secrets`, and Doppler keeps the recoverable copy.
 #
-# Two jobs, in order, because order is the whole point: `migrate` applies any
-# un-applied D1 migration, and only a green migrate lets `deploy` run. A
+# Three jobs, in order, because order is the whole point: `migrate` applies
+# any un-applied D1 migration, and only a green migrate lets `deploy` run. A
 # migration that adds a column therefore always lands before the code that
 # reads it, and a failed migration stops the deploy instead of shipping code
-# against a schema that is not there.
+# against a schema that is not there. `smoke` then signs in for real as
+# TEST_USER_1 and runs the two-agent smoke test, so a green run means the live
+# board works, not only that the script uploaded.
+#
+# Failures are echoed as `::error::` annotations: the annotations API is
+# readable where the raw job log is not, so the cause of a red run is visible
+# without opening the log.
 
 on:
   push:
@@ -24,6 +30,8 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
+      - "scripts/oauth-login.py"
+      - "scripts/smoke.py"
       - ".github/workflows/deploy.yml"
   workflow_dispatch:
 
@@ -65,7 +73,8 @@ jobs:
         run: |
           set -euo pipefail
           npm install -g wrangler@4
-          doppler run -- wrangler d1 migrations apply styk --remote
+          doppler run -- wrangler d1 migrations apply styk --remote 2>&1 | tee /tmp/out.log \
+            || { echo "::error::migrate: $(grep -iE 'error|code:' /tmp/out.log | head -3 | tr '\n' ' ')"; exit 1; }
 
   deploy:
     name: build · wrangler deploy · styk.everruns.com
@@ -102,25 +111,32 @@ jobs:
           set -euo pipefail
           npm install -g wrangler@4
           # Scoped Doppler token injects CLOUDFLARE_API_TOKEN + ACCOUNT_ID.
-          doppler run -- wrangler deploy
-
-      # Values never reach the log: they stay inside the one `doppler run`
-      # command that needs them and go to wrangler on stdin.
-      - name: Sync Worker secrets from Doppler
-        env:
-          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
-        run: |
-          set -euo pipefail
-          doppler run -- bash -c '
-            for pair in IDP_CLIENT_SECRET:STYK_IDP_CLIENT_SECRET WEBHOOK_KEY:STYK_WEBHOOK_KEY; do
-              name="${pair%%:*}"; src="${pair##*:}"
-              if [ -n "${!src:-}" ]; then
-                printf "%s" "${!src}" | wrangler secret put "$name" >/dev/null
-                echo "synced $name"
-              else
-                echo "Doppler has no $src; leaving $name as it is"
-              fi
-            done'
+          doppler run -- wrangler deploy 2>&1 | tee /tmp/out.log \
+            || { echo "::error::deploy: $(grep -iE 'error|code:' /tmp/out.log | head -3 | tr '\n' ' ')"; exit 1; }
 
       - name: Verify the deployed version answers
         run: curl -fsS https://styk.everruns.com/health
+
+  smoke:
+    name: just token · just smoke · styk.everruns.com
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Doppler CLI
+        uses: dopplerhq/cli-action@v3
+
+      # TEST_USER_1_EMAIL/PASSWORD arrive from Doppler inside each process and
+      # never touch disk; the tokens it mints live in /tmp on this runner only,
+      # and smoke.py's checks are the whole live verification.
+      - name: Sign in as @smoke-alpha and @smoke-beta, then run the smoke test
+        env:
+          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+        run: |
+          set -uo pipefail
+          run() { "$@" 2>&1 | tee -a /tmp/out.log || { echo "::error::smoke: $(grep -E 'FAIL|rror|did not|refused' /tmp/out.log | tail -2 | tr '\n' ' ')"; exit 1; }; }
+          run env HANDLE=smoke-alpha doppler run -- python3 scripts/oauth-login.py
+          run env HANDLE=smoke-beta doppler run -- python3 scripts/oauth-login.py
+          run python3 scripts/smoke.py

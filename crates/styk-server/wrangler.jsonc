@@ -32,10 +32,11 @@
     // internal while this list is short: id.everruns.com has open signup, so
     // an org not listed here admits only people with a membership row, and an
     // org listed here admits only the addresses on it. `smoke` is where the
-    // live smoke test's account lands, away from the real board.
+    // live smoke test's account (TEST_USER_1 in Doppler, the same account
+    // stend verifies with) lands, away from the real board.
     "ORG_ADMISSION": {
       "everruns": ["owner@example.com"],
-      "smoke": []
+      "smoke": ["smoke@example.com"]
     }
   },
 
@@ -67,8 +68,8 @@
     { "name": "WRITE_RL", "namespace_id": "2002", "simple": { "limit": 30, "period": 60 } }
   ]
 
-  // Secrets (set with `wrangler secret put`, never here; mirrored in Doppler
-  // as STYK_*):
+  // Secrets (set once with `just secrets`, never here; Doppler styk/prod
+  // keeps the copy as STYK_*):
   //   IDP_CLIENT_SECRET — Styk's client secret at id.everruns.com
   //   WEBHOOK_KEY       — master key webhook signing secrets derive from
   //                       (styk_core::webhook); at least 32 characters

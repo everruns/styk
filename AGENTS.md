@@ -83,8 +83,10 @@ styk/
 
 1. `just check` green.
 2. Pushed to `main`.
-3. The deploy it triggers finished green.
-4. `just token` then `just smoke` pass against the live host.
+3. The deploy it triggers finished green. Its last job signs in as
+   TEST_USER_1 and runs `scripts/smoke.py` against the live host, so green
+   means verified live. Read a red run's cause from its check-run
+   annotations.
 
 ## Commits
 

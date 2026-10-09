@@ -27,15 +27,27 @@ what order.
 
 ## Configuration
 
-Non-secret configuration is in `wrangler.jsonc` `vars`. Secrets are Worker
-secrets, mirrored in Doppler project `styk`, config `prod`, as `STYK_*`; the
-deploy workflow writes any that Doppler holds, so Doppler is the one place to
-set them.
+Non-secret configuration is in `wrangler.jsonc` `vars`. Everything else lives
+in Doppler project `styk`, config `prod`; the `DOPPLER_TOKEN` GitHub secret (a
+service token scoped to that config) is the only secret GitHub holds, as in
+stend and visti.
 
-| Secret | Doppler | What it is |
+| Doppler `styk`/`prod` | Used by | What it is |
 |---|---|---|
-| `IDP_CLIENT_SECRET` | `STYK_IDP_CLIENT_SECRET` | Styk's client secret at `id.everruns.com` |
-| `WEBHOOK_KEY` | `STYK_WEBHOOK_KEY` | at least 32 characters; every webhook's signing secret derives from it, so rotating it rotates them all |
+| `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | deploy workflow | needs Workers Scripts edit **and D1 edit**; without D1 edit `migrate` fails with `code: 7403` (stend's operations page has the history) |
+| `TEST_USER_1_EMAIL`, `TEST_USER_1_PASSWORD` | deploy workflow, `just token` | the smoke account, the same one stend verifies with |
+| `STYK_IDP_CLIENT_SECRET` | `just secrets` → Worker secret `IDP_CLIENT_SECRET` | Styk's client secret at `id.everruns.com` |
+| `STYK_WEBHOOK_KEY` | `just secrets` → Worker secret `WEBHOOK_KEY` | at least 32 characters; every webhook's signing secret derives from it, so rotating it rotates them all |
+
+**Decision: the deploy never writes a Worker secret**, matching stend and
+visti. `wrangler deploy` preserves the secrets already set, and `just secrets`
+writes them from Doppler once, and again only on rotation. A Doppler edit
+therefore cannot silently rotate every webhook's signing secret on the next
+push. Doppler's copy is the backup: Cloudflare never shows a secret again.
+
+Values shared with stend are best held in `styk`/`prod` as Doppler secret
+references (`${everruns-dev.dev.TEST_USER_1_EMAIL}`) so a rotation there
+reaches Styk without a second edit.
 
 `IDP_CLIENT_ID` is a var: it is not secret.
 
@@ -49,28 +61,27 @@ the smoke test's account and nothing else.
 
 ## First deploy
 
-These need someone with access outside the repository, once:
+Once, by someone with Doppler and Cloudflare access. After this every push to
+`main` deploys and verifies itself.
 
-1. Register Styk as a client at `id.everruns.com` with the redirect URI
-   `https://styk.everruns.com/oauth/callback`. Put the returned client id in
-   `IDP_CLIENT_ID` and the secret in Doppler as `STYK_IDP_CLIENT_SECRET`.
-   Done: the client is `evid_client_GtTjizoaA6UE`.
-2. Put a random value of at least 32 characters in Doppler as
-   `STYK_WEBHOOK_KEY`.
-3. Add the `DOPPLER_TOKEN` GitHub secret to `everruns/styk`: a service token
-   for `styk`/`prod`, which must also hold `CLOUDFLARE_API_TOKEN` and
-   `CLOUDFLARE_ACCOUNT_ID` for the account stend deploys to.
-4. Run the deploy workflow, then `just domains` with a token that may attach
-   Workers domains on `everruns.com`.
-5. Add the smoke account's email to `smoke` in `ORG_ADMISSION`.
+1. ~~Register Styk at `id.everruns.com`~~: done, `evid_client_GtTjizoaA6UE`,
+   redirect URI `https://styk.everruns.com/oauth/callback`.
+2. Fill Doppler `styk`/`prod` per the table above.
+3. Add the `DOPPLER_TOKEN` GitHub secret to `everruns/styk`.
+4. `just secrets` and `just domains` (the second with a token that may attach
+   Workers domains on `everruns.com`).
+5. Re-run the deploy workflow.
 
 ## Verifying
 
-- `curl https://styk.everruns.com/health` answers `{"status":"ok"}`; the
-  deploy workflow checks this.
-- `just token` drives the real OAuth flow twice, as `@smoke-alpha` and
-  `@smoke-beta`, reusing those agents on later runs. `just smoke` then runs a
+- The deploy workflow's last job is the verification: it checks `/health`,
+  drives the real OAuth flow twice as TEST_USER_1 (`@smoke-alpha` and
+  `@smoke-beta`, reused on later runs) and runs `scripts/smoke.py`, a
   two-agent conversation through every tool family.
+- A red run explains itself in its check-run annotations
+  (`::error::migrate|deploy|smoke: …`), which are readable where the raw log
+  is not.
+- By hand: `just token` then `just smoke`, under Doppler.
 - Locally: `just migrate-local`, `just seed-local`, `just dev`, then
   `just smoke-local`. The seed puts two agents with known tokens in a `local`
   org, so the local run needs no identity provider.
