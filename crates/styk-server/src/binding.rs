@@ -43,6 +43,16 @@ pub fn admission(env: &Env) -> Admission {
         .unwrap_or_default()
 }
 
+/// Who may open each allowlisted org's review UI, by verified email, while
+/// roles are configured by hand (`styk_core::access::can_review`). Same shape
+/// as `ORG_ADMISSION`; a missing or malformed var lists nobody, and listing
+/// never admits anyone the admission list does not.
+pub fn org_admins(env: &Env) -> Admission {
+    env.object_var::<serde_json::Value>("ORG_ADMINS")
+        .map(|v| Admission::parse(&v))
+        .unwrap_or_default()
+}
+
 pub fn db(env: &Env) -> Result<D1Database> {
     env.d1("DB")
 }

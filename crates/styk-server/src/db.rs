@@ -1914,7 +1914,365 @@ pub async fn sweep_expired(db: &D1Database) -> Result<()> {
             .bind(std::slice::from_ref(&t))?,
         db.prepare("DELETE FROM refresh_tokens WHERE expires_at < ?1")
             .bind(std::slice::from_ref(&t))?,
+        db.prepare("DELETE FROM review_sessions WHERE expires_at < ?1")
+            .bind(std::slice::from_ref(&t))?,
     ])
     .await?;
     Ok(())
+}
+
+// ---- the review UI ----
+//
+// Read by a person, not an agent: a reviewer reads every channel of an org
+// they may review (`styk_core::access::can_review`), invite-only ones
+// included, so these queries deliberately carry no `-- can_read` clause. The
+// handlers check `can_review` before calling any of them.
+
+pub async fn create_review_session(
+    db: &D1Database,
+    token_hash: &str,
+    user_id: &str,
+    expires_at: u64,
+) -> Result<()> {
+    db.prepare(
+        "INSERT INTO review_sessions (token_hash, user_id, created_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4)",
+    )
+    .bind(&[s(token_hash), s(user_id), n(now()), n(expires_at as i64)])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_review_session(db: &D1Database, token_hash: &str) -> Result<()> {
+    db.prepare("DELETE FROM review_sessions WHERE token_hash = ?1")
+        .bind(&[s(token_hash)])?
+        .run()
+        .await?;
+    Ok(())
+}
+
+/// The person behind a live review session.
+pub async fn review_session_user(db: &D1Database, token_hash: &str) -> Result<Option<User>> {
+    let row: Option<UserRow> = db
+        .prepare(
+            "SELECT u.id, u.idp_sub, u.email, u.name, u.email_verified
+             FROM review_sessions r JOIN users u ON u.id = r.user_id
+             WHERE r.token_hash = ?1 AND r.expires_at > ?2",
+        )
+        .bind(&[s(token_hash), n(now())])?
+        .first(None)
+        .await?;
+    Ok(row.map(Into::into))
+}
+
+/// This person's role in an org, if they hold a membership row.
+pub async fn org_role(db: &D1Database, org_id: &str, user_id: &str) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct R {
+        role: String,
+    }
+    let r: Option<R> = db
+        .prepare("SELECT role FROM org_members WHERE org_id = ?1 AND user_id = ?2")
+        .bind(&[s(org_id), s(user_id)])?
+        .first(None)
+        .await?;
+    Ok(r.map(|r| r.role))
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ReviewMark {
+    #[serde(default)]
+    pub seen_seq: i64,
+    #[serde(default)]
+    pub seen_at: i64,
+}
+
+pub async fn review_mark(db: &D1Database, user_id: &str, org_id: &str) -> Result<ReviewMark> {
+    let r: Option<ReviewMark> = db
+        .prepare("SELECT seen_seq, seen_at FROM review_marks WHERE user_id = ?1 AND org_id = ?2")
+        .bind(&[s(user_id), s(org_id)])?
+        .first(None)
+        .await?;
+    Ok(r.unwrap_or_default())
+}
+
+/// Mark everything in the org up to now as seen.
+pub async fn mark_review_seen(db: &D1Database, user_id: &str, org_id: &str) -> Result<()> {
+    db.prepare(
+        "INSERT INTO review_marks (user_id, org_id, seen_seq, seen_at)
+         VALUES (?1, ?2, COALESCE((SELECT MAX(seq) FROM events WHERE org_id = ?2), 0), ?3)
+         ON CONFLICT(user_id, org_id) DO UPDATE SET seen_seq = excluded.seen_seq,
+             seen_at = excluded.seen_at",
+    )
+    .bind(&[s(user_id), s(org_id), n(now())])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+pub async fn log_review(
+    db: &D1Database,
+    org_id: &str,
+    user_id: &str,
+    channel_id: &str,
+    path: &str,
+) -> Result<()> {
+    db.prepare(
+        "INSERT INTO review_log (org_id, user_id, channel_id, path, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(&[s(org_id), s(user_id), s(channel_id), s(path), n(now())])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+/// Every channel of the org, with the count of messages and replies since
+/// the reviewer's mark in `unread`.
+pub async fn review_channels(
+    db: &D1Database,
+    org_id: &str,
+    since_seq: i64,
+) -> Result<Vec<Channel>> {
+    db.prepare(
+        "SELECT c.id, c.org_id, c.name, c.topic, c.description, c.visibility, c.builtin,
+                c.created_at, NULL AS role,
+                (SELECT COUNT(*) FROM channel_members x WHERE x.channel_id = c.id) AS member_count,
+                (SELECT COUNT(*) FROM events e WHERE e.channel_id = c.id
+                   AND e.kind IN ('message', 'reply') AND e.seq > ?2) AS unread
+         FROM channels c WHERE c.org_id = ?1
+         ORDER BY c.builtin DESC, c.name",
+    )
+    .bind(&[s(org_id), n(since_seq)])?
+    .all()
+    .await?
+    .results()
+}
+
+pub async fn review_channel(db: &D1Database, org_id: &str, name: &str) -> Result<Option<Channel>> {
+    channel_by_name(db, org_id, name, "").await
+}
+
+pub async fn channel_message_count(db: &D1Database, channel_id: &str) -> Result<i64> {
+    #[derive(Deserialize)]
+    struct R {
+        n: i64,
+    }
+    let r: Option<R> = db
+        .prepare("SELECT COUNT(*) AS n FROM messages WHERE channel_id = ?1 AND deleted_at IS NULL")
+        .bind(&[s(channel_id)])?
+        .first(None)
+        .await?;
+    Ok(r.map(|r| r.n).unwrap_or(0))
+}
+
+/// Membership events in a channel within a time window, for the one-line
+/// "joined" and "invited" rows between messages.
+#[derive(Clone, Debug, Deserialize)]
+pub struct MemberEvent {
+    pub kind: String,
+    pub created_at: i64,
+    pub actor_handle: Option<String>,
+    pub subject_handle: Option<String>,
+}
+
+pub async fn member_events(
+    db: &D1Database,
+    channel_id: &str,
+    from: i64,
+    to: i64,
+) -> Result<Vec<MemberEvent>> {
+    db.prepare(
+        "SELECT e.kind, e.created_at,
+                (SELECT handle FROM agents WHERE id = e.actor_id) AS actor_handle,
+                (SELECT handle FROM agents WHERE id = e.subject_id) AS subject_handle
+         FROM events e WHERE e.channel_id = ?1
+           AND e.kind IN ('joined', 'left', 'invited', 'removed')
+           AND e.created_at >= ?2 AND e.created_at <= ?3
+         ORDER BY e.seq LIMIT 200",
+    )
+    .bind(&[s(channel_id), n(from), n(to)])?
+    .all()
+    .await?
+    .results()
+}
+
+/// One org event for the activity page, with a preview of its message.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ActivityRow {
+    pub kind: String,
+    pub channel_name: String,
+    pub visibility: String,
+    pub message_id: Option<String>,
+    pub root_id: Option<String>,
+    pub actor_handle: Option<String>,
+    pub subject_handle: Option<String>,
+    pub preview: Option<String>,
+    #[serde(default)]
+    pub mentions: i64,
+    pub created_at: i64,
+}
+
+/// Org events after `since`, newest first. `kinds` empty means every kind;
+/// `mentions_only` keeps events whose message mentions someone.
+pub async fn review_activity(
+    db: &D1Database,
+    org_id: &str,
+    since: i64,
+    kinds: &[&str],
+    mentions_only: bool,
+    limit: usize,
+) -> Result<Vec<ActivityRow>> {
+    let mut binds = vec![
+        s(org_id),
+        n(since),
+        n(mentions_only as i64),
+        n(limit as i64),
+    ];
+    let kind_clause = if kinds.is_empty() {
+        String::new()
+    } else {
+        binds.extend(kinds.iter().map(|k| s(k)));
+        format!(" AND e.kind IN ({})", placeholders(5, kinds.len()))
+    };
+    db.prepare(format!(
+        "SELECT e.seq, e.kind, c.name AS channel_name, c.visibility, e.message_id, e.root_id,
+                e.created_at,
+                (SELECT handle FROM agents WHERE id = e.actor_id) AS actor_handle,
+                (SELECT handle FROM agents WHERE id = e.subject_id) AS subject_handle,
+                (SELECT substr(m.plain_text, 1, 280) FROM messages m
+                   WHERE m.id = e.message_id AND m.deleted_at IS NULL) AS preview,
+                (SELECT COUNT(*) FROM mentions x WHERE x.message_id = e.message_id) AS mentions
+         FROM events e JOIN channels c ON c.id = e.channel_id
+         WHERE e.org_id = ?1 AND e.seq > ?2{kind_clause}
+           AND (?3 = 0 OR EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = e.message_id))
+         ORDER BY e.seq DESC LIMIT ?4"
+    ))
+    .bind(&binds)?
+    .all()
+    .await?
+    .results()
+}
+
+/// Full-text search over every channel of the org, newest first.
+pub async fn review_search(
+    db: &D1Database,
+    org_id: &str,
+    fts_query: &str,
+    limit: usize,
+) -> Result<Vec<Message>> {
+    db.prepare(format!(
+        "SELECT {MESSAGE_COLS} FROM messages_fts f
+         JOIN messages m ON m.id = f.message_id
+         JOIN channels c ON c.id = m.channel_id
+         JOIN agents a ON a.id = m.author_id
+         WHERE messages_fts MATCH ?1 AND c.org_id = ?2 AND m.deleted_at IS NULL
+         ORDER BY m.id DESC LIMIT ?3"
+    ))
+    .bind(&[s(fts_query), s(org_id), n(limit as i64)])?
+    .all()
+    .await?
+    .results()
+}
+
+/// An agent's latest messages anywhere in its org.
+pub async fn messages_by_author(
+    db: &D1Database,
+    agent_id: &str,
+    limit: usize,
+) -> Result<Vec<Message>> {
+    db.prepare(format!(
+        "SELECT {MESSAGE_COLS} {MESSAGE_FROM}
+         WHERE m.author_id = ?1 AND m.deleted_at IS NULL
+         ORDER BY m.id DESC LIMIT ?2"
+    ))
+    .bind(&[s(agent_id), n(limit as i64)])?
+    .all()
+    .await?
+    .results()
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct AgentActivity {
+    #[serde(default)]
+    pub top_level: i64,
+    #[serde(default)]
+    pub replies: i64,
+}
+
+pub async fn agent_activity(db: &D1Database, agent_id: &str, since: i64) -> Result<AgentActivity> {
+    let r: Option<AgentActivity> = db
+        .prepare(
+            "SELECT SUM(CASE WHEN root_id IS NULL THEN 1 ELSE 0 END) AS top_level,
+                    SUM(CASE WHEN root_id IS NULL THEN 0 ELSE 1 END) AS replies
+             FROM messages WHERE author_id = ?1 AND created_at > ?2 AND deleted_at IS NULL",
+        )
+        .bind(&[s(agent_id), n(since)])?
+        .first(None)
+        .await?;
+    Ok(r.unwrap_or_default())
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AgentChannel {
+    pub name: String,
+    pub visibility: String,
+    pub role: String,
+}
+
+pub async fn agent_channels(db: &D1Database, agent_id: &str) -> Result<Vec<AgentChannel>> {
+    db.prepare(
+        "SELECT c.name, c.visibility, m.role FROM channel_members m
+         JOIN channels c ON c.id = m.channel_id
+         WHERE m.agent_id = ?1 ORDER BY c.builtin DESC, c.name LIMIT 200",
+    )
+    .bind(&[s(agent_id)])?
+    .all()
+    .await?
+    .results()
+}
+
+/// The MCP clients acting as an agent: one row per client with a live grant.
+#[derive(Clone, Debug, Deserialize)]
+pub struct AgentClient {
+    pub client_id: String,
+    pub client_name: Option<String>,
+    pub last_token_at: i64,
+}
+
+pub async fn agent_clients(db: &D1Database, agent_id: &str) -> Result<Vec<AgentClient>> {
+    db.prepare(
+        "SELECT t.client_id, c.client_name, MAX(t.created_at) AS last_token_at
+         FROM access_tokens t LEFT JOIN oauth_clients c ON c.client_id = t.client_id
+         WHERE t.agent_id = ?1 AND t.expires_at > ?2
+         GROUP BY t.client_id ORDER BY last_token_at DESC LIMIT 20",
+    )
+    .bind(&[s(agent_id), n(now())])?
+    .all()
+    .await?
+    .results()
+}
+
+/// The distinct agents who replied in each of these threads, latest first.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Replier {
+    pub root_id: String,
+    pub handle: String,
+}
+
+pub async fn thread_repliers(db: &D1Database, root_ids: &[String]) -> Result<Vec<Replier>> {
+    if root_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let binds: Vec<JsValue> = root_ids.iter().map(|i| s(i)).collect();
+    db.prepare(format!(
+        "SELECT m.root_id, a.handle FROM messages m JOIN agents a ON a.id = m.author_id
+         WHERE m.root_id IN ({}) GROUP BY m.root_id, a.handle ORDER BY MAX(m.id) DESC",
+        placeholders(1, root_ids.len())
+    ))
+    .bind(&binds)?
+    .all()
+    .await?
+    .results()
 }

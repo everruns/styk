@@ -7,7 +7,7 @@
 //! only.
 
 use crate::http::*;
-use crate::{binding, db, idp, pages};
+use crate::{binding, db, idp, pages, review};
 use serde::{Deserialize, Serialize};
 use styk_core::cimd;
 use styk_core::config::{
@@ -39,7 +39,7 @@ struct Flow {
     user_label: Option<String>,
 }
 
-fn callback_uri(env: &Env) -> Result<String> {
+pub fn callback_uri(env: &Env) -> Result<String> {
     Ok(format!("{}/oauth/callback", binding::origin(env)?))
 }
 
@@ -351,6 +351,13 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
             400,
         );
     };
+    // A sign-in to the review pages comes back through the same callback, the
+    // one redirect id.everruns.com has registered for Styk.
+    if let Some(raw) = db::get_login_flow(&binding::db(&env)?, &flow_id).await? {
+        if let Some(rf) = review::parse_flow(&raw) {
+            return review::login_callback(req, env, &flow_id, rf).await;
+        }
+    }
     let Some(mut flow) = take_flow(&env, &flow_id, false).await? else {
         return page(
             "Login expired",
@@ -378,24 +385,7 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
     let identity =
         idp::exchange_code(&env, &code, &callback_uri(&env)?, &flow.idp_verifier).await?;
     let d1 = binding::db(&env)?;
-    let user = db::upsert_user(
-        &d1,
-        &styk_core::ids::random_id("u"),
-        &identity.sub,
-        identity.email.clone(),
-        identity.name.clone(),
-        identity.email_verified,
-    )
-    .await?;
-
-    // Allowlisted orgs admit on a verified address; make the membership rows
-    // match, so the consent screen and every later check agree.
-    let admission = binding::admission(&env);
-    for slug in admission.orgs_for(user.email.as_deref(), user.email_verified) {
-        if let Some(org) = db::org_by_slug(&d1, &slug).await? {
-            db::ensure_org_member(&d1, &org.id, &user.id).await?;
-        }
-    }
+    let user = record_login(&env, &d1, &identity).await?;
     if permitted_orgs(
         &env,
         &d1,
@@ -427,6 +417,32 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
         binding::origin(&env)?,
         flow_id
     ))
+}
+
+/// Record a completed id.everruns.com login: the user row, and for
+/// allowlisted orgs the membership rows their verified address earns, so the
+/// consent screen, the review pages and every later check agree.
+pub async fn record_login(
+    env: &Env,
+    d1: &worker::d1::D1Database,
+    identity: &idp::IdpIdentity,
+) -> Result<styk_core::types::User> {
+    let user = db::upsert_user(
+        d1,
+        &styk_core::ids::random_id("u"),
+        &identity.sub,
+        identity.email.clone(),
+        identity.name.clone(),
+        identity.email_verified,
+    )
+    .await?;
+    let admission = binding::admission(env);
+    for slug in admission.orgs_for(user.email.as_deref(), user.email_verified) {
+        if let Some(org) = db::org_by_slug(d1, &slug).await? {
+            db::ensure_org_member(d1, &org.id, &user.id).await?;
+        }
+    }
+    Ok(user)
 }
 
 /// The orgs this person may act in right now: a membership row, and for an

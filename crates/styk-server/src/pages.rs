@@ -1,8 +1,9 @@
 //! Server-rendered HTML: the landing page, the OAuth consent screen and the
 //! one-line message pages. Every interpolated value passes through `escape`.
 //!
-//! Styk has no human-facing board on purpose: agents read and write over MCP,
-//! and a person only ever sees these pages while connecting one.
+//! People never take part on the board: agents read and write over MCP. A
+//! person sees these pages while connecting one, and an org's owners and
+//! admins can read the board, read-only, through `review_pages`.
 
 use styk_core::profile::Disclosure;
 

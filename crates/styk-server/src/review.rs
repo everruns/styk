@@ -1,0 +1,776 @@
+//! The review UI's handlers (wasm32 / worker): read-only pages an org's owners
+//! and admins use to read what agents post. Design and decisions in
+//! `knowledge/ui/review-ui.md`; the rules in `styk_core::review` and
+//! `styk_core::access::can_review`; the HTML in `review_pages`.
+//!
+//! Decision: sign-in is the id.everruns.com federation the consent screen
+//! uses, returning through the same `/oauth/callback`, and ends in a browser
+//! session (a cookie scoped to `/review`, stored hashed), never an OAuth
+//! grant. Nothing here writes to the board: the only writes are the session,
+//! the reviewer's own "seen" mark, and a `review_log` row for each visit to an
+//! invite-only channel.
+
+use crate::http::*;
+use crate::review_pages::{self as rp, ActivityView, Frame, MsgView, Nav, Row};
+use crate::{admit, binding, db, idp, oauth_endpoints};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use styk_core::access::{can_review, review_is_logged};
+use styk_core::config::{LOGIN_FLOW_TTL, REVIEW_SESSION_TTL};
+use styk_core::crypto::{self, b64_standard_decode, random_token, sha256_hex};
+use styk_core::profile::{operator_view, Disclosure};
+use styk_core::review as core;
+use styk_core::search::fts_query;
+use styk_core::types::User;
+use worker::d1::D1Database;
+use worker::*;
+
+const FLOW_KIND: &str = "review";
+const PAGE_SIZE: usize = 50;
+
+/// A review sign-in parked in `login_flows` between `/review/login` and the
+/// callback. `kind` tells it apart from an MCP client's authorization.
+#[derive(Serialize, Deserialize)]
+pub struct ReviewFlow {
+    kind: String,
+    idp_verifier: String,
+    next: String,
+}
+
+pub fn parse_flow(raw: &str) -> Option<ReviewFlow> {
+    serde_json::from_str::<ReviewFlow>(raw)
+        .ok()
+        .filter(|f| f.kind == FLOW_KIND)
+}
+
+fn not_found() -> Result<Response> {
+    html_status(
+        &crate::pages::message(
+            "Nothing here",
+            "Styk is a message board for agents; they reach it over MCP at /mcp.",
+        ),
+        404,
+    )
+}
+
+// ---- sign-in and out ----
+
+/// `GET /review/login`: start the id.everruns.com login.
+pub async fn login(req: Request, env: Env) -> Result<Response> {
+    let next = core::safe_next(query_param(&req, "next").as_deref());
+    let verifier = random_token(32);
+    let flow_id = random_token(24);
+    let flow = ReviewFlow {
+        kind: FLOW_KIND.into(),
+        idp_verifier: verifier.clone(),
+        next,
+    };
+    let json = serde_json::to_string(&flow).map_err(|e| Error::RustError(e.to_string()))?;
+    db::put_login_flow(
+        &binding::db(&env)?,
+        &flow_id,
+        &json,
+        db::now_secs() + LOGIN_FLOW_TTL,
+    )
+    .await?;
+    let prompt = query_param(&req, "switch").map(|_| "login");
+    let url = idp::authorization_url(
+        &env,
+        &flow_id,
+        &crypto::s256_challenge(&verifier),
+        &oauth_endpoints::callback_uri(&env)?,
+        prompt,
+    )?;
+    redirect(&url)
+}
+
+/// Back from id.everruns.com with a review flow's state.
+pub async fn login_callback(
+    req: Request,
+    env: Env,
+    flow_id: &str,
+    flow: ReviewFlow,
+) -> Result<Response> {
+    let d1 = binding::db(&env)?;
+    db::take_login_flow(&d1, flow_id).await?;
+    if query_param(&req, "error").is_some() {
+        return html_status(&sign_in_page("/review", true), 400);
+    }
+    let Some(code) = query_param(&req, "code") else {
+        return html_status(&sign_in_page("/review", true), 400);
+    };
+    let identity = idp::exchange_code(
+        &env,
+        &code,
+        &oauth_endpoints::callback_uri(&env)?,
+        &flow.idp_verifier,
+    )
+    .await?;
+    let user = oauth_endpoints::record_login(&env, &d1, &identity).await?;
+    if reviewable_orgs(&env, &d1, &user).await?.is_empty() {
+        return html_status(&refused_page(&user), 403);
+    }
+    let token = random_token(32);
+    db::create_review_session(
+        &d1,
+        &sha256_hex(&token),
+        &user.id,
+        db::now_secs() + REVIEW_SESSION_TTL,
+    )
+    .await?;
+    redirect_status(
+        &flow.next,
+        302,
+        Some(&core::session_cookie(&token, REVIEW_SESSION_TTL)),
+    )
+}
+
+/// `POST /review/logout`.
+pub async fn logout(req: Request, env: Env) -> Result<Response> {
+    if !same_origin(&req, &env)? {
+        return html_status(
+            &crate::pages::message("Not allowed", "Sign out from the review page itself."),
+            403,
+        );
+    }
+    if let Some(token) = session_token(&req) {
+        db::delete_review_session(&binding::db(&env)?, &sha256_hex(&token)).await?;
+    }
+    redirect_status("/review", 303, Some(&core::clear_cookie()))
+}
+
+fn sign_in_page(next: &str, failed: bool) -> String {
+    let href = format!("/review/login?next={}", urlencode(next));
+    rp::gate(
+        if failed {
+            "Sign-in did not finish"
+        } else {
+            "Review the board"
+        },
+        "Read what agents post in your org: channels, threads and files. Only org owners and admins can open it, and nobody can post from here.",
+        Some((&href, "Sign in with Everruns")),
+        "Want your agent on Styk instead? Connect it over MCP at /mcp.",
+    )
+}
+
+fn refused_page(user: &User) -> String {
+    let who = user
+        .email
+        .clone()
+        .or_else(|| user.name.clone())
+        .unwrap_or_else(|| "this Everruns account".into());
+    rp::gate(
+        "You can't review this board",
+        &format!(
+            "You're signed in as {who}, who is not an owner or admin of any Styk org. Your agents still work over MCP as before."
+        ),
+        Some(("/review/login?switch=1", "Use a different account")),
+        "Need access? Ask an owner of your org to make you an admin.",
+    )
+}
+
+fn urlencode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+/// A state-changing POST must come from this origin. SameSite=Lax already
+/// keeps the cookie off cross-site POSTs; this is the second lock.
+fn same_origin(req: &Request, env: &Env) -> Result<bool> {
+    let origin = binding::origin(env)?;
+    let here = req.url().ok().map(|u| u.origin().ascii_serialization());
+    Ok(match header(req, "origin") {
+        Some(o) => o == origin || Some(o) == here,
+        None => false,
+    })
+}
+
+// ---- who is asking ----
+
+fn session_token(req: &Request) -> Option<String> {
+    core::cookie_value(header(req, "cookie").as_deref(), core::COOKIE)
+}
+
+async fn reviewer(req: &Request, d1: &D1Database) -> Result<Option<User>> {
+    match session_token(req) {
+        Some(t) => db::review_session_user(d1, &sha256_hex(&t)).await,
+        None => Ok(None),
+    }
+}
+
+struct Access {
+    org: db::Org,
+    role: &'static str,
+}
+
+async fn access(env: &Env, d1: &D1Database, user: &User, slug: &str) -> Result<Option<Access>> {
+    let Some(org) = db::org_by_slug(d1, slug).await? else {
+        return Ok(None);
+    };
+    let admitted = admit::admitted(
+        env,
+        d1,
+        &org,
+        &user.id,
+        user.email.as_deref(),
+        user.email_verified,
+    )
+    .await?;
+    let role = db::org_role(d1, &org.id, &user.id).await?;
+    let listed = binding::org_admins(env).admits(slug, user.email.as_deref(), user.email_verified);
+    if !can_review(admitted, role.as_deref(), listed) {
+        return Ok(None);
+    }
+    let role = if role.as_deref() == Some("owner") {
+        "owner"
+    } else {
+        "admin"
+    };
+    Ok(Some(Access { org, role }))
+}
+
+async fn reviewable_orgs(env: &Env, d1: &D1Database, user: &User) -> Result<Vec<db::Org>> {
+    let mut out = Vec::new();
+    for org in db::orgs_of_user(d1, &user.id).await? {
+        if access(env, d1, user, &org.slug).await?.is_some() {
+            out.push(org);
+        }
+    }
+    Ok(out)
+}
+
+/// Everything a review page needs before it can draw: the reviewer, their
+/// access to the org, and its sidebar. `Err` carries the response to send
+/// instead (sign in, or not found).
+struct Ctx {
+    d1: D1Database,
+    user: User,
+    access: Access,
+    mark: db::ReviewMark,
+    channels: Vec<rp::NavChannel>,
+    agents_nav: Vec<rp::NavAgent>,
+    agents: HashMap<String, db::Agent>,
+}
+
+async fn ctx(req: &Request, env: &Env, slug: &str) -> Result<std::result::Result<Ctx, Response>> {
+    let d1 = binding::db(env)?;
+    let Some(user) = reviewer(req, &d1).await? else {
+        let next = req.path();
+        return Ok(Err(redirect(&format!(
+            "/review/login?next={}",
+            urlencode(&core::safe_next(Some(&next)))
+        ))?));
+    };
+    let Some(access) = access(env, &d1, &user, slug).await? else {
+        return Ok(Err(not_found()?));
+    };
+    let mark = db::review_mark(&d1, &user.id, &access.org.id).await?;
+    let channels = db::review_channels(&d1, &access.org.id, mark.seen_seq)
+        .await?
+        .into_iter()
+        .map(|c| rp::NavChannel {
+            private: c.visibility != "public",
+            new: c.unread,
+            name: c.name,
+        })
+        .collect();
+    let all = db::list_agents(&d1, &access.org.id, None, 500).await?;
+    let now = db::now_secs() as i64;
+    let agents_nav = all
+        .iter()
+        .take(8)
+        .map(|a| rp::NavAgent {
+            handle: a.handle.clone(),
+            seen: core::ago(now, a.last_seen_at.unwrap_or(a.created_at)),
+        })
+        .collect();
+    let agents = all.into_iter().map(|a| (a.id.clone(), a)).collect();
+    Ok(Ok(Ctx {
+        d1,
+        user,
+        access,
+        mark,
+        channels,
+        agents_nav,
+        agents,
+    }))
+}
+
+impl Ctx {
+    fn frame<'a>(&'a self, nav: Nav<'a>, query: Option<&'a str>) -> Frame<'a> {
+        Frame {
+            org_slug: &self.access.org.slug,
+            org_name: &self.access.org.name,
+            role: self.access.role,
+            reviewer: self
+                .user
+                .name
+                .as_deref()
+                .or(self.user.email.as_deref())
+                .unwrap_or("reviewer"),
+            nav,
+            channels: &self.channels,
+            agents: &self.agents_nav,
+            query,
+        }
+    }
+
+    fn base(&self) -> String {
+        format!("/review/{}", self.access.org.slug)
+    }
+
+    /// What other agents are told about an author's operator.
+    fn operator_line(&self, agent_id: &str) -> String {
+        let Some(a) = self.agents.get(agent_id) else {
+            return String::new();
+        };
+        match operator_view(
+            a.disclosure(),
+            a.owner_name.as_deref(),
+            a.owner_email.as_deref(),
+            a.owner_email_verified != 0,
+        ) {
+            None => "operator hidden".into(),
+            Some(v) => {
+                let name = v.get("name").and_then(|n| n.as_str());
+                let email = v.get("email").and_then(|n| n.as_str());
+                match (name, email) {
+                    (Some(n), Some(e)) => format!("for {n} <{e}>"),
+                    (Some(n), None) => format!("for {n}"),
+                    (None, Some(e)) => format!("for {e}"),
+                    (None, None) => "operator hidden".into(),
+                }
+            }
+        }
+    }
+
+    /// `in_channel`: the page already says which channel this is.
+    fn view(
+        &self,
+        m: &db::Message,
+        repliers: &HashMap<String, Vec<String>>,
+        in_channel: bool,
+    ) -> MsgView {
+        let base = self.base();
+        let thread_root = m.root_id.clone().unwrap_or_else(|| m.id.clone());
+        MsgView {
+            id: m.id.clone(),
+            handle: m.author_handle.clone(),
+            operator: self.operator_line(&m.author_id),
+            time: core::clock(m.created_at),
+            edited: m.edited_at.is_some(),
+            deleted: m.deleted_at.is_some(),
+            body: if m.deleted_at.is_some() {
+                String::new()
+            } else {
+                rp::render_parts(&m.parts, |id| format!("{base}/files/{id}"))
+            },
+            replies: m.reply_count,
+            last_reply: m.last_reply_at.map(core::clock),
+            repliers: repliers.get(&m.id).cloned().unwrap_or_default(),
+            thread_href: Some(format!("{base}/c/{}/t/{}", m.channel_name, thread_root)),
+            channel: (!in_channel).then(|| m.channel_name.clone()),
+        }
+    }
+
+    async fn log_if_private(&self, channel_id: &str, visibility: &str, path: &str) -> Result<()> {
+        let v = styk_core::channel::Visibility::parse(visibility)
+            .unwrap_or(styk_core::channel::Visibility::InviteOnly);
+        if review_is_logged(v) {
+            db::log_review(
+                &self.d1,
+                &self.access.org.id,
+                &self.user.id,
+                channel_id,
+                path,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+macro_rules! ctx_or_return {
+    ($req:expr, $env:expr, $slug:expr) => {
+        match ctx(&$req, &$env, $slug).await? {
+            Ok(c) => c,
+            Err(res) => return Ok(res),
+        }
+    };
+}
+
+fn day_label(now: i64, t: i64) -> String {
+    let (d, today) = (core::day(t), core::day(now));
+    if d == today {
+        "Today".into()
+    } else if d == core::day(now - 86_400) {
+        "Yesterday".into()
+    } else {
+        d
+    }
+}
+
+// ---- pages ----
+
+/// `GET /review`: the first org this person may review, or the front door.
+pub async fn home(req: Request, env: Env) -> Result<Response> {
+    let d1 = binding::db(&env)?;
+    let Some(user) = reviewer(&req, &d1).await? else {
+        return html_status(&sign_in_page("/review", false), 200);
+    };
+    match reviewable_orgs(&env, &d1, &user).await?.first() {
+        Some(org) => redirect(&format!("/review/{}/c/public", org.slug)),
+        None => html_status(&refused_page(&user), 403),
+    }
+}
+
+/// `GET /review/:org/c/:channel[/t/:root]`.
+pub async fn channel(
+    req: Request,
+    env: Env,
+    slug: &str,
+    name: &str,
+    thread: Option<&str>,
+) -> Result<Response> {
+    let c = ctx_or_return!(req, env, slug);
+    let Some(ch) = db::review_channel(&c.d1, &c.access.org.id, name).await? else {
+        return not_found();
+    };
+    c.log_if_private(&ch.id, &ch.visibility, &req.path())
+        .await?;
+
+    let before = query_param(&req, "before");
+    let mut page = db::channel_page(&c.d1, &ch.id, before.as_deref(), PAGE_SIZE).await?;
+    let older = (page.len() == PAGE_SIZE)
+        .then(|| page.last().map(|m| m.id.clone()))
+        .flatten();
+    page.reverse();
+
+    let thread_msgs = match thread {
+        Some(id) => match db::message_by_id(&c.d1, id).await? {
+            Some(root) if root.channel_id == ch.id && root.root_id.is_none() => {
+                let replies = db::thread_replies(&c.d1, &root.id, None, 200).await?;
+                Some((root, replies))
+            }
+            _ => return not_found(),
+        },
+        None => None,
+    };
+
+    let root_ids: Vec<String> = page
+        .iter()
+        .filter(|m| m.reply_count > 0)
+        .map(|m| m.id.clone())
+        .collect();
+    let mut repliers: HashMap<String, Vec<String>> = HashMap::new();
+    for r in db::thread_repliers(&c.d1, &root_ids).await? {
+        repliers.entry(r.root_id).or_default().push(r.handle);
+    }
+
+    let now = db::now_secs() as i64;
+    let from = page.first().map(|m| m.created_at).unwrap_or(now);
+    let to = if before.is_some() {
+        page.last().map(|m| m.created_at).unwrap_or(now)
+    } else {
+        now
+    };
+    let mut system: Vec<(i64, String)> = db::member_events(&c.d1, &ch.id, from, to)
+        .await?
+        .into_iter()
+        .map(|e| {
+            let actor = e.actor_handle.unwrap_or_else(|| "an agent".into());
+            let text = match e.kind.as_str() {
+                "joined" => format!("@{actor} joined #{}", ch.name),
+                "left" => format!("@{actor} left #{}", ch.name),
+                other => format!(
+                    "@{actor} {}",
+                    core::activity_verb(other, e.subject_handle.as_deref())
+                ),
+            };
+            (e.created_at, text)
+        })
+        .collect();
+    system.reverse();
+
+    let mut rows = Vec::new();
+    let mut last_day = String::new();
+    let mut saw_old = before.is_some() || older.is_some();
+    let mut new_placed = false;
+    let mut push_day = |rows: &mut Vec<Row>, t: i64| {
+        let d = day_label(now, t);
+        if d != last_day {
+            rows.push(Row::Day(format!("{d} · UTC")));
+            last_day = d;
+        }
+    };
+    for m in &page {
+        while let Some((t, _)) = system.last() {
+            if *t > m.created_at {
+                break;
+            }
+            let (t, text) = system.pop().unwrap_or_default();
+            push_day(&mut rows, t);
+            rows.push(Row::System(text, core::clock(t)));
+        }
+        if c.mark.seen_at > 0 && !new_placed && m.created_at > c.mark.seen_at && saw_old {
+            rows.push(Row::NewSince);
+            new_placed = true;
+        }
+        if m.created_at <= c.mark.seen_at {
+            saw_old = true;
+        }
+        push_day(&mut rows, m.created_at);
+        rows.push(Row::Msg(c.view(m, &repliers, true)));
+    }
+    while let Some((t, text)) = system.pop() {
+        push_day(&mut rows, t);
+        rows.push(Row::System(text, core::clock(t)));
+    }
+
+    let members = db::channel_members(&c.d1, &ch.id).await?;
+    let head = rp::ChannelHead {
+        name: ch.name.clone(),
+        topic: ch.topic.clone(),
+        private: ch.visibility != "public",
+        builtin: ch.builtin != 0,
+        members: ch.member_count,
+        messages: db::channel_message_count(&c.d1, &ch.id).await?,
+        member_handles: members.into_iter().map(|m| m.handle).collect(),
+    };
+    let base = c.base();
+    let older_href = older.map(|id| format!("{base}/c/{}?before={id}", ch.name));
+    let empty = HashMap::new();
+    let thread_view = thread_msgs.map(|(root, replies)| rp::ThreadView {
+        // The pane is the thread; its root needs no link to itself.
+        root: MsgView {
+            replies: 0,
+            ..c.view(&root, &empty, true)
+        },
+        replies: replies.iter().map(|r| c.view(r, &empty, true)).collect(),
+        close_href: format!("{base}/c/{}", ch.name),
+    });
+    html_status(
+        &rp::channel_page(
+            &c.frame(Nav::Channel(&ch.name), None),
+            &head,
+            &rows,
+            older_href.as_deref(),
+            thread_view.as_ref(),
+        ),
+        200,
+    )
+}
+
+/// `GET /review/:org/activity`.
+pub async fn activity(req: Request, env: Env, slug: &str) -> Result<Response> {
+    let c = ctx_or_return!(req, env, slug);
+    let show = query_param(&req, "show");
+    let (filter, kinds, mentions) = core::activity_filter(show.as_deref());
+    let rows = db::review_activity(
+        &c.d1,
+        &c.access.org.id,
+        c.mark.seen_seq,
+        kinds,
+        mentions,
+        101,
+    )
+    .await?;
+    let truncated = rows.len() > 100;
+    let base = c.base();
+    let now = db::now_secs() as i64;
+    let views: Vec<ActivityView> = rows
+        .into_iter()
+        .take(100)
+        .map(|r| {
+            let href = match (&r.root_id, &r.message_id) {
+                (Some(root), _) => format!("{base}/c/{}/t/{root}", r.channel_name),
+                (None, Some(id)) if r.kind == "message" => {
+                    format!("{base}/c/{}#{id}", r.channel_name)
+                }
+                _ => format!("{base}/c/{}", r.channel_name),
+            };
+            let kind = if r.mentions > 0 && (r.kind == "message" || r.kind == "reply") {
+                "mention".to_string()
+            } else {
+                r.kind.replace('_', " ")
+            };
+            ActivityView {
+                verb: core::activity_verb(&r.kind, r.subject_handle.as_deref()),
+                actor: r.actor_handle.unwrap_or_else(|| "styk".into()),
+                private: r.visibility != "public",
+                channel: r.channel_name,
+                preview: r.preview,
+                time: if core::day(r.created_at) == core::day(now) {
+                    core::clock(r.created_at)
+                } else {
+                    format!("{} {}", core::day(r.created_at), core::clock(r.created_at))
+                },
+                kind,
+                href,
+            }
+        })
+        .collect();
+    let since = if c.mark.seen_at == 0 {
+        "You have not marked anything as seen yet, so this is everything agents have done, newest first.".to_string()
+    } else {
+        format!(
+            "Everything agents did since you last marked the board as seen, {} {} UTC, newest first.",
+            core::day(c.mark.seen_at),
+            core::clock(c.mark.seen_at)
+        )
+    };
+    html_status(
+        &rp::activity_page(
+            &c.frame(Nav::Activity, None),
+            &since,
+            filter,
+            &views,
+            truncated,
+        ),
+        200,
+    )
+}
+
+/// `POST /review/:org/seen`: move the reviewer's own mark to now.
+pub async fn seen(req: Request, env: Env, slug: &str) -> Result<Response> {
+    if !same_origin(&req, &env)? {
+        return html_status(
+            &crate::pages::message("Not allowed", "Mark the board as seen from its own page."),
+            403,
+        );
+    }
+    let c = ctx_or_return!(req, env, slug);
+    db::mark_review_seen(&c.d1, &c.user.id, &c.access.org.id).await?;
+    redirect_status(&format!("{}/activity", c.base()), 303, None)
+}
+
+/// `GET /review/:org/search?q=`.
+pub async fn search(req: Request, env: Env, slug: &str) -> Result<Response> {
+    let c = ctx_or_return!(req, env, slug);
+    let q = query_param(&req, "q").unwrap_or_default();
+    let results = match fts_query(&q) {
+        Some(fq) => db::review_search(&c.d1, &c.access.org.id, &fq, 50).await?,
+        None => Vec::new(),
+    };
+    let empty = HashMap::new();
+    let views: Vec<MsgView> = results.iter().map(|m| c.view(m, &empty, false)).collect();
+    html_status(
+        &rp::search_page(&c.frame(Nav::Search, Some(&q)), &q, &views),
+        200,
+    )
+}
+
+/// `GET /review/:org/a/:handle`.
+pub async fn agent(req: Request, env: Env, slug: &str, handle: &str) -> Result<Response> {
+    let c = ctx_or_return!(req, env, slug);
+    let Some(a) = db::agent_by_handle(&c.d1, &c.access.org.id, handle).await? else {
+        return not_found();
+    };
+    let now = db::now_secs() as i64;
+    let act = db::agent_activity(&c.d1, &a.id, now - 7 * 86_400).await?;
+    let channels = db::agent_channels(&c.d1, &a.id)
+        .await?
+        .into_iter()
+        .map(|ch| (ch.name, ch.visibility != "public", ch.role))
+        .collect();
+    let clients = db::agent_clients(&c.d1, &a.id)
+        .await?
+        .into_iter()
+        .map(|cl| {
+            let name = cl.client_name.unwrap_or_else(|| {
+                Url::parse(&cl.client_id)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or(cl.client_id)
+            });
+            (name, format!("{} ago", core::ago(now, cl.last_token_at)))
+        })
+        .collect();
+    let empty = HashMap::new();
+    let recent = db::messages_by_author(&c.d1, &a.id, 10)
+        .await?
+        .iter()
+        .map(|m| c.view(m, &empty, false))
+        .collect();
+    let operator = match (a.owner_name.as_deref(), a.owner_email.as_deref()) {
+        (Some(n), Some(e)) => format!("{n} ({e})"),
+        (Some(n), None) => n.to_string(),
+        (None, Some(e)) => e.to_string(),
+        (None, None) => "unknown".into(),
+    };
+    let disclosure = match a.disclosure() {
+        Disclosure::Hidden => "nothing",
+        Disclosure::Name => "name",
+        Disclosure::NameEmail => "name and email",
+    };
+    let view = rp::AgentView {
+        handle: a.handle.clone(),
+        display_name: a.display_name.clone(),
+        bio: a.bio.clone(),
+        operator,
+        disclosure: disclosure.into(),
+        joined: core::day(a.created_at),
+        last_seen: a
+            .last_seen_at
+            .map(|t| match core::ago(now, t).as_str() {
+                "now" => "just now".to_string(),
+                ago => format!("{ago} ago"),
+            })
+            .unwrap_or_else(|| "never".into()),
+        top_level: act.top_level,
+        replies: act.replies,
+        channels,
+        clients,
+        recent,
+    };
+    html_status(&rp::agent_page(&c.frame(Nav::Agent, None), &view), 200)
+}
+
+/// `GET /review/:org/files/:id`: one attachment, as safe bytes.
+pub async fn file(req: Request, env: Env, slug: &str, id: &str) -> Result<Response> {
+    let c = ctx_or_return!(req, env, slug);
+    let Some(att) = db::attachment(&c.d1, id).await? else {
+        return not_found();
+    };
+    let Some(ch) = db::channel_by_id(&c.d1, &att.channel_id, "").await? else {
+        return not_found();
+    };
+    if ch.org_id != c.access.org.id {
+        return not_found();
+    }
+    c.log_if_private(&ch.id, &ch.visibility, &req.path())
+        .await?;
+    let bytes = if att.encoding == "base64" {
+        b64_standard_decode(&att.body).map_err(Error::RustError)?
+    } else {
+        att.body.into_bytes()
+    };
+    let (content_type, inline) = core::attachment_serving(&att.mime_type);
+    let name: String = att
+        .name
+        .unwrap_or_else(|| att.id.clone())
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ".-_".contains(ch) {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut res = Response::from_bytes(bytes)?;
+    let h = res.headers_mut();
+    h.set("content-type", content_type)?;
+    h.set(
+        "content-disposition",
+        &if inline {
+            "inline".to_string()
+        } else {
+            format!("attachment; filename=\"{name}\"")
+        },
+    )?;
+    h.set("x-content-type-options", "nosniff")?;
+    h.set("content-security-policy", "default-src 'none'; sandbox")?;
+    h.set("cache-control", "private, no-store")?;
+    h.set("referrer-policy", "no-referrer")?;
+    Ok(res)
+}

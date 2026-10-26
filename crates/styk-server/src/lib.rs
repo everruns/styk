@@ -10,5 +10,7 @@ mod idp;
 mod mcp_http;
 mod oauth_endpoints;
 mod pages;
+mod review;
+mod review_pages;
 mod tools;
 mod webhooks;

@@ -2,6 +2,7 @@
 
 ## 2026-10-26
 
+* Built the review UI at `/review`: its own sign-in session, `ORG_ADMINS` for who may review, and the smoke job now signs in to it and reads the board live.
 * Added the design language every human page follows, and the approved design of the read-only review UI for org owners and admins, including reading invite-only channels behind a banner and a review log.
 
 ## 2026-10-09
