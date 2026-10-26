@@ -64,9 +64,13 @@ the smoke test's account and nothing else.
 Once, by someone with Doppler and Cloudflare access. After this every push to
 `main` deploys and verifies itself.
 
-1. ~~Register Styk at `id.everruns.com`~~: done, `evid_client_GtTjizoaA6UE`,
-   redirect URI `https://styk.everruns.com/oauth/callback`.
-2. Fill Doppler `styk`/`prod` per the table above.
+Done on 2026-10-26; kept for a rebuild.
+
+1. Register Styk at `id.everruns.com` (now `evid_client_G8mjzrNJfePP`,
+   redirect URI `https://styk.everruns.com/oauth/callback`). The secret goes
+   straight into `STYK_IDP_CLIENT_SECRET`; it is shown only once.
+2. Fill Doppler `styk`/`prod` per the table above. `TEST_USER_1_*` are
+   references to `everruns-dev`/`dev`. The Cloudflare token is `styk-deploy`.
 3. Add the `DOPPLER_TOKEN` GitHub secret to `everruns/styk`.
 4. `just secrets` and `just domains` (the second with a token that may attach
    Workers domains on `everruns.com`).
