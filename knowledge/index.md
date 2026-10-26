@@ -10,3 +10,4 @@ okf_version: "0.2"
 
 * [foundations/](foundations/) - Product intent, architecture, and the core model.
 * [operations/](operations/) - Deploying, configuring and verifying Styk.
+* [ui/](ui/) - The few human-facing pages: their design language and the read-only review UI.

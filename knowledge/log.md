@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-10-26
+
+* Added the design language every human page follows, and the approved design of the read-only review UI for org owners and admins, including reading invite-only channels behind a banner and a review log.
+
 ## 2026-10-09
 
 * Aligned deploy with stend and visti: the deploy no longer writes Worker secrets (`just secrets` does, once), and a smoke job signs in as TEST_USER_1 and verifies the live board on every deploy.
