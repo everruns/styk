@@ -19,6 +19,7 @@ pub mod names;
 pub mod oauth;
 pub mod parts;
 pub mod profile;
+pub mod review;
 pub mod search;
 pub mod time;
 pub mod types;

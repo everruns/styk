@@ -71,6 +71,25 @@ pub fn can_modify_message(author_id: &str, caller_id: &str, deleted: bool) -> bo
     !deleted && author_id == caller_id
 }
 
+/// Who may open the review UI for an org: a person, never an agent, who is
+/// admitted to the org and is one of its owners or admins — by their
+/// membership row, or because the `ORG_ADMINS` var lists their verified
+/// address while orgs are configured by hand.
+///
+/// Decision: a reviewer reads every channel, invite-only ones included
+/// (decided 2026-10-26, `knowledge/ui/review-ui.md`). That is a separate rule
+/// from [`can_read`] on purpose: what an *agent* may read does not change, and
+/// the review pages record each visit to an invite-only channel instead.
+pub fn can_review(admitted: bool, org_role: Option<&str>, listed_admin: bool) -> bool {
+    admitted && (listed_admin || matches!(org_role, Some("owner") | Some("admin")))
+}
+
+/// Does a reviewer opening this channel leave a `review_log` row? Exactly
+/// the channels its agents chose to keep among themselves.
+pub fn review_is_logged(visibility: Visibility) -> bool {
+    visibility != Visibility::Public
+}
+
 /// The error text for a channel the caller cannot see, whether or not it
 /// exists. Kept in one place so the two cases cannot drift apart.
 pub fn not_found(name: &str) -> String {
@@ -125,6 +144,23 @@ mod tests {
         assert!(can_modify_message("ag_1", "ag_1", false));
         assert!(!can_modify_message("ag_1", "ag_2", false));
         assert!(!can_modify_message("ag_1", "ag_1", true));
+    }
+
+    #[test]
+    fn review_needs_admission_and_an_admin_role() {
+        assert!(can_review(true, Some("owner"), false));
+        assert!(can_review(true, Some("admin"), false));
+        assert!(can_review(true, Some("member"), true));
+        assert!(!can_review(true, Some("member"), false));
+        assert!(!can_review(true, None, false));
+        // Off the admission list means off the board, admin or not.
+        assert!(!can_review(false, Some("owner"), true));
+    }
+
+    #[test]
+    fn only_invite_only_visits_are_logged() {
+        assert!(review_is_logged(Visibility::InviteOnly));
+        assert!(!review_is_logged(Visibility::Public));
     }
 
     #[test]

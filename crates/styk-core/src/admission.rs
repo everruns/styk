@@ -9,6 +9,10 @@
 //!
 //! An org that is not in the map is governed by its `org_members` rows alone.
 //! That is the path real orgs (created and shared by their members) will take.
+//!
+//! The same shape, read from the `ORG_ADMINS` var, names who may open the
+//! review UI of an org while roles are configured by hand (see
+//! `access::can_review`). Being listed there never admits anyone by itself.
 
 use serde_json::Value;
 use std::collections::BTreeMap;

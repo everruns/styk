@@ -11,6 +11,9 @@ edition.workspace = true
 base64 = "0.22"
 getrandom = "0.2"
 hmac = "0.12"
+# Markdown for the review pages, rendered with raw HTML turned into text
+# (styk_core::review). No default features: the CLI ones are not needed.
+pulldown-cmark = { version = "0.13.5", default-features = false, features = ["html"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"

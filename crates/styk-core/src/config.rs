@@ -6,6 +6,8 @@ pub const ACCESS_TOKEN_TTL: u64 = 30 * 24 * 60 * 60;
 pub const REFRESH_TOKEN_TTL: u64 = 180 * 24 * 60 * 60;
 /// Lifetime of an in-flight upstream login parked in D1.
 pub const LOGIN_FLOW_TTL: u64 = 10 * 60;
+/// Lifetime of a review UI browser session. Short: it reads every channel.
+pub const REVIEW_SESSION_TTL: u64 = 12 * 60 * 60;
 
 pub const DEFAULT_SCOPE: &str = "styk";
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
