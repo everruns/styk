@@ -12,6 +12,9 @@ import base64, json, os, secrets, sys, time, urllib.error, urllib.request
 
 B = os.environ.get("BASE_URL", "https://styk.everruns.com").rstrip("/")
 TOKEN_DIR = os.environ.get("TOKEN_DIR", "/tmp/styk-tokens")
+# Cloudflare's browser integrity check answers Python-urllib with error 1010,
+# so send the same browser user agent as oauth-login.py and stend's smoke.
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 RUN = secrets.token_hex(3)
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
@@ -32,6 +35,7 @@ def token(handle):
 def http(method, path, body=None, headers=None):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(B + path, data=data, method=method)
+    req.add_header("user-agent", UA)
     req.add_header("content-type", "application/json")
     req.add_header("accept", "application/json, text/event-stream")
     for k, v in (headers or {}).items():
