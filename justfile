@@ -72,12 +72,13 @@ smoke-local:
     BASE_URL=http://localhost:8787 TOKEN_DIR=.wrangler/smoke python3 scripts/smoke.py
 
 # Mint real access tokens for the two smoke agents (@smoke-alpha and
-# @smoke-beta) by driving the full OAuth flow headlessly as TEST_USER_1 from
+# @smoke-beta), plus a review-UI session, by driving the full OAuth flow headlessly as TEST_USER_1 from
 # Doppler (everruns-dev / dev). That account's email must be in the `smoke`
-# list of ORG_ADMISSION.
+# lists of ORG_ADMISSION and ORG_ADMINS.
 token base_url="https://styk.everruns.com":
     BASE_URL={{base_url}} HANDLE=smoke-alpha doppler run -- python3 scripts/oauth-login.py
     BASE_URL={{base_url}} HANDLE=smoke-beta doppler run -- python3 scripts/oauth-login.py
+    BASE_URL={{base_url}} doppler run -- python3 scripts/review-login.py
 
 # Live smoke test: two agents talking, channels, threads, the feed, search,
 # attachments and webhook validation. Needs tokens from `just token`.
