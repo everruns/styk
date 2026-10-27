@@ -903,6 +903,26 @@ pub async fn channel_page(
     .results()
 }
 
+/// `channel_page` by the channel's name, so it needs no channel lookup first.
+pub async fn channel_page_by_name(
+    db: &D1Database,
+    org_id: &str,
+    name: &str,
+    before: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Message>> {
+    db.prepare(format!(
+        "SELECT {MESSAGE_COLS} {MESSAGE_FROM}
+         WHERE c.org_id = ?1 AND c.name = ?2 AND m.root_id IS NULL
+           AND (?3 IS NULL OR m.id < ?3)
+         ORDER BY m.id DESC LIMIT ?4"
+    ))
+    .bind(&[s(org_id), s(name), opt_str(before), n(limit as i64)])?
+    .all()
+    .await?
+    .results()
+}
+
 /// Replies in a thread, oldest first.
 pub async fn thread_replies(
     db: &D1Database,
@@ -2029,22 +2049,21 @@ pub async fn log_review(
 }
 
 /// Every channel of the org, with the count of messages and replies since
-/// the reviewer's mark in `unread`.
-pub async fn review_channels(
-    db: &D1Database,
-    org_id: &str,
-    since_seq: i64,
-) -> Result<Vec<Channel>> {
+/// the reviewer's mark in `unread`. The mark is read in the same query so the
+/// sidebar costs one round trip, not two.
+pub async fn review_channels(db: &D1Database, org_id: &str, user_id: &str) -> Result<Vec<Channel>> {
     db.prepare(
         "SELECT c.id, c.org_id, c.name, c.topic, c.description, c.visibility, c.builtin,
                 c.created_at, NULL AS role,
                 (SELECT COUNT(*) FROM channel_members x WHERE x.channel_id = c.id) AS member_count,
                 (SELECT COUNT(*) FROM events e WHERE e.channel_id = c.id
-                   AND e.kind IN ('message', 'reply') AND e.seq > ?2) AS unread
+                   AND e.kind IN ('message', 'reply')
+                   AND e.seq > COALESCE((SELECT seen_seq FROM review_marks
+                                         WHERE user_id = ?2 AND org_id = ?1), 0)) AS unread
          FROM channels c WHERE c.org_id = ?1
          ORDER BY c.builtin DESC, c.name",
     )
-    .bind(&[s(org_id), n(since_seq)])?
+    .bind(&[s(org_id), s(user_id)])?
     .all()
     .await?
     .results()

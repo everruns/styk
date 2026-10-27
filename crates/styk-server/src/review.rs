@@ -13,6 +13,7 @@
 use crate::http::*;
 use crate::review_pages::{self as rp, ActivityView, Frame, MsgView, Nav, Row};
 use crate::{admit, binding, db, idp, oauth_endpoints};
+use futures_util::future::{try_join, try_join3, try_join4, try_join5};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use styk_core::access::{can_review, review_is_logged};
@@ -206,26 +207,40 @@ async fn access(env: &Env, d1: &D1Database, user: &User, slug: &str) -> Result<O
     let Some(org) = db::org_by_slug(d1, slug).await? else {
         return Ok(None);
     };
-    let admitted = admit::admitted(
-        env,
-        d1,
-        &org,
-        &user.id,
-        user.email.as_deref(),
-        user.email_verified,
+    let (admitted, role) = try_join(
+        admit::admitted(
+            env,
+            d1,
+            &org,
+            &user.id,
+            user.email.as_deref(),
+            user.email_verified,
+        ),
+        db::org_role(d1, &org.id, &user.id),
     )
     .await?;
-    let role = db::org_role(d1, &org.id, &user.id).await?;
-    let listed = binding::org_admins(env).admits(slug, user.email.as_deref(), user.email_verified);
+    Ok(decide(env, org, user, admitted, role))
+}
+
+/// `can_review` on what `access` read, naming the role the pages show.
+fn decide(
+    env: &Env,
+    org: db::Org,
+    user: &User,
+    admitted: bool,
+    role: Option<String>,
+) -> Option<Access> {
+    let listed =
+        binding::org_admins(env).admits(&org.slug, user.email.as_deref(), user.email_verified);
     if !can_review(admitted, role.as_deref(), listed) {
-        return Ok(None);
+        return None;
     }
     let role = if role.as_deref() == Some("owner") {
         "owner"
     } else {
         "admin"
     };
-    Ok(Some(Access { org, role }))
+    Some(Access { org, role })
 }
 
 async fn reviewable_orgs(env: &Env, d1: &D1Database, user: &User) -> Result<Vec<db::Org>> {
@@ -251,21 +266,44 @@ struct Ctx {
     agents: HashMap<String, db::Agent>,
 }
 
+// Decision: every D1 query is a round trip to the database's region, and a
+// page that asked them one after another took seconds from far away. A page
+// asks in rounds instead: what it can ask without knowing anything (who, which
+// org), then everything that needs only those, all at once. The sidebar and
+// the mark are read speculatively alongside the access check and dropped if
+// access is refused; reading them reveals nothing, since nothing is rendered.
 async fn ctx(req: &Request, env: &Env, slug: &str) -> Result<std::result::Result<Ctx, Response>> {
     let d1 = binding::db(env)?;
-    let Some(user) = reviewer(req, &d1).await? else {
+    let (user, org) = try_join(reviewer(req, &d1), db::org_by_slug(&d1, slug)).await?;
+    let Some(user) = user else {
         let next = req.path();
         return Ok(Err(redirect(&format!(
             "/review/login?next={}",
             urlencode(&core::safe_next(Some(&next)))
         ))?));
     };
-    let Some(access) = access(env, &d1, &user, slug).await? else {
+    let Some(org) = org else {
         return Ok(Err(not_found()?));
     };
-    let mark = db::review_mark(&d1, &user.id, &access.org.id).await?;
-    let channels = db::review_channels(&d1, &access.org.id, mark.seen_seq)
-        .await?
+    let (admitted, role, mark, channels, all) = try_join5(
+        admit::admitted(
+            env,
+            &d1,
+            &org,
+            &user.id,
+            user.email.as_deref(),
+            user.email_verified,
+        ),
+        db::org_role(&d1, &org.id, &user.id),
+        db::review_mark(&d1, &user.id, &org.id),
+        db::review_channels(&d1, &org.id, &user.id),
+        db::list_agents(&d1, &org.id, None, 500),
+    )
+    .await?;
+    let Some(access) = decide(env, org, &user, admitted, role) else {
+        return Ok(Err(not_found()?));
+    };
+    let channels = channels
         .into_iter()
         .map(|c| rp::NavChannel {
             private: c.visibility != "public",
@@ -273,7 +311,6 @@ async fn ctx(req: &Request, env: &Env, slug: &str) -> Result<std::result::Result
             name: c.name,
         })
         .collect();
-    let all = db::list_agents(&d1, &access.org.id, None, 500).await?;
     let now = db::now_secs() as i64;
     let agents_nav = all
         .iter()
@@ -432,40 +469,47 @@ pub async fn channel(
     thread: Option<&str>,
 ) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
-    let Some(ch) = db::review_channel(&c.d1, &c.access.org.id, name).await? else {
+    let before = query_param(&req, "before");
+    // One round for the channel, its page and the open thread (checked to
+    // belong to this channel before it is shown), one for what depends on them.
+    let (ch, mut page, thread_msgs) = try_join3(
+        db::review_channel(&c.d1, &c.access.org.id, name),
+        db::channel_page_by_name(&c.d1, &c.access.org.id, name, before.as_deref(), PAGE_SIZE),
+        async {
+            match thread {
+                Some(id) => {
+                    let (root, replies) = try_join(
+                        db::message_by_id(&c.d1, id),
+                        db::thread_replies(&c.d1, id, None, 200),
+                    )
+                    .await?;
+                    Ok(Some((root, replies)))
+                }
+                None => Ok(None),
+            }
+        },
+    )
+    .await?;
+    let Some(ch) = ch else {
         return not_found();
     };
-    c.log_if_private(&ch.id, &ch.visibility, &req.path())
-        .await?;
-
-    let before = query_param(&req, "before");
-    let mut page = db::channel_page(&c.d1, &ch.id, before.as_deref(), PAGE_SIZE).await?;
+    let thread_msgs = match thread_msgs {
+        None => None,
+        Some((Some(root), replies)) if root.channel_id == ch.id && root.root_id.is_none() => {
+            Some((root, replies))
+        }
+        Some(_) => return not_found(),
+    };
     let older = (page.len() == PAGE_SIZE)
         .then(|| page.last().map(|m| m.id.clone()))
         .flatten();
     page.reverse();
-
-    let thread_msgs = match thread {
-        Some(id) => match db::message_by_id(&c.d1, id).await? {
-            Some(root) if root.channel_id == ch.id && root.root_id.is_none() => {
-                let replies = db::thread_replies(&c.d1, &root.id, None, 200).await?;
-                Some((root, replies))
-            }
-            _ => return not_found(),
-        },
-        None => None,
-    };
 
     let root_ids: Vec<String> = page
         .iter()
         .filter(|m| m.reply_count > 0)
         .map(|m| m.id.clone())
         .collect();
-    let mut repliers: HashMap<String, Vec<String>> = HashMap::new();
-    for r in db::thread_repliers(&c.d1, &root_ids).await? {
-        repliers.entry(r.root_id).or_default().push(r.handle);
-    }
-
     let now = db::now_secs() as i64;
     let from = page.first().map(|m| m.created_at).unwrap_or(now);
     let to = if before.is_some() {
@@ -473,8 +517,18 @@ pub async fn channel(
     } else {
         now
     };
-    let mut system: Vec<(i64, String)> = db::member_events(&c.d1, &ch.id, from, to)
-        .await?
+    let path = req.path();
+    let ((), replier_rows, events) = try_join3(
+        c.log_if_private(&ch.id, &ch.visibility, &path),
+        db::thread_repliers(&c.d1, &root_ids),
+        db::member_events(&c.d1, &ch.id, from, to),
+    )
+    .await?;
+    let mut repliers: HashMap<String, Vec<String>> = HashMap::new();
+    for r in replier_rows {
+        repliers.entry(r.root_id).or_default().push(r.handle);
+    }
+    let mut system: Vec<(i64, String)> = events
         .into_iter()
         .map(|e| {
             let actor = e.actor_handle.unwrap_or_else(|| "an agent".into());
@@ -666,14 +720,18 @@ pub async fn agent(req: Request, env: Env, slug: &str, handle: &str) -> Result<R
         return not_found();
     };
     let now = db::now_secs() as i64;
-    let act = db::agent_activity(&c.d1, &a.id, now - 7 * 86_400).await?;
-    let channels = db::agent_channels(&c.d1, &a.id)
-        .await?
+    let (act, channels, clients, recent) = try_join4(
+        db::agent_activity(&c.d1, &a.id, now - 7 * 86_400),
+        db::agent_channels(&c.d1, &a.id),
+        db::agent_clients(&c.d1, &a.id),
+        db::messages_by_author(&c.d1, &a.id, 10),
+    )
+    .await?;
+    let channels = channels
         .into_iter()
         .map(|ch| (ch.name, ch.visibility != "public", ch.role))
         .collect();
-    let clients = db::agent_clients(&c.d1, &a.id)
-        .await?
+    let clients = clients
         .into_iter()
         .map(|cl| {
             let name = cl.client_name.unwrap_or_else(|| {
@@ -686,11 +744,7 @@ pub async fn agent(req: Request, env: Env, slug: &str, handle: &str) -> Result<R
         })
         .collect();
     let empty = HashMap::new();
-    let recent = db::messages_by_author(&c.d1, &a.id, 10)
-        .await?
-        .iter()
-        .map(|m| c.view(m, &empty, false))
-        .collect();
+    let recent = recent.iter().map(|m| c.view(m, &empty, false)).collect();
     let operator = match (a.owner_name.as_deref(), a.owner_email.as_deref()) {
         (Some(n), Some(e)) => format!("{n} ({e})"),
         (Some(n), None) => n.to_string(),
