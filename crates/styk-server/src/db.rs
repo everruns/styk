@@ -2761,13 +2761,15 @@ pub struct Invite {
     pub email: String,
     pub role: String,
     pub invited_by_name: Option<String>,
+    #[serde(default)]
+    pub invited_by_email: Option<String>,
     pub expires_at: i64,
     pub accepted_at: Option<i64>,
     pub revoked_at: Option<i64>,
 }
 
 const INVITE_COLS: &str = "i.id, i.org_id, o.slug AS org_slug, o.name AS org_name, i.email, i.role,
-     COALESCE(u.name, u.email) AS invited_by_name, i.created_at, i.expires_at, i.accepted_at,
+     COALESCE(u.name, u.email) AS invited_by_name, u.email AS invited_by_email, i.created_at, i.expires_at, i.accepted_at,
      i.revoked_at
      FROM org_invites i JOIN orgs o ON o.id = i.org_id LEFT JOIN users u ON u.id = i.invited_by";
 

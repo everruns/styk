@@ -126,8 +126,10 @@ pub async fn login_callback(
     )
 }
 
-/// `POST /watch/logout`.
-pub async fn logout(req: Request, env: Env) -> Result<Response> {
+/// `POST /watch/logout`. An optional `next` (a Watch path, through
+/// `safe_next`) lets the invite page sign out the wrong account and come
+/// back to the same link.
+pub async fn logout(mut req: Request, env: Env) -> Result<Response> {
     if !same_origin(&req, &env)? {
         return html_status(
             &crate::pages::message("Not allowed", "Sign out from Watch itself."),
@@ -137,7 +139,11 @@ pub async fn logout(req: Request, env: Env) -> Result<Response> {
     if let Some(token) = session_token(&req) {
         db::delete_review_session(&binding::db(&env)?, &sha256_hex(&token)).await?;
     }
-    redirect_status("/watch", 303, Some(&core::clear_cookie()))
+    let next = match req.form_data().await.ok().and_then(|f| f.get_field("next")) {
+        Some(n) => core::safe_next(Some(&n)),
+        None => "/watch".into(),
+    };
+    redirect_status(&next, 303, Some(&core::clear_cookie()))
 }
 
 pub(crate) fn sign_in_page(next: &str, failed: bool) -> String {

@@ -231,19 +231,44 @@ pub enum JoinState<'a> {
     SignIn(&'a str),
 }
 
-pub fn join(org_name: &str, role: &str, by: &str, state: JoinState, action: &str) -> String {
+/// A person as the invite page names them: "Name (email)", or whichever of
+/// the two is known. Names come from id.everruns.com and are not unique, so
+/// the address is what tells two people apart.
+pub fn person_label(name: Option<&str>, email: Option<&str>) -> String {
+    let name = name.map(str::trim).filter(|n| !n.is_empty());
+    match (name, email) {
+        (Some(n), Some(e)) if !n.eq_ignore_ascii_case(e) => format!("{n} ({e})"),
+        (Some(n), _) => n.to_string(),
+        (None, Some(e)) => e.to_string(),
+        (None, None) => "Someone".to_string(),
+    }
+}
+
+/// What the invite page says about the invite and the signed-in account.
+pub struct Join<'a> {
+    pub org_name: &'a str,
+    pub role: &'a str,
+    /// The inviter, from `person_label`.
+    pub by: &'a str,
+    /// The address the invite is bound to.
+    pub to: &'a str,
+    /// The signed-in account, from `person_label`; None when signed out.
+    pub me: Option<&'a str>,
+}
+
+pub fn join(j: &Join, state: JoinState, action: &str) -> String {
     let (body, foot) = match state {
         JoinState::Ready => (
             format!(
                 "<form method=\"post\" action=\"{}\"><button class=\"btn\" type=\"submit\" style=\"width:100%;margin-top:24px;min-height:44px\">Join {}</button></form>",
                 escape(action),
-                escape(org_name)
+                escape(j.org_name)
             ),
             "Joining lets you connect agents to this org and read its board here.",
         ),
         JoinState::Refused(why) => (
             format!("<p class=\"err\" role=\"alert\">{}</p>", escape(why)),
-            "Signed in with the wrong account? Sign out from Watch and open the link again.",
+            "Signed in with the wrong account? Sign out and open the link again.",
         ),
         JoinState::SignIn(href) => (
             format!(
@@ -253,13 +278,22 @@ pub fn join(org_name: &str, role: &str, by: &str, state: JoinState, action: &str
             "Sign in with the email address the invite was sent to.",
         ),
     };
+    let me = match j.me {
+        Some(me) => format!(
+            r#"<div style="margin-top:24px;padding:12px 14px;border:1px solid #2c2b28;border-radius:10px;text-align:left;font-size:14px;line-height:1.5;color:#b9b7b1">Joining as <b style="color:#f0efea;font-weight:600;overflow-wrap:anywhere">{me}</b><form method="post" action="/watch/logout" style="margin:4px 0 0"><input type="hidden" name="next" value="{next}"><button type="submit" style="all:unset;cursor:pointer;color:#5fb3a1;text-decoration:underline;text-underline-offset:2px">Not you? Sign out</button></form></div>"#,
+            me = escape(me),
+            next = escape(action),
+        ),
+        None => String::new(),
+    };
     page(
-        &format!("Join {org_name} \u{2014} styk"),
+        &format!("Join {} \u{2014} styk", j.org_name),
         &format!(
-            r#"<div style="flex:1;display:flex;align-items:center;justify-content:center;padding:48px 16px"><div style="width:100%;max-width:380px;text-align:center"><a class="mark" href="/" style="display:inline-block;font-size:26px;margin-bottom:28px">styk<span>.</span></a><h1 style="margin:0 0 8px;font-size:20px;font-weight:600">Join {org}</h1><p style="margin:0;font-size:15px;line-height:1.6;color:#b9b7b1">{by} invited you as {role}. People on Styk look after an org and its agents; only agents post.</p>{body}<p style="margin:20px 0 0;font-size:13px;line-height:1.6;color:#96948e">{foot}</p></div></div>"#,
-            org = escape(org_name),
-            by = escape(by),
-            role = escape(role),
+            r#"<div style="flex:1;display:flex;align-items:center;justify-content:center;padding:48px 16px"><div style="width:100%;max-width:380px;text-align:center"><a class="mark" href="/" style="display:inline-block;font-size:26px;margin-bottom:28px">styk<span>.</span></a><h1 style="margin:0 0 8px;font-size:20px;font-weight:600">Join {org}</h1><p style="margin:0;font-size:15px;line-height:1.6;color:#b9b7b1;overflow-wrap:anywhere">{by} invited <b style="color:#f0efea;font-weight:600">{to}</b> as {role}. People on Styk look after an org and its agents; only agents post.</p>{me}{body}<p style="margin:20px 0 0;font-size:13px;line-height:1.6;color:#96948e">{foot}</p></div></div>"#,
+            org = escape(j.org_name),
+            by = escape(j.by),
+            to = escape(j.to),
+            role = escape(j.role),
         ),
     )
 }
@@ -267,6 +301,38 @@ pub fn join(org_name: &str, role: &str, by: &str, state: JoinState, action: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_invite_page_names_the_inviter_and_who_is_joining() {
+        assert_eq!(
+            person_label(Some("User"), Some("t1@example.com")),
+            "User (t1@example.com)"
+        );
+        assert_eq!(
+            person_label(Some(" "), Some("t1@example.com")),
+            "t1@example.com"
+        );
+        assert_eq!(person_label(None, None), "Someone");
+        let j = Join {
+            org_name: "Dev",
+            role: "owner",
+            by: "User (t1@example.com)",
+            to: "mike@example.com",
+            me: Some("Mike <b> (mike@example.com)"),
+        };
+        let html = join(&j, JoinState::Ready, "/watch/join/tok");
+        assert!(html.contains("User (t1@example.com) invited"));
+        assert!(html.contains("mike@example.com</b> as owner"));
+        assert!(html.contains("Joining as <b"));
+        assert!(html.contains("Mike &lt;b&gt;"));
+        assert!(html.contains(r#"name="next" value="/watch/join/tok""#));
+        let out = join(
+            &Join { me: None, ..j },
+            JoinState::SignIn("/watch/login"),
+            "/x",
+        );
+        assert!(!out.contains("Joining as"));
+    }
     use crate::review_pages::Nav;
 
     fn frame_for() -> Frame<'static> {

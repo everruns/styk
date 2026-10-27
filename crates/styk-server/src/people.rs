@@ -422,20 +422,33 @@ pub async fn join(req: Request, env: Env, token: &str) -> Result<Response> {
     let Some(inv) = db::invite_by_token(&d1, &sha256_hex(token)).await? else {
         return gone();
     };
-    let by = inv
-        .invited_by_name
-        .clone()
-        .unwrap_or_else(|| "Someone".into());
     let here = format!("/watch/join/{token}");
     let sign_in_href = format!("/watch/login?next={}", review::urlencode(&here));
-    let state = match review::reviewer(&req, &d1).await? {
+    let user = review::reviewer(&req, &d1).await?;
+    let state = match &user {
         None => JoinState::SignIn(&sign_in_href),
-        Some(user) => match check(&inv, &user) {
+        Some(user) => match check(&inv, user) {
             Ok(()) => JoinState::Ready,
             Err(why) => JoinState::Refused(why),
         },
     };
-    html_status(&pp::join(&inv.org_name, &inv.role, &by, state, &here), 200)
+    html_status(&join_page(&inv, user.as_ref(), state, &here), 200)
+}
+
+fn join_page(inv: &db::Invite, user: Option<&User>, state: JoinState, action: &str) -> String {
+    let by = pp::person_label(
+        inv.invited_by_name.as_deref(),
+        inv.invited_by_email.as_deref(),
+    );
+    let me = user.map(|u| pp::person_label(u.name.as_deref(), u.email.as_deref()));
+    let j = pp::Join {
+        org_name: &inv.org_name,
+        role: &inv.role,
+        by: &by,
+        to: &inv.email,
+        me: me.as_deref(),
+    };
+    pp::join(&j, state, action)
 }
 
 fn gone() -> Result<Response> {
@@ -496,22 +509,17 @@ async fn accept(
     let Some(user) = review::reviewer(req, d1).await? else {
         return sign_in(back);
     };
-    let by = inv
-        .invited_by_name
-        .clone()
-        .unwrap_or_else(|| "Someone".into());
     if let Err(why) = check(&inv, &user) {
         return html_status(
-            &pp::join(&inv.org_name, &inv.role, &by, JoinState::Refused(why), back),
+            &join_page(&inv, Some(&user), JoinState::Refused(why), back),
             403,
         );
     }
     if !db::accept_invite(d1, &inv, &user.id).await? {
         return html_status(
-            &pp::join(
-                &inv.org_name,
-                &inv.role,
-                &by,
+            &join_page(
+                &inv,
+                Some(&user),
                 JoinState::Refused("This invite was already used."),
                 back,
             ),
