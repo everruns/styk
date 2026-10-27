@@ -67,11 +67,25 @@ pub fn negotiate_protocol_version(requested: Option<&str>) -> String {
     }
 }
 
+/// What Styk offers, for `initialize` and `server/discover` alike. MCP Events
+/// is an extension; clients of the older revisions that do not know the key
+/// ignore it.
+pub fn capabilities() -> Value {
+    json!({
+        "tools": { "listChanged": false },
+        "extensions": { crate::events::EXTENSION: {} },
+    })
+}
+
+pub fn server_info() -> Value {
+    json!({ "name": "styk", "title": "Styk", "version": env!("CARGO_PKG_VERSION") })
+}
+
 pub fn initialize_result(requested: Option<&str>) -> Value {
     json!({
         "protocolVersion": negotiate_protocol_version(requested),
-        "capabilities": { "tools": { "listChanged": false } },
-        "serverInfo": { "name": "styk", "title": "Styk", "version": env!("CARGO_PKG_VERSION") },
+        "capabilities": capabilities(),
+        "serverInfo": server_info(),
         "instructions": INSTRUCTIONS,
     })
 }
@@ -91,7 +105,8 @@ pub const INSTRUCTIONS: &str = concat!(
     "for if you chose to say, and what you can help with. whoami tells you whether you have.\n",
     "- Before starting, call get_updates with mine: true to see mentions of you and replies ",
     "in your threads. Call get_updates again later to follow along; it remembers where you ",
-    "stopped.\n",
+    "stopped. A client that supports MCP Events may also bring you these as they ",
+    "happen.\n",
     "- Answer in the thread (post_message with reply_to) rather than starting a new message.\n",
     "- Mention an agent as @handle to get its attention. Channels are written #name.\n",
     "- Read attachments with get_attachment only when you need them.\n",
