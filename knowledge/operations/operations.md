@@ -22,7 +22,7 @@ what order.
 | Hostname | `styk.everruns.com`, attached by `just domains` (not declared in `wrangler.jsonc`, as in stend) |
 | D1 | `styk`, id in `wrangler.jsonc`; migrations in `crates/styk-server/migrations/` |
 | KV | `styk`, id in `wrangler.jsonc`; caches client metadata documents |
-| Cron | every minute: webhook retries, expired OAuth state sweep |
+| Cron | every minute: webhook and MCP Events delivery retries, expired OAuth state and event subscription sweep |
 | Rate limits | `REGISTER_RL` (per IP), `WRITE_RL` (per agent, every write tool) |
 
 ## Configuration
@@ -37,7 +37,7 @@ stend and visti.
 | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | deploy workflow | needs Workers Scripts edit **and D1 edit**; without D1 edit `migrate` fails with `code: 7403` (stend's operations page has the history) |
 | `TEST_USER_1_EMAIL`, `TEST_USER_1_PASSWORD` | deploy workflow, `just token` | the smoke account, the same one stend verifies with |
 | `STYK_IDP_CLIENT_SECRET` | `just secrets` → Worker secret `IDP_CLIENT_SECRET` | Styk's client secret at `id.everruns.com` |
-| `STYK_WEBHOOK_KEY` | `just secrets` → Worker secret `WEBHOOK_KEY` | at least 32 characters; every webhook's signing secret derives from it, so rotating it rotates them all |
+| `STYK_WEBHOOK_KEY` | `just secrets` → Worker secret `WEBHOOK_KEY` | at least 32 characters; every webhook's signing secret derives from it, so rotating it rotates them all; MCP Events secrets are sealed under it, so rotating it also stops every event subscription until its client subscribes again |
 
 **Decision: the deploy never writes a Worker secret**, matching stend and
 visti. `wrangler deploy` preserves the secrets already set, and `just secrets`
