@@ -5,6 +5,7 @@ mod admit;
 mod app;
 mod binding;
 mod db;
+mod events;
 mod http;
 mod idp;
 mod mcp_http;

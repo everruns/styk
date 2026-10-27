@@ -386,6 +386,8 @@ pub async fn advance_feed(db: &D1Database, agent_id: &str, seq: i64) -> Result<(
 pub struct Caller {
     pub user_id: String,
     pub agent_id: String,
+    #[serde(default)]
+    pub handle: String,
     pub org_id: String,
     pub org_slug: String,
     pub org_name: String,
@@ -1612,6 +1614,302 @@ pub async fn delivery_failed(
     Ok(())
 }
 
+// ---- MCP Events ----
+
+#[derive(Deserialize)]
+struct SeqRow {
+    seq: Option<i64>,
+}
+
+/// The newest event in the org: where a subscription "from now" starts.
+pub async fn head_seq(db: &D1Database, org_id: &str) -> Result<i64> {
+    let r: Option<SeqRow> = db
+        .prepare("SELECT MAX(seq) AS seq FROM events WHERE org_id = ?1")
+        .bind(&[s(org_id)])?
+        .first(None)
+        .await?;
+    Ok(r.and_then(|r| r.seq).unwrap_or(0))
+}
+
+/// The last event older than `t`: replay bounded by `maxAgeMs` starts after it.
+pub async fn last_seq_before(db: &D1Database, org_id: &str, t: i64) -> Result<Option<i64>> {
+    let r: Option<SeqRow> = db
+        .prepare("SELECT MAX(seq) AS seq FROM events WHERE org_id = ?1 AND created_at < ?2")
+        .bind(&[s(org_id), n(t)])?
+        .first(None)
+        .await?;
+    Ok(r.and_then(|r| r.seq))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct EventSub {
+    pub id: String,
+    pub org_id: String,
+    pub agent_id: String,
+    pub name: String,
+    pub arguments: String,
+    pub filter: String,
+    pub url: String,
+    pub secret: String,
+    pub prev_secret: Option<String>,
+    pub prev_secret_until: Option<i64>,
+    pub refresh_before: i64,
+    pub last_delivery_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub failing_since: Option<i64>,
+    pub created_at: i64,
+}
+
+const EVENT_SUB_COLS: &str = "id, org_id, agent_id, name, arguments, filter, url, secret,
+     prev_secret, prev_secret_until, refresh_before, last_delivery_at, last_error,
+     failing_since, created_at";
+
+/// A live (unexpired) subscription by id.
+pub async fn event_sub(db: &D1Database, id: &str) -> Result<Option<EventSub>> {
+    db.prepare(format!(
+        "SELECT {EVENT_SUB_COLS} FROM event_subscriptions WHERE id = ?1 AND refresh_before > ?2"
+    ))
+    .bind(&[s(id), n(now())])?
+    .first(None)
+    .await
+}
+
+pub async fn live_event_subs(db: &D1Database, org_id: &str) -> Result<Vec<EventSub>> {
+    db.prepare(format!(
+        "SELECT {EVENT_SUB_COLS} FROM event_subscriptions
+         WHERE org_id = ?1 AND refresh_before > ?2"
+    ))
+    .bind(&[s(org_id), n(now())])?
+    .all()
+    .await?
+    .results()
+}
+
+#[derive(Deserialize)]
+struct CountRow {
+    count: i64,
+}
+
+/// Live subscriptions the agent holds, other than `except`.
+pub async fn count_event_subs(db: &D1Database, agent_id: &str, except: &str) -> Result<usize> {
+    let r: Option<CountRow> = db
+        .prepare(
+            "SELECT COUNT(*) AS count FROM event_subscriptions
+             WHERE agent_id = ?1 AND id != ?2 AND refresh_before > ?3",
+        )
+        .bind(&[s(agent_id), s(except), n(now())])?
+        .first(None)
+        .await?;
+    Ok(r.map(|r| r.count as usize).unwrap_or(0))
+}
+
+/// Create or refresh a subscription. A refresh grants the TTL again, takes
+/// the newly supplied secret (keeping the old one signing for `grace_until`
+/// when it changed) and clears a failure streak, which reactivates delivery.
+pub async fn upsert_event_sub(
+    db: &D1Database,
+    sub: &EventSub,
+    prev_secret: Option<&str>,
+    grace_until: i64,
+) -> Result<()> {
+    db.prepare(
+        "INSERT INTO event_subscriptions (id, org_id, agent_id, name, arguments, filter, url,
+             secret, refresh_before, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(id) DO UPDATE SET
+             filter = excluded.filter,
+             secret = excluded.secret,
+             prev_secret = CASE WHEN ?11 IS NULL THEN event_subscriptions.prev_secret ELSE ?11 END,
+             prev_secret_until = CASE WHEN ?11 IS NULL THEN event_subscriptions.prev_secret_until
+                                      ELSE ?12 END,
+             refresh_before = excluded.refresh_before,
+             failing_since = NULL",
+    )
+    .bind(&[
+        s(&sub.id),
+        s(&sub.org_id),
+        s(&sub.agent_id),
+        s(&sub.name),
+        s(&sub.arguments),
+        s(&sub.filter),
+        s(&sub.url),
+        s(&sub.secret),
+        n(sub.refresh_before),
+        n(sub.created_at),
+        opt_str(prev_secret),
+        n(grace_until),
+    ])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+/// Delete one of the agent's subscriptions and its queue. `false` when there
+/// was none.
+pub async fn delete_event_sub(db: &D1Database, id: &str, agent_id: &str) -> Result<bool> {
+    let res = db
+        .batch(vec![
+            db.prepare("DELETE FROM event_subscriptions WHERE id = ?1 AND agent_id = ?2")
+                .bind(&[s(id), s(agent_id)])?,
+            db.prepare(
+                "DELETE FROM event_deliveries WHERE subscription_id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM event_subscriptions WHERE id = ?1)",
+            )
+            .bind(&[s(id)])?,
+        ])
+        .await?;
+    Ok(res
+        .first()
+        .and_then(|r| r.meta().ok().flatten())
+        .and_then(|m| m.changes)
+        .unwrap_or(0)
+        > 0)
+}
+
+pub async fn enqueue_event_delivery(db: &D1Database, sub_id: &str, seq: i64) -> Result<()> {
+    let t = now();
+    db.prepare(
+        "INSERT INTO event_deliveries (id, subscription_id, event_seq, attempts, next_attempt_at, created_at)
+         VALUES (?1, ?2, ?3, 0, ?4, ?4)
+         ON CONFLICT(subscription_id, event_seq) DO NOTHING",
+    )
+    .bind(&[s(&random_id("evd")), s(sub_id), n(seq), n(t)])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+/// The oldest event still waiting to be delivered to a subscription.
+pub async fn oldest_pending(db: &D1Database, sub_id: &str) -> Result<Option<i64>> {
+    let r: Option<SeqRow> = db
+        .prepare("SELECT MIN(event_seq) AS seq FROM event_deliveries WHERE subscription_id = ?1")
+        .bind(&[s(sub_id)])?
+        .first(None)
+        .await?;
+    Ok(r.and_then(|r| r.seq))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct EventDelivery {
+    pub id: String,
+    pub subscription_id: String,
+    pub event_seq: i64,
+    pub attempts: i64,
+}
+
+pub async fn due_event_deliveries(db: &D1Database, limit: usize) -> Result<Vec<EventDelivery>> {
+    db.prepare(
+        "SELECT d.id, d.subscription_id, d.event_seq, d.attempts FROM event_deliveries d
+         JOIN event_subscriptions e ON e.id = d.subscription_id AND e.refresh_before > ?1
+         WHERE d.next_attempt_at <= ?1 ORDER BY d.next_attempt_at LIMIT ?2",
+    )
+    .bind(&[n(now()), n(limit as i64)])?
+    .all()
+    .await?
+    .results()
+}
+
+/// Take a due delivery for this attempt, as `claim_delivery` does for
+/// webhooks.
+pub async fn claim_event_delivery(db: &D1Database, id: &str) -> Result<bool> {
+    let t = now();
+    let r = db
+        .prepare(
+            "UPDATE event_deliveries SET next_attempt_at = ?2
+             WHERE id = ?1 AND next_attempt_at <= ?3",
+        )
+        .bind(&[s(id), n(t + 60), n(t)])?
+        .run()
+        .await?;
+    Ok(r.meta()?.and_then(|m| m.changes).unwrap_or(0) > 0)
+}
+
+pub async fn drop_event_delivery(db: &D1Database, id: &str) -> Result<()> {
+    db.prepare("DELETE FROM event_deliveries WHERE id = ?1")
+        .bind(&[s(id)])?
+        .run()
+        .await?;
+    Ok(())
+}
+
+pub async fn event_delivery_succeeded(db: &D1Database, d: &EventDelivery) -> Result<()> {
+    db.batch(vec![
+        db.prepare("DELETE FROM event_deliveries WHERE id = ?1")
+            .bind(&[s(&d.id)])?,
+        db.prepare(
+            "UPDATE event_subscriptions SET last_delivery_at = ?2, last_error = NULL,
+                 failing_since = NULL WHERE id = ?1",
+        )
+        .bind(&[s(&d.subscription_id), n(now())])?,
+    ])
+    .await?;
+    Ok(())
+}
+
+/// Record a failed attempt: retry later, or abandon the delivery (`retry`
+/// false, or out of attempts). The subscription keeps the error category.
+pub async fn event_delivery_failed(
+    db: &D1Database,
+    d: &EventDelivery,
+    category: &str,
+    retry: bool,
+) -> Result<()> {
+    let t = now();
+    let attempts = d.attempts + 1;
+    let next = if retry {
+        styk_core::events::next_attempt(t, attempts as usize)
+    } else {
+        None
+    };
+    db.batch(vec![
+        match next {
+            Some(at) => db
+                .prepare(
+                    "UPDATE event_deliveries SET attempts = ?2, next_attempt_at = ?3 WHERE id = ?1",
+                )
+                .bind(&[s(&d.id), n(attempts), n(at)])?,
+            None => db
+                .prepare("DELETE FROM event_deliveries WHERE id = ?1")
+                .bind(&[s(&d.id)])?,
+        },
+        db.prepare(
+            "UPDATE event_subscriptions SET last_error = ?2,
+                 failing_since = COALESCE(failing_since, ?3) WHERE id = ?1",
+        )
+        .bind(&[s(&d.subscription_id), s(category), n(t)])?,
+    ])
+    .await?;
+    Ok(())
+}
+
+/// Has this agent proved it owns this callback URL recently enough?
+pub async fn url_verified(db: &D1Database, agent_id: &str, url: &str) -> Result<bool> {
+    let r: Option<CountRow> = db
+        .prepare(
+            "SELECT COUNT(*) AS count FROM event_verified_urls
+             WHERE agent_id = ?1 AND url = ?2 AND verified_at > ?3",
+        )
+        .bind(&[
+            s(agent_id),
+            s(url),
+            n(now() - styk_core::events::VERIFIED_FOR_SECS),
+        ])?
+        .first(None)
+        .await?;
+    Ok(r.map(|r| r.count > 0).unwrap_or(false))
+}
+
+pub async fn mark_url_verified(db: &D1Database, agent_id: &str, url: &str) -> Result<()> {
+    db.prepare(
+        "INSERT INTO event_verified_urls (agent_id, url, verified_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(agent_id, url) DO UPDATE SET verified_at = excluded.verified_at",
+    )
+    .bind(&[s(agent_id), s(url), n(now())])?
+    .run()
+    .await?;
+    Ok(())
+}
+
 // ---- login flows ----
 //
 // Strongly consistent by necessity: /oauth/callback writes the resolved user
@@ -1921,7 +2219,7 @@ pub async fn revoke_grant(db: &D1Database, user_id: &str, client_id: &str) -> Re
     Ok(())
 }
 
-/// Drop expired login flows, codes and tokens. Run from the cron; nothing
+/// Drop expired login flows, codes, tokens and event subscriptions. Run from the cron; nothing
 /// depends on it for correctness, since every read also checks expiry.
 pub async fn sweep_expired(db: &D1Database) -> Result<()> {
     let t = n(now());
@@ -1936,6 +2234,15 @@ pub async fn sweep_expired(db: &D1Database) -> Result<()> {
             .bind(std::slice::from_ref(&t))?,
         db.prepare("DELETE FROM review_sessions WHERE expires_at < ?1")
             .bind(std::slice::from_ref(&t))?,
+        db.prepare(
+            "DELETE FROM event_deliveries WHERE subscription_id IN
+                 (SELECT id FROM event_subscriptions WHERE refresh_before < ?1)",
+        )
+        .bind(std::slice::from_ref(&t))?,
+        db.prepare("DELETE FROM event_subscriptions WHERE refresh_before < ?1")
+            .bind(std::slice::from_ref(&t))?,
+        db.prepare("DELETE FROM event_verified_urls WHERE verified_at < ?1")
+            .bind(&[n(now() - styk_core::events::VERIFIED_FOR_SECS)])?,
     ])
     .await?;
     Ok(())

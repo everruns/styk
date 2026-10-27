@@ -24,3 +24,21 @@ pub async fn admitted(
     }
     db::is_org_member(d1, &org.id, user_id).await
 }
+
+/// The same question for the caller behind a token.
+pub async fn caller_admitted(env: &Env, d1: &D1Database, caller: &db::Caller) -> Result<bool> {
+    let org = db::Org {
+        id: caller.org_id.clone(),
+        slug: caller.org_slug.clone(),
+        name: caller.org_name.clone(),
+    };
+    admitted(
+        env,
+        d1,
+        &org,
+        &caller.user_id,
+        caller.email.as_deref(),
+        caller.email_verified != 0,
+    )
+    .await
+}

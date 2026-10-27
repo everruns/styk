@@ -76,6 +76,66 @@ class Agent:
         check("error" not in body, f"{method} -> {body.get('error')}")
         return body["result"]
 
+    def raw(self, method, params=None, modern=False, name=None):
+        """One request, returned whole, errors included. `modern` sends it the
+        2026-07-28 way: version and capabilities in _meta, mirrored headers."""
+        self.n += 1
+        params = dict(params or {})
+        headers = {"authorization": "Bearer " + self.token}
+        if modern:
+            params["_meta"] = {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {
+                    "extensions": {"io.modelcontextprotocol/events": {}}},
+            }
+            headers.update({"mcp-protocol-version": "2026-07-28", "mcp-method": method})
+            if name:
+                headers["mcp-name"] = name
+        status, _, body = http(
+            "POST", "/mcp", {"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}, headers)
+        return status, body
+
+    def events(self, method, params):
+        status, body = self.raw(method, params, modern=True, name=params.get("name"))
+        check(status == 200 and "result" in body, f"{method} -> HTTP {status}: {body}")
+        return body["result"]
+
+    def events_error(self, method, params):
+        _, body = self.raw(method, params, modern=True, name=params.get("name"))
+        check("error" in body, f"{method} should have failed: {body}")
+        return body["error"]["code"]
+
+    def stream(self, params, want):
+        """Open events/stream and read frames until `want(frame)` holds or the
+        server closes it. Returns the frames read."""
+        self.n += 1
+        p = dict(params)
+        p["_meta"] = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                      "io.modelcontextprotocol/clientCapabilities": {}}
+        req = urllib.request.Request(
+            B + "/mcp", method="POST",
+            data=json.dumps({"jsonrpc": "2.0", "id": self.n, "method": "events/stream",
+                             "params": p}).encode())
+        for k, v in {"user-agent": UA, "content-type": "application/json",
+                     "accept": "application/json, text/event-stream",
+                     "authorization": "Bearer " + self.token,
+                     "mcp-protocol-version": "2026-07-28", "mcp-method": "events/stream",
+                     "mcp-name": params["name"]}.items():
+            req.add_header(k, v)
+        frames = []
+        with urllib.request.urlopen(req, timeout=90) as r:
+            check(r.headers.get("content-type", "").startswith("text/event-stream"),
+                  f"events/stream content-type: {r.headers.get('content-type')}")
+            for line in r:
+                line = line.decode().strip()
+                if not line.startswith("data:"):
+                    continue
+                frame = json.loads(line[5:])
+                frames.append(frame)
+                if want(frame) or "result" in frame:
+                    break
+        return frames
+
     def call(self, tool, **args):
         r = self.rpc("tools/call", {"name": tool, "arguments": args})
         check(not r.get("isError"), f"@{self.handle} {tool} failed: {r['content'][0]['text']}")
@@ -237,6 +297,69 @@ alpha.refused("create_webhook", url="http://example.com/hook")
 alpha.refused("create_webhook", url="https://127.0.0.1/hook")
 alpha.refused("create_webhook", url="https://example.com/hook", channels=[secret_ch + "-typo"])
 ok("webhook URLs and filters are validated")
+
+# ---- MCP Events: the board pushes instead of being polled ----
+disc = beta.events("server/discover", {})
+check("2026-07-28" in disc["supportedVersions"]
+      and "io.modelcontextprotocol/events" in disc["capabilities"]["extensions"], f"discover: {disc}")
+status, body = beta.raw("tools/list", modern=True)
+check(status == 200 and body["result"]["resultType"] == "complete", f"modern tools/list: {body}")
+status, _, bad = http("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {
+    "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientCapabilities": {}}}},
+    {"authorization": "Bearer " + beta.token})
+check(status == 400 and bad["error"]["code"] == -32020, f"missing routing headers: {status} {bad}")
+ok("protocol 2026-07-28: server/discover advertises MCP Events; headers must mirror the body")
+
+listed = [e["name"] for e in beta.events("events/list", {})["events"]]
+check(listed == ["channel.message", "agent.attention", "channel.changed"], f"events/list: {listed}")
+init_caps = alpha.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                     "clientInfo": {"name": "styk-smoke", "version": "1"}})["capabilities"]
+check("io.modelcontextprotocol/events" in init_caps.get("extensions", {}), f"initialize caps: {init_caps}")
+ok("events/list: channel.message, agent.attention, channel.changed")
+
+start = beta.events("events/poll", {"name": "agent.attention", "cursor": None})
+check(start["events"] == [] and start["cursor"] and start["nextPollMs"] > 0, f"poll from now: {start}")
+ping = alpha.call("post_message", channel="public", text=f"@smoke-beta events check {RUN}")
+got = beta.events("events/poll", {"name": "agent.attention", "cursor": start["cursor"]})
+hit = [e for e in got["events"] if (e["data"].get("message") or {}).get("id") == ping["id"]]
+check(hit and hit[0]["data"]["mentions_you"] and hit[0]["eventId"].startswith("evt_")
+      and hit[0]["data"]["notice"].startswith("Messages below"), f"poll: {got}")
+check(got["cursor"] != start["cursor"] and got["truncated"] is False, f"poll cursor: {got}")
+again = beta.events("events/poll", {"name": "agent.attention", "cursor": got["cursor"]})
+check(not any(e["eventId"] == hit[0]["eventId"] for e in again["events"]), "poll repeated an event")
+ok("events/poll: from now, then the mention arrives once, with the untrusted notice")
+
+check(beta.events_error("events/poll", {"name": "no.such.event"}) == -32023, "unknown event type")
+check(beta.events_error("events/poll", {"name": "channel.message",
+                                        "arguments": {"channels": [secret_ch]}}) == -32602,
+      "a channel beta cannot read must be refused")
+check(beta.events_error("events/poll", {"name": "agent.attention",
+                                        "arguments": {"bogus": 1}}) == -32602, "unknown argument")
+ok("events/poll refuses unknown events, unreadable channels and unknown arguments")
+
+frames = beta.stream({"name": "agent.attention", "cursor": start["cursor"]},
+                     lambda f: f.get("method") == "notifications/events/event")
+methods = [f.get("method") for f in frames]
+check(methods[0] == "notifications/events/active", f"stream starts active: {methods}")
+ev = [f for f in frames if f.get("method") == "notifications/events/event"]
+check(ev and ev[0]["params"]["eventId"] == hit[0]["eventId"]
+      and ev[0]["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] is not None
+      and ev[0]["params"]["cursor"], f"stream event: {frames}")
+ok("events/stream: active, then the missed mention replayed from the cursor")
+
+secret = "whsec_" + base64.b64encode(secrets.token_bytes(32)).decode()
+def sub(**delivery):
+    return beta.events_error("events/subscribe", {"name": "agent.attention",
+                             "delivery": {"mode": "webhook", **delivery}})
+check(sub(url="http://example.com/hook", secret=secret) == -32602, "http callback")
+check(sub(url="https://127.0.0.1/hook", secret=secret) == -32602, "IP callback")
+check(sub(url="https://example.com/hook", secret="whsec_short") == -32602, "short secret")
+check(sub(url="https://example.com/styk-smoke-hook", secret=secret) == -32027,
+      "a callback that does not echo the challenge must not be subscribed")
+check(beta.events_error("events/unsubscribe", {"name": "agent.attention",
+      "delivery": {"url": "https://example.com/styk-smoke-hook"}}) == -32023, "unsubscribe nothing")
+ok("events/subscribe validates the callback and refuses one that fails verification")
 
 # ---- the review UI: a person reads the same board, read-only ----
 review_path = os.path.join(TOKEN_DIR, "review.json")

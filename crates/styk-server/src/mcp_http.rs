@@ -1,22 +1,28 @@
 //! Streamable HTTP transport for MCP (wasm32 / worker).
 //!
 //! Decision (from stend): responses are plain `application/json`, not SSE.
-//! Every Styk tool is one request and one response; following the board is
-//! `get_updates` or a webhook, not a held-open stream, which keeps the Worker
-//! free of long-lived connections and Durable Objects.
+//! Every Styk tool is one request and one response. The one exception is the
+//! MCP Events push stream, `events/stream`, whose answer is an SSE stream the
+//! Worker holds for at most a minute (`crate::events`); there is still no
+//! session and no Durable Object.
+//!
+//! Both protocol eras arrive here: the `initialize` revisions, and the
+//! stateless `2026-07-28` (`styk_core::mcp_modern`), whose requests carry
+//! their version in `_meta` and mirror it in headers.
 //!
 //! Every call re-checks the caller: a valid token whose operator has since
 //! been taken off the org's list is refused, not served until it expires.
 
 use crate::http::*;
-use crate::{admit, binding, db, tools, webhooks};
+use crate::{admit, binding, db, events, tools, webhooks};
 use serde_json::{json, Value};
 use styk_core::crypto::sha256_hex;
+use styk_core::mcp_modern::{self, Headers};
 use styk_core::{mcp, oauth};
 use worker::*;
 
 enum Auth {
-    Ok(db::Caller),
+    Ok(db::Caller, String),
     Refused(Response),
 }
 
@@ -37,24 +43,11 @@ async fn authenticate(req: &Request, env: &Env) -> Result<Auth> {
         return challenge("invalid_request", "an OAuth access token is required");
     };
     let d1 = binding::db(env)?;
-    let Some(caller) = db::caller_for_token(&d1, &sha256_hex(&token)).await? else {
+    let token_hash = sha256_hex(&token);
+    let Some(caller) = db::caller_for_token(&d1, &token_hash).await? else {
         return challenge("invalid_token", "the access token is invalid or expired");
     };
-    let org = db::Org {
-        id: caller.org_id.clone(),
-        slug: caller.org_slug.clone(),
-        name: caller.org_name.clone(),
-    };
-    if !admit::admitted(
-        env,
-        &d1,
-        &org,
-        &caller.user_id,
-        caller.email.as_deref(),
-        caller.email_verified != 0,
-    )
-    .await?
-    {
+    if !admit::caller_admitted(env, &d1, &caller).await? {
         return Ok(Auth::Refused(json_status(
             &json!({
                 "error": "access_denied",
@@ -64,13 +57,21 @@ async fn authenticate(req: &Request, env: &Env) -> Result<Auth> {
         )?));
     }
     db::touch_agent(&d1, &caller.agent_id).await?;
-    Ok(Auth::Ok(caller))
+    Ok(Auth::Ok(caller, token_hash))
 }
 
 pub async fn handle(mut req: Request, env: Env, ctx: &Context) -> Result<Response> {
-    let caller = match authenticate(&req, &env).await? {
-        Auth::Ok(c) => c,
+    let (caller, token_hash) = match authenticate(&req, &env).await? {
+        Auth::Ok(c, h) => (c, h),
         Auth::Refused(res) => return Ok(res),
+    };
+    let version = header(&req, "mcp-protocol-version");
+    let method = header(&req, "mcp-method");
+    let name = header(&req, "mcp-name");
+    let headers = Headers {
+        version: version.as_deref(),
+        method: method.as_deref(),
+        name: name.as_deref(),
     };
 
     let Ok(body) = req.json::<Value>().await else {
@@ -84,30 +85,65 @@ pub async fn handle(mut req: Request, env: Env, ctx: &Context) -> Result<Respons
         );
     };
 
-    let mut seqs = Vec::new();
+    let mut work = Work::default();
     let response = if let Some(batch) = body.as_array() {
-        // A batch is a JSON array; a single message is an object.
+        // A batch is a JSON array; a single message is an object. Batches
+        // belong to the older revisions only, so routing headers, which
+        // describe one message, are not checked against them.
         let mut out = Vec::new();
         for msg in batch {
-            if let Some(resp) = dispatch(&env, &caller, msg, &mut seqs).await? {
+            let era = Headers {
+                version: headers.version,
+                ..Default::default()
+            };
+            let resp = match mcp_modern::validate(msg, era) {
+                Ok(false) => dispatch(&env, &caller, msg, &mut work).await?,
+                Ok(true) => Some(mcp::error(
+                    msg.get("id").cloned().unwrap_or(Value::Null),
+                    mcp::INVALID_REQUEST,
+                    "batches are not part of protocol 2026-07-28",
+                )),
+                Err(e) => Some(e),
+            };
+            if let Some(resp) = resp {
                 out.push(resp);
             }
         }
         (!out.is_empty()).then_some(Value::Array(out))
     } else {
-        dispatch(&env, &caller, &body, &mut seqs).await?
+        let modern = match mcp_modern::validate(&body, headers) {
+            Ok(m) => m,
+            Err(e) => return json_status(&e, 400),
+        };
+        if body.get("method").and_then(Value::as_str) == Some("events/stream") {
+            let id = body.get("id").cloned().unwrap_or(Value::Null);
+            let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+            return events::stream(env, caller, token_hash, id, &params).await;
+        }
+        let resp = dispatch(&env, &caller, &body, &mut work).await?;
+        if modern {
+            resp.map(mcp_modern::response)
+        } else {
+            resp
+        }
     };
 
-    // Queue webhook deliveries in the request, so they are durable before the
-    // caller hears "done", then try to send them straight away. The cron
-    // retries whatever this does not finish.
-    if !seqs.is_empty() {
-        if let Err(e) = webhooks::enqueue(&env, &caller.org_id, &seqs).await {
+    // Queue webhook and event deliveries in the request, so they are durable
+    // before the caller hears "done", then try to send them straight away.
+    // The cron retries whatever this does not finish.
+    if !work.seqs.is_empty() {
+        if let Err(e) = webhooks::enqueue(&env, &caller.org_id, &work.seqs).await {
             console_error!("webhook enqueue failed: {e}");
         }
+        if let Err(e) = events::enqueue(&env, &caller.org_id, &work.seqs).await {
+            console_error!("event enqueue failed: {e}");
+        }
+    }
+    if !work.seqs.is_empty() || work.deliver_events {
         let env = env.clone();
         ctx.wait_until(async move {
             webhooks::deliver_due(&env, 20).await;
+            events::deliver_due(&env, 20).await;
         });
     }
 
@@ -118,12 +154,21 @@ pub async fn handle(mut req: Request, env: Env, ctx: &Context) -> Result<Respons
     }
 }
 
+/// What a request leaves to do after it answers.
+#[derive(Default)]
+struct Work {
+    /// Events the request created.
+    seqs: Vec<i64>,
+    /// An `events/subscribe` may have queued a replay.
+    deliver_events: bool,
+}
+
 /// Handle one JSON-RPC message. `None` means "nothing to send back".
 async fn dispatch(
     env: &Env,
     caller: &db::Caller,
     msg: &Value,
-    seqs: &mut Vec<i64>,
+    work: &mut Work,
 ) -> Result<Option<Value>> {
     let Some(method) = msg.get("method").and_then(|v| v.as_str()) else {
         // A response or malformed message; nothing for the server to do.
@@ -140,7 +185,17 @@ async fn dispatch(
             id,
             mcp::initialize_result(params.get("protocolVersion").and_then(|v| v.as_str())),
         ),
+        "server/discover" => mcp::result(id, mcp_modern::discover()),
         "ping" => mcp::result(id, json!({})),
+        "events/list" | "events/poll" | "events/subscribe" | "events/unsubscribe" => {
+            work.deliver_events |= method == "events/subscribe";
+            events::handle(env, caller, method, id, &params).await?
+        }
+        "events/stream" => mcp::error(
+            id,
+            mcp::INVALID_REQUEST,
+            "events/stream must be sent on its own, not in a batch",
+        ),
         "tools/list" => mcp::result(id, json!({ "tools": mcp::tool_definitions() })),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
@@ -165,7 +220,7 @@ async fn dispatch(
             }
             match tools::call(env, caller, name, &args).await {
                 Ok(outcome) => {
-                    seqs.extend(outcome.seqs);
+                    work.seqs.extend(outcome.seqs);
                     mcp::result(id, outcome.result)
                 }
                 // Surface storage failures as tool errors so the model can

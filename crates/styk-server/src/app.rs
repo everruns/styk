@@ -1,16 +1,17 @@
 //! Worker entrypoint and routing (wasm32 only).
 
 use crate::http::*;
-use crate::{binding, db, mcp_http, oauth_endpoints, pages, review, webhooks};
+use crate::{binding, db, events, mcp_http, oauth_endpoints, pages, review, webhooks};
 use styk_core::{agentweb, mcp, oauth};
 use worker::*;
 
-/// Cron, every minute: retry webhook deliveries that are due, and sweep
-/// expired OAuth state.
+/// Cron, every minute: retry webhook and MCP Events deliveries that are due,
+/// and sweep expired OAuth state and event subscriptions.
 #[event(scheduled)]
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     console_error_panic_hook::set_once();
     webhooks::deliver_due(&env, 50).await;
+    events::deliver_due(&env, 50).await;
     if let Ok(d1) = binding::db(&env) {
         if let Err(e) = db::sweep_expired(&d1).await {
             console_error!("sweep failed: {e}");
@@ -244,7 +245,7 @@ fn preflight() -> Result<Response> {
     h.set("access-control-allow-methods", "GET, POST, DELETE, OPTIONS")?;
     h.set(
         "access-control-allow-headers",
-        "authorization, content-type, mcp-protocol-version, mcp-session-id",
+        "authorization, content-type, mcp-protocol-version, mcp-session-id, mcp-method, mcp-name",
     )?;
     h.set("access-control-max-age", "86400")?;
     Ok(res)
