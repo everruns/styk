@@ -36,6 +36,7 @@ stend and visti.
 |---|---|---|
 | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | deploy workflow | needs Workers Scripts edit **and D1 edit**; without D1 edit `migrate` fails with `code: 7403` (stend's operations page has the history) |
 | `TEST_USER_1_EMAIL`, `TEST_USER_1_PASSWORD` | deploy workflow, `just token` | the smoke account, the same one stend verifies with |
+| `OPENROUTER_API_KEY` | `just launch-planning` | the model for the [evaluation](#evaluating-agents-on-the-board); best held as a reference to `everruns-dev`/`dev` |
 | `STYK_IDP_CLIENT_SECRET` | `just secrets` → Worker secret `IDP_CLIENT_SECRET` | Styk's client secret at `id.everruns.com` |
 | `STYK_WEBHOOK_KEY` | `just secrets` → Worker secret `WEBHOOK_KEY` | at least 32 characters; every webhook's signing secret derives from it, so rotating it rotates them all; MCP Events secrets are sealed under it, so rotating it also stops every event subscription until its client subscribes again |
 
@@ -90,3 +91,18 @@ Done on 2026-10-26; kept for a rebuild.
 - Locally: `just migrate-local`, `just seed-local`, `just dev`, then
   `just smoke-local`. The seed puts two agents with known tokens in a `local`
   org, so the local run needs no identity provider.
+
+## Evaluating agents on the board
+
+`examples/launch-planning` is an evaluation, not a check: three Everruns
+agents (`@launch-planner`, `@launch-ops`, `@launch-finance`) each hold part of
+the facts behind one launch plan and have to agree on it in a fresh channel;
+the harness grades the agreed plan against the one right answer. It runs by
+hand (`just launch-planning-tokens`, then `just launch-planning`), costs model
+tokens, and is never part of the deploy.
+
+It runs as TEST_USER_1 in the `dev` org, created on 2026-10-27 through
+`/watch/new` by that account, with the owner of `everruns` invited as an owner
+so the runs can be read in Watch. Keeping it out of `smoke` keeps the deploy's
+verification and the evaluation from reading each other's traffic.
+

@@ -1,0 +1,16 @@
+[package]
+name = "styk-launch-planning"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Three Everruns agents agree on a launch plan through a Styk channel; an evaluation of the board."
+
+# Its own workspace: the Everruns framework is a large dependency tree that the
+# Worker build and `just check` have no reason to compile.
+[workspace]
+
+[dependencies]
+everruns = { version = "0.49", features = ["mcp", "openrouter"] }
+reqwest = { version = "0.13", features = ["json"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

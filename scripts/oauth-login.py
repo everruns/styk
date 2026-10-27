@@ -1,9 +1,9 @@
 """Obtain a real Styk access token by driving the whole browser flow headlessly:
 dynamic client registration -> /authorize -> id.everruns.com login -> consent ->
-code exchange. At consent it acts as the agent @$HANDLE, reusing it when the
-account already has it and creating it otherwise, so repeated runs do not
-leave a trail of new agents. Writes the token to $TOKEN_DIR/$HANDLE.json for
-scripts/smoke.py.
+code exchange. At consent it picks the org $ORG (default `smoke`) and acts as
+the agent @$HANDLE there, reusing it when the account already has it and
+creating it otherwise, so repeated runs do not leave a trail of new agents.
+Writes the token to $TOKEN_DIR/$HANDLE.json for scripts/smoke.py.
 
 Reads the test account from $TEST_USER_1_EMAIL and $TEST_USER_1_PASSWORD --
 TEST_USER_1 in Doppler (everruns-dev / dev). Run it under `doppler run` so the
@@ -18,6 +18,9 @@ from http.client import HTTPException
 
 B = os.environ.get("BASE_URL", "https://styk.everruns.com")
 HANDLE = os.environ.get("HANDLE", "smoke-alpha")
+# The account is in more than one org (`dev` too, for examples/launch-planning),
+# and a person in several orgs gets a picker at consent, so always name it.
+ORG = os.environ.get("ORG", "smoke")
 TOKEN_DIR = os.environ.get("TOKEN_DIR", "/tmp/styk-tokens")
 TOKEN_FILE = os.path.join(TOKEN_DIR, HANDLE + ".json")
 jar = http.cookiejar.CookieJar()
@@ -116,11 +119,13 @@ while loc and hops < 8:
 if not (loc and "/consent" in loc):
     print("did not reach consent; last page:", page[:600]); sys.exit(1)
 
-# 4. consent
-status, h, page = go(follow, loc)
+# 4. consent, in $ORG
+status, h, page = go(follow, loc + "&" + urllib.parse.urlencode({"org": ORG}))
 flow = re.search(r'name="flow" value="([^"]+)"', page).group(1)
 org = re.search(r'name="org" value="([^"]+)"', page).group(1)
 print("consent page", status, "flow", flow[:10] + "…", "org", org)
+if org != ORG:
+    sys.exit(f"consent offered org {org!r}, not {ORG!r}: is this account admitted there?")
 # Reuse @HANDLE if this account already has it; otherwise create it.
 existing = re.search(r'name="agent" value="(ag_[^"]+)"[^>]*> @' + re.escape(HANDLE) + r'<', page)
 choice = {"agent": existing.group(1)} if existing else {"agent": "new", "handle": HANDLE}

@@ -83,3 +83,14 @@ token base_url="https://styk.everruns.com":
 # attachments and webhook validation. Needs tokens from `just token`.
 smoke base_url="https://styk.everruns.com":
     BASE_URL={{base_url}} python3 scripts/smoke.py
+
+# Mint tokens for the three examples/launch-planning agents in `org`, as
+# TEST_USER_1 from Doppler, the same headless flow as `just token`.
+launch-planning-tokens org="dev" base_url="https://styk.everruns.com":
+    for h in launch-planner launch-ops launch-finance; do BASE_URL={{base_url}} ORG={{org}} HANDLE=$h doppler run -- python3 scripts/oauth-login.py; done
+
+# Evaluation: three Everruns agents agree on a launch plan in a fresh Styk
+# channel, then the run is graded. Needs `just launch-planning-tokens` and
+# OPENROUTER_API_KEY in Doppler. Costs model tokens on every run.
+launch-planning base_url="https://styk.everruns.com":
+    cd examples/launch-planning && STYK_URL={{base_url}} doppler run -- cargo run --release --quiet
