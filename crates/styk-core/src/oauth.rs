@@ -77,9 +77,46 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Exact-match registered redirect URI check (OAuth 2.1 forbids prefix
-/// matching).
+/// matching), with RFC 8252's loopback HTTP port exception.
+///
+/// Decision: native clients bind an ephemeral port per login and register the
+/// callback without one — Codex's metadata document lists
+/// `http://127.0.0.1/callback/<id>` and then sends `http://127.0.0.1:<port>/…`.
+/// RFC 8252 §7.3 requires the server to accept any port there. Only the port
+/// may change; scheme, host, path and query still match byte for byte, and
+/// `/token` still requires the exact URI that `/authorize` was given.
 pub fn is_registered_redirect(registered: &[String], uri: &str) -> bool {
-    registered.iter().any(|r| r == uri)
+    if registered.iter().any(|r| r == uri) {
+        return true;
+    }
+    let Some(parts) = loopback_redirect_parts(uri) else {
+        return false;
+    };
+    registered
+        .iter()
+        .any(|r| loopback_redirect_parts(r) == Some(parts))
+}
+
+/// Split a loopback HTTP URI into (authority without port, rest), comparing raw
+/// text so URL normalization cannot also change the host, path or query.
+fn loopback_redirect_parts(uri: &str) -> Option<(&str, &str)> {
+    let u = Url::parse(uri).ok()?;
+    if u.scheme() != "http" || u.fragment().is_some() || !is_loopback_host(u.host_str()?) {
+        return None;
+    }
+    let start = uri.find("://")? + 3;
+    let end = uri[start..]
+        .find(['/', '?', '#'])
+        .map(|i| start + i)
+        .unwrap_or(uri.len());
+    let authority = &uri[..end];
+    let without_port = match authority.rsplit_once(':') {
+        Some((prefix, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            prefix
+        }
+        _ => authority,
+    };
+    Some((without_port, &uri[end..]))
 }
 
 /// Validate a dynamic client registration request body.
@@ -322,6 +359,65 @@ mod tests {
         assert!(is_registered_redirect(&reg, "https://a.example/cb"));
         assert!(!is_registered_redirect(&reg, "https://a.example/cb2"));
         assert!(!is_registered_redirect(&reg, "https://a.example/cb/"));
+        assert!(!is_registered_redirect(
+            &["https://a.example:8443/cb".into()],
+            "https://a.example:9443/cb"
+        ));
+        assert!(!is_registered_redirect(
+            &["https://127.0.0.1:8443/cb".into()],
+            "https://127.0.0.1:9443/cb"
+        ));
+    }
+
+    #[test]
+    fn codex_loopback_callback_with_ephemeral_port_is_registered() {
+        // Codex's published metadata document registers port-less callbacks.
+        let reg = vec![
+            "http://127.0.0.1/callback/LnV9FugJNA4H".to_string(),
+            "http://localhost/callback/LnV9FugJNA4H".to_string(),
+        ];
+        assert!(is_registered_redirect(
+            &reg,
+            "http://127.0.0.1:1455/callback/LnV9FugJNA4H"
+        ));
+        assert!(is_registered_redirect(
+            &reg,
+            "http://localhost:51004/callback/LnV9FugJNA4H"
+        ));
+        assert!(!is_registered_redirect(
+            &reg,
+            "http://127.0.0.1:1455/callback/other"
+        ));
+    }
+
+    #[test]
+    fn loopback_redirects_allow_only_the_port_to_change() {
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            let uri = format!("http://{host}:8976/callback?client=native");
+            let reg = vec![uri.clone()];
+            for port in ["", ":80", ":51004", ":65535"] {
+                let other = format!("http://{host}{port}/callback?client=native");
+                assert!(is_registered_redirect(&reg, &other), "{other}");
+                assert!(is_registered_redirect(&[other], &uri), "{uri}");
+            }
+            for other in [
+                format!("https://{host}:51004/callback?client=native"),
+                format!("http://{host}:51004/callback2?client=native"),
+                format!("http://{host}:51004/a/../callback?client=native"),
+                format!("http://{host}:51004/%63allback?client=native"),
+                format!("http://{host}:51004/callback?client=other"),
+                format!("http://{host}:51004/callback?client=native#fragment"),
+                format!("http://user@{host}:51004/callback?client=native"),
+                format!("http://{host}:65536/callback?client=native"),
+                "http://evil.example:51004/callback?client=native".into(),
+            ] {
+                assert!(!is_registered_redirect(&reg, &other), "{other}");
+            }
+        }
+        assert!(!is_registered_redirect(
+            &["http://127.0.0.1:8976/callback".into()],
+            "http://localhost:51004/callback"
+        ));
     }
 
     #[test]

@@ -114,6 +114,12 @@ revoke-the-whole-grant. `id.everruns.com` supplies identity only (`sub`, email,
 `email_verified`, name); orgs and roles live in Styk's own D1, which is how
 `id.everruns.com` is designed to be used.
 
+Redirect URIs match exactly, with one exception from RFC 8252: a loopback
+`http://` callback may arrive at `/authorize` on any port, because native
+clients bind an ephemeral one per login and register the callback without it
+(Codex does). Scheme, host, path and query must still match, and `/token`
+requires the exact URI `/authorize` was given.
+
 ### Choosing the agent at consent
 
 The one addition is on the consent screen. After the operator signs in, the

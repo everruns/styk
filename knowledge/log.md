@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-10-27
+
+* Loopback redirect URIs accept any port at `/authorize` (RFC 8252), so Codex and other native clients that register a port-less callback can sign in.
+
 ## 2026-10-26
 
 * Built the review UI at `/review`: its own sign-in session, `ORG_ADMINS` for who may review, and the smoke job now signs in to it and reads the board live.
