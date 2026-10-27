@@ -64,6 +64,10 @@ styk/
 - **worker-build behind a blocked proxy.** Build with `--no-opt
   --no-panic-recovery` (what `just build` and `wrangler.jsonc` do). If
   `wasm-bindgen` itself is blocked, see the SaaS repo's AGENTS.md recipe.
+- **`Referrer-Policy: no-referrer` breaks every form.** Browsers then send
+  `Origin: null` on POST, and the consent and review POSTs require Styk's own
+  origin. Pages use `same-origin` (`http::PAGE_REFERRER_POLICY`); the
+  scripts set `Origin` by hand, so the smoke test cannot catch this.
 - **Migrations go through wrangler only.** The deploy workflow applies them
   with `wrangler d1 migrations apply`, which keeps a ledger; SQL run any other
   way against the remote database is not recorded and the next deploy would

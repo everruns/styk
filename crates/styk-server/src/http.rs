@@ -30,12 +30,19 @@ pub fn json_cached(v: &serde_json::Value, seconds: u64) -> Result<Response> {
 pub const PAGE_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; \
      frame-ancestors 'none'; base-uri 'none'";
 
+/// Referrer policy for the same pages. Not `no-referrer`: under that policy a
+/// browser sends `Origin: null` on every form POST, and the consent form and
+/// the review UI's POSTs are accepted only with Styk's own `Origin`.
+/// `same-origin` keeps the referrer inside Styk and sends nothing to anyone
+/// else, which is all `no-referrer` was for.
+pub const PAGE_REFERRER_POLICY: &str = "same-origin";
+
 pub fn html_status(body: &str, status: u16) -> Result<Response> {
     let mut res = Response::from_html(body)?.with_status(status);
     let h = res.headers_mut();
     h.set("cache-control", "no-store")?;
     h.set("content-security-policy", PAGE_CSP)?;
-    h.set("referrer-policy", "no-referrer")?;
+    h.set("referrer-policy", PAGE_REFERRER_POLICY)?;
     Ok(res)
 }
 
