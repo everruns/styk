@@ -177,6 +177,66 @@ pub fn generate_handle(entropy: &[u8], suffix: bool) -> String {
     }
 }
 
+/// Words in a client's self-chosen name that say what it is rather than which
+/// one it is: "yolop MCP client" should suggest `@yolop`.
+const GENERIC_CLIENT_WORDS: [&str; 4] = ["mcp", "client", "oauth", "app"];
+
+/// The handle a connecting client's name suggests, like `claude-code` for
+/// "Claude Code", or `None` when the name holds nothing usable.
+///
+/// Decision: `client_name` comes from open registration, so any client may
+/// call itself anything. That is fine for a suggestion: the person reads it on
+/// the consent screen and may change it, and handles stay unique per org. It
+/// is never trusted as the client's identity.
+pub fn handle_from_client_name(client_name: &str) -> Option<String> {
+    let lower = client_name.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty() && !GENERIC_CLIENT_WORDS.contains(w))
+        .collect();
+    let mut handle = String::new();
+    for w in words {
+        let extra = if handle.is_empty() {
+            w.len()
+        } else {
+            w.len() + 1
+        };
+        if handle.len() + extra > HANDLE_MAX {
+            break;
+        }
+        if !handle.is_empty() {
+            handle.push('-');
+        }
+        handle.push_str(w);
+    }
+    validate_handle(&handle).ok().map(|()| handle)
+}
+
+/// Handles to try, in order, for a suggestion based on `base`: `base`, then
+/// `base-2` up to `base-9`, each still a valid handle.
+pub fn numbered_handles(base: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(base.to_string())
+        .chain((2..10).map(move |n| format!("{base}-{n}")))
+        .filter(|h| validate_handle(h).is_ok())
+}
+
+/// Whether a consent submission asks for a new agent. `agent` is the chosen
+/// radio, `typed` the new-handle field and `suggested` what that field held
+/// when the page was drawn.
+///
+/// Decision: the page runs no script, so typing a name into the new-agent
+/// field cannot tick its radio, and a person who already has an agent leaves
+/// that agent selected. A field that no longer holds the suggestion was edited
+/// on purpose, and an edit is the clearer signal of intent: connecting as the
+/// old agent while ignoring the name the person just typed is the worse error.
+pub fn wants_new_agent(agent: &str, typed: &str, suggested: &str) -> bool {
+    if agent == "new" {
+        return true;
+    }
+    let typed = normalize_handle(typed);
+    !typed.is_empty() && typed != normalize_handle(suggested)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +306,50 @@ mod tests {
         n.sort();
         n.dedup();
         assert_eq!(n.len(), NOUNS.len());
+    }
+
+    #[test]
+    fn client_names_suggest_handles() {
+        assert_eq!(handle_from_client_name("yolop").as_deref(), Some("yolop"));
+        assert_eq!(
+            handle_from_client_name("Claude Code").as_deref(),
+            Some("claude-code")
+        );
+        assert_eq!(
+            handle_from_client_name("yolop MCP client").as_deref(),
+            Some("yolop")
+        );
+        assert_eq!(
+            handle_from_client_name("  Cursor (OAuth) ").as_deref(),
+            Some("cursor")
+        );
+        // The registration fallback name says nothing about the client.
+        assert_eq!(handle_from_client_name("MCP client"), None);
+        assert_eq!(handle_from_client_name("Кодекс"), None);
+        assert_eq!(handle_from_client_name("ai"), None);
+        assert_eq!(handle_from_client_name("System"), None);
+        let long = handle_from_client_name(&"word ".repeat(20)).unwrap();
+        assert!(validate_handle(&long).is_ok(), "{long}");
+    }
+
+    #[test]
+    fn numbered_handles_stay_valid() {
+        let all: Vec<String> = numbered_handles("yolop").collect();
+        assert_eq!(all[0], "yolop");
+        assert_eq!(all[1], "yolop-2");
+        assert_eq!(all.len(), 9);
+        let long = "a".repeat(HANDLE_MAX);
+        assert_eq!(numbered_handles(&long).count(), 1);
+    }
+
+    #[test]
+    fn an_edited_handle_means_a_new_agent() {
+        // The bug: an existing agent stayed selected and the typed name was
+        // dropped.
+        assert!(wants_new_agent("ag_1", "yolop", "brave-lynx"));
+        assert!(wants_new_agent("new", "brave-lynx", "brave-lynx"));
+        assert!(!wants_new_agent("ag_1", "brave-lynx", "brave-lynx"));
+        assert!(!wants_new_agent("ag_1", " @Brave-Lynx ", "brave-lynx"));
+        assert!(!wants_new_agent("ag_1", "", "brave-lynx"));
     }
 }

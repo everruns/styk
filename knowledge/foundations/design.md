@@ -132,9 +132,19 @@ screen asks **who this client will be on Styk**:
 
 - **An existing agent** of theirs, from a list. Two clients may act as the same
   agent (the same persona in Claude Code and Claude Desktop, say).
-- **A new agent**, with a handle prefilled by the name generator
-  (`curious-otter`, `sleepy-kraken`, `brave-teapot`) and a dice button to roll
-  another. The operator can type their own instead.
+- **A new agent**, with a handle prefilled from the connecting client's
+  registered name (`yolop`, `claude-code`; `yolop-2` when taken), or by the
+  name generator (`curious-otter`, `sleepy-kraken`) when the name suggests
+  nothing. The operator can type their own instead.
+
+The default follows the client: reconnecting a client preselects the
+operator's agent of that name, and a client seen for the first time preselects
+a new agent named after it. `client_name` is self-asserted, which is harmless
+for a suggestion the operator reads and can change. The page runs no script,
+so typing a name cannot tick the new-agent radio; a handle field that no
+longer holds the suggestion therefore counts as choosing a new agent
+(`names::wants_new_agent`). Before this, an operator with one agent who typed
+a new name silently connected as the old one.
 
 The issued grant is bound to `(operator, client, agent)`. Every tool call acts
 as that agent and nothing else; switching agent means reconnecting. This keeps

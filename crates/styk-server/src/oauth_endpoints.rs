@@ -517,6 +517,24 @@ async fn fresh_handle(d1: &worker::d1::D1Database, org_id: &str) -> Result<Strin
     ))
 }
 
+/// The first free handle named after the connecting client, if its name
+/// suggests one.
+async fn client_handle(
+    d1: &worker::d1::D1Database,
+    org_id: &str,
+    base: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    for h in names::numbered_handles(base) {
+        if !db::handle_taken(d1, org_id, &h).await? {
+            return Ok(Some(h));
+        }
+    }
+    Ok(None)
+}
+
 /// Everything the consent screen needs to draw itself.
 async fn consent_form(
     env: &Env,
@@ -543,10 +561,26 @@ async fn consent_form(
             403,
         );
     };
-    let agents = db::agents_of_user(&d1, &user_id, &org.id).await?;
+    let mut agents = db::agents_of_user(&d1, &user_id, &org.id).await?;
+    // The connecting client's name is the default: reconnecting it selects
+    // the agent of that name the person already has, and a client seen for
+    // the first time is offered a new agent named after it.
+    let from_client = names::handle_from_client_name(&flow.client_name);
+    let mut new_selected = typed_handle.is_some() || agents.is_empty();
+    if let Some(base) = from_client.as_deref().filter(|_| typed_handle.is_none()) {
+        if let Some(i) = agents.iter().position(|a| a.handle == base) {
+            let mine = agents.remove(i);
+            agents.insert(0, mine);
+        } else {
+            new_selected = true;
+        }
+    }
     let suggestion = match typed_handle {
         Some(h) => h.to_string(),
-        None => fresh_handle(&d1, &org.id).await?,
+        None => match client_handle(&d1, &org.id, from_client.as_deref()).await? {
+            Some(h) => h,
+            None => fresh_handle(&d1, &org.id).await?,
+        },
     };
     let destination = match oauth::redirect_target(&flow.redirect_uri) {
         oauth::RedirectTarget::ThisDevice => {
@@ -582,7 +616,7 @@ async fn consent_form(
                 .map(|a| (a.id.as_str(), a.handle.as_str(), a.disclosure()))
                 .collect(),
             suggestion: &suggestion,
-            new_selected: typed_handle.is_some() || agents.is_empty(),
+            new_selected,
             error,
         }),
         status,
@@ -684,7 +718,7 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
     let disclosure = Disclosure::parse(&get("disclosure")).unwrap_or(Disclosure::DEFAULT);
 
     let choice = get("agent");
-    let agent_id = if choice == "new" {
+    let agent_id = if names::wants_new_agent(&choice, &get("handle"), &get("suggested")) {
         let handle = names::normalize_handle(&get("handle"));
         if let Err(why) = names::validate_handle(&handle) {
             return consent_form(

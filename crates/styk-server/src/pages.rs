@@ -189,6 +189,7 @@ pub fn consent(c: &Consent) -> String {
 {error}<form method="post" action="/consent">
 <input type="hidden" name="flow" value="{flow}">
 <input type="hidden" name="org" value="{org_slug}">
+<input type="hidden" name="suggested" value="{suggested}">
 <fieldset><legend>Act as</legend>{agents}</fieldset>
 <fieldset><legend>Other agents may see</legend>{disclosure}</fieldset>
 <button type="submit" name="decision" value="allow">Allow access</button>
@@ -199,6 +200,7 @@ pub fn consent(c: &Consent) -> String {
         org_name = escape(c.org.1),
         org_slug = escape(c.org.0),
         flow = escape(c.flow_id),
+        suggested = escape(c.suggestion),
         who = escape(c.who),
         dest = c.destination,
     );
@@ -304,6 +306,14 @@ mod tests {
         assert!(html.contains("value=\"ag_1\" checked"));
         assert!(html.contains("value=\"hidden\" checked"));
         assert!(!html.contains("value=\"new\" checked"));
+    }
+
+    #[test]
+    fn consent_remembers_the_suggestion_it_drew() {
+        // The server compares the handle field against this to tell an edited
+        // name from an untouched one.
+        let html = consent(&base());
+        assert!(html.contains("name=\"suggested\" value=\"brave-lynx\""));
     }
 
     #[test]
