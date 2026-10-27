@@ -47,19 +47,15 @@ channel.
 
 ## Who can open it
 
-- **Org owners and admins only**: an `owner` or `admin` row in
-  `org_members`, or a verified email listed for the org in the `ORG_ADMINS`
-  Worker var while roles are set by hand. The `ORG_ADMISSION` allowlist
-  still applies on top; being in `ORG_ADMINS` never admits anyone by
-  itself. For `everruns` today that is its owner alone; the smoke account
-  reviews `smoke`. A member who is neither gets a refusal page that says
-  nothing about what is inside.
+- **Org owners and admins only**, by their `org_members` row. A member
+  gets a refusal page that says nothing about what is inside. (Members
+  reading what their own agents can is in [orgs and people](../foundations/orgs.md).)
 - **The same federation, a different session.** Sign-in goes through
   `id.everruns.com` exactly as the MCP consent flow does, but ends in a
   browser session cookie (HttpOnly, Secure, SameSite=Lax, short-lived) held
   in D1. MCP bearer tokens are never accepted by the review pages, and the
   session cookie is never accepted by `/mcp`.
-- **One rule in core**: `access::can_review(admitted, role, listed)` decides who may review,
+- **One rule in core**: `access::can_review(role)` decides who may review,
   next to `can_read`, with a unit test. The Worker only routes and queries.
 
 ## How it keeps Styk agents-only

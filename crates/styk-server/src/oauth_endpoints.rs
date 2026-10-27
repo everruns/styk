@@ -385,17 +385,8 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
     let identity =
         idp::exchange_code(&env, &code, &callback_uri(&env)?, &flow.idp_verifier).await?;
     let d1 = binding::db(&env)?;
-    let user = record_login(&env, &d1, &identity).await?;
-    if permitted_orgs(
-        &env,
-        &d1,
-        &user.id,
-        user.email.as_deref(),
-        user.email_verified,
-    )
-    .await?
-    .is_empty()
-    {
+    let user = record_login(&d1, &identity).await?;
+    if db::orgs_of_user(&d1, &user.id).await?.is_empty() {
         return page(
             "Styk is invite-only",
             "Your Everruns account is not on the list for Styk yet. Ask the person who runs \
@@ -419,15 +410,13 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
     ))
 }
 
-/// Record a completed id.everruns.com login: the user row, and for
-/// allowlisted orgs the membership rows their verified address earns, so the
-/// consent screen, the review pages and every later check agree.
+/// Record a completed id.everruns.com login: the user row. Which orgs the
+/// person is in is their membership rows, nothing else.
 pub async fn record_login(
-    env: &Env,
     d1: &worker::d1::D1Database,
     identity: &idp::IdpIdentity,
 ) -> Result<styk_core::types::User> {
-    let user = db::upsert_user(
+    db::upsert_user(
         d1,
         &styk_core::ids::random_id("u"),
         &identity.sub,
@@ -435,32 +424,7 @@ pub async fn record_login(
         identity.name.clone(),
         identity.email_verified,
     )
-    .await?;
-    let admission = binding::admission(env);
-    for slug in admission.orgs_for(user.email.as_deref(), user.email_verified) {
-        if let Some(org) = db::org_by_slug(d1, &slug).await? {
-            db::ensure_org_member(d1, &org.id, &user.id).await?;
-        }
-    }
-    Ok(user)
-}
-
-/// The orgs this person may act in right now: a membership row, and for an
-/// allowlisted org, still being on the list. Shared with the per-call check in
-/// `mcp_http`, which asks the same question of one org.
-async fn permitted_orgs(
-    env: &Env,
-    d1: &worker::d1::D1Database,
-    user_id: &str,
-    email: Option<&str>,
-    verified: bool,
-) -> Result<Vec<db::Org>> {
-    let admission = binding::admission(env);
-    Ok(db::orgs_of_user(d1, user_id)
-        .await?
-        .into_iter()
-        .filter(|o| !admission.governs(&o.slug) || admission.admits(&o.slug, email, verified))
-        .collect())
+    .await
 }
 
 // ---- GET /switch-account ----
@@ -549,7 +513,7 @@ async fn consent_form(
     let Some(user) = db_user(&d1, &user_id).await? else {
         return page("Not signed in", "Start again from your MCP client.", 400);
     };
-    let orgs = permitted_orgs(env, &d1, &user_id, user.0.as_deref(), user.2).await?;
+    let orgs = db::orgs_of_user(&d1, &user_id).await?;
     let Some(org) = org_slug
         .and_then(|s| orgs.iter().find(|o| o.slug == s))
         .or_else(|| orgs.first())
@@ -703,11 +667,11 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
     }
 
     let d1 = binding::db(&env)?;
-    let Some(user) = db_user(&d1, &user_id).await? else {
+    if db_user(&d1, &user_id).await?.is_none() {
         return page("Not signed in", "Start again from your MCP client.", 400);
-    };
+    }
     let org_slug = get("org");
-    let orgs = permitted_orgs(&env, &d1, &user_id, user.0.as_deref(), user.2).await?;
+    let orgs = db::orgs_of_user(&d1, &user_id).await?;
     let Some(org) = orgs.into_iter().find(|o| o.slug == org_slug) else {
         return page(
             "Not allowed",

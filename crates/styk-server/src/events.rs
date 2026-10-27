@@ -378,7 +378,7 @@ async fn tick(st: &mut Stream) -> Result<String> {
 async fn still_allowed(env: &Env, token_hash: &str, caller: &db::Caller) -> Result<bool> {
     let d1 = binding::db(env)?;
     match db::caller_for_token(&d1, token_hash).await? {
-        Some(c) if c.agent_id == caller.agent_id => admit::caller_admitted(env, &d1, &c).await,
+        Some(c) if c.agent_id == caller.agent_id => admit::caller_admitted(&d1, &c).await,
         _ => Ok(false),
     }
 }
@@ -585,14 +585,14 @@ async fn try_deliver_due(env: &Env, limit: usize) -> Result<()> {
         if !db::claim_event_delivery(&d1, &d.id).await? {
             continue;
         }
-        if let Err(e) = deliver_one(env, &d1, &key, d).await {
+        if let Err(e) = deliver_one(&d1, &key, d).await {
             console_error!("event delivery {} failed to run: {e}", d.id);
         }
     }
     Ok(())
 }
 
-async fn deliver_one(env: &Env, d1: &D1Database, key: &str, d: &db::EventDelivery) -> Result<()> {
+async fn deliver_one(d1: &D1Database, key: &str, d: &db::EventDelivery) -> Result<()> {
     let Some(sub) = db::event_sub(d1, &d.subscription_id).await? else {
         return db::drop_event_delivery(d1, &d.id).await;
     };
@@ -623,15 +623,7 @@ async fn deliver_one(env: &Env, d1: &D1Database, key: &str, d: &db::EventDeliver
         return db::drop_event_delivery(d1, &d.id).await;
     }
 
-    let allowed = admit::admitted(
-        env,
-        d1,
-        &org,
-        &agent.owner_user_id,
-        agent.owner_email.as_deref(),
-        agent.owner_email_verified != 0,
-    )
-    .await?;
+    let allowed = admit::admitted(d1, &org.id, &agent.owner_user_id).await?;
     if !allowed {
         // The draft's way to end a webhook subscription: tell the endpoint,
         // then forget it.

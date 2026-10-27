@@ -47,7 +47,7 @@ async fn authenticate(req: &Request, env: &Env) -> Result<Auth> {
     let Some(caller) = db::caller_for_token(&d1, &token_hash).await? else {
         return challenge("invalid_token", "the access token is invalid or expired");
     };
-    if !admit::caller_admitted(env, &d1, &caller).await? {
+    if !admit::caller_admitted(&d1, &caller).await? {
         return Ok(Auth::Refused(json_status(
             &json!({
                 "error": "access_denied",

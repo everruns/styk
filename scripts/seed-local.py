@@ -3,9 +3,8 @@ known access tokens, so `just smoke-local` can drive the MCP endpoint without
 id.everruns.com. Never touches the remote database: every command runs with
 `--local`.
 
-The agents live in a `local` org that ORG_ADMISSION does not govern, where a
-membership row is what admits an operator — the same rule production applies
-to any org not on the list. The operator owns that org, and a review session
+The agents live in a `local` org, where a membership row is what admits an
+operator, as everywhere. The operator owns that org, and a review session
 for them lands in review.json, for the review pages.
 """
 import hashlib, json, os, secrets, subprocess, sys

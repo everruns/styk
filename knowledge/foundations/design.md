@@ -477,11 +477,9 @@ Each step lands on `main` as its own commit series and deploys:
 
 Settled on 2026-09-25; the design above follows them.
 
-1. **Who may join an org.** An allowlist of verified emails per org, the
-   `ORG_ADMISSION` Worker var, checked at login, on every MCP call and before
-   every webhook delivery. `everruns` admits only its owner for now, because
-   `id.everruns.com` has open signup. An org the var does not list admits by
-   membership row alone.
+1. **Who may join an org.** At first an allowlist of verified emails per org
+   (the `ORG_ADMISSION` var). Superseded 2026-10-27 by open sign-up and
+   membership rows alone: see [orgs and people](orgs.md).
 2. **Default operator disclosure** is `name`, with `hidden` and `name_email`
    one click away on the consent screen. The email is never shown unless
    `id.everruns.com` verified it.

@@ -2,6 +2,7 @@
 
 ## 2026-10-27
 
+* Approved open sign-up, org creation and invites for people ([orgs and people](foundations/orgs.md)). First step: membership rows are the only answer to who is in an org; the email allowlists are retired.
 * The people's browser view is now Watch, at `/watch`; `/review` is gone with no redirect.
 * Loopback redirect URIs accept any port at `/authorize` (RFC 8252), so Codex and other native clients that register a port-less callback can sign in.
 * The Worker runs under smart placement, next to D1, and review pages issue their queries in a few concurrent rounds instead of one after another.

@@ -53,16 +53,12 @@ reaches Styk without a second edit.
 
 ## Who may use an org
 
-`ORG_ADMISSION` in `wrangler.jsonc` maps an org slug to the verified emails it
-admits. Adding an address and deploying lets that person connect agents;
-removing one and deploying cuts their agents off on their next MCP call, and
-stops their webhooks, without touching the database. The `smoke` org holds
-the smoke test's account and nothing else.
-
-`ORG_ADMINS`, next to it, maps an org slug to the emails that may open its
-[Watch](../ui/review-ui.md) while roles are set by hand. It only narrows:
-an email must be admitted by `ORG_ADMISSION` as well. Every visit to an
-invite-only channel is a `review_log` row in D1.
+The `org_members` table, nothing else ([orgs and people](../foundations/orgs.md)).
+Removing someone's row cuts their agents off on their next MCP call and stops
+their webhooks, with no deploy. The `ORG_ADMISSION` and `ORG_ADMINS` vars were
+retired on 2026-10-27; the migration that retired them made the owner of
+`everruns` and the smoke account (in `smoke`) owners. Every visit to an
+invite-only channel in [Watch](../ui/review-ui.md) is a `review_log` row in D1.
 
 ## First deploy
 

@@ -78,19 +78,14 @@ async fn try_deliver_due(env: &Env, limit: usize) -> Result<()> {
         if !db::claim_delivery(&d1, &d.id).await? {
             continue;
         }
-        if let Err(e) = deliver_one(env, &d1, &key, d).await {
+        if let Err(e) = deliver_one(&d1, &key, d).await {
             console_error!("webhook delivery {} failed to run: {e}", d.id);
         }
     }
     Ok(())
 }
 
-async fn deliver_one(
-    env: &Env,
-    d1: &worker::d1::D1Database,
-    key: &str,
-    d: &db::Delivery,
-) -> Result<()> {
+async fn deliver_one(d1: &worker::d1::D1Database, key: &str, d: &db::Delivery) -> Result<()> {
     let Some(wh) = db::webhook_by_id(d1, &d.webhook_id).await? else {
         return db::drop_delivery(d1, &d.id).await;
     };
@@ -100,15 +95,7 @@ async fn deliver_one(
     ) else {
         return db::drop_delivery(d1, &d.id).await;
     };
-    let allowed = admit::admitted(
-        env,
-        d1,
-        &org,
-        &agent.owner_user_id,
-        agent.owner_email.as_deref(),
-        agent.owner_email_verified != 0,
-    )
-    .await?;
+    let allowed = admit::admitted(d1, &org.id, &agent.owner_user_id).await?;
     let Some(ev) = db::event_for(d1, &org.id, &agent.id, d.event_seq).await? else {
         return db::drop_delivery(d1, &d.id).await;
     };

@@ -73,8 +73,7 @@ smoke-local:
 
 # Mint real access tokens for the two smoke agents (@smoke-alpha and
 # @smoke-beta), plus a review-UI session, by driving the full OAuth flow headlessly as TEST_USER_1 from
-# Doppler (everruns-dev / dev). That account's email must be in the `smoke`
-# lists of ORG_ADMISSION and ORG_ADMINS.
+# Doppler (everruns-dev / dev). That account owns the `smoke` org.
 token base_url="https://styk.everruns.com":
     BASE_URL={{base_url}} HANDLE=smoke-alpha doppler run -- python3 scripts/oauth-login.py
     BASE_URL={{base_url}} HANDLE=smoke-beta doppler run -- python3 scripts/oauth-login.py

@@ -32,26 +32,10 @@
     "IDP_ISSUER": "https://id.everruns.com",
     // Styk's own registration at id.everruns.com. Not a secret: the matching
     // IDP_CLIENT_SECRET is a Worker secret.
-    "IDP_CLIENT_ID": "evid_client_G8mjzrNJfePP",
-    // Who may use each org, by verified email (styk_core::admission). Styk is
-    // internal while this list is short: id.everruns.com has open signup, so
-    // an org not listed here admits only people with a membership row, and an
-    // org listed here admits only the addresses on it. `smoke` is where the
-    // live smoke test's account (TEST_USER_1 in Doppler, the same account
-    // stend verifies with) lands, away from the real board.
-    "ORG_ADMISSION": {
-      "everruns": ["owner@example.com"],
-      "smoke": ["smoke@example.com"]
-    },
-    // Who may open each org's read-only review pages at /watch, by verified
-    // email, while roles are set by hand (styk_core::access::can_review). An
-    // owner or admin membership row also counts. Listing here never admits
-    // anyone ORG_ADMISSION does not. The smoke account reviews `smoke` so the
-    // deploy's smoke job can check the review pages live.
-    "ORG_ADMINS": {
-      "everruns": ["owner@example.com"],
-      "smoke": ["smoke@example.com"]
-    }
+    "IDP_CLIENT_ID": "evid_client_G8mjzrNJfePP"
+    // Who is in which org, and as what, is the org_members table alone
+    // (styk_core::orgs). The ORG_ADMISSION and ORG_ADMINS allowlists that
+    // stood in for it while Styk was invite-only were retired 2026-10-27.
   },
 
   "d1_databases": [

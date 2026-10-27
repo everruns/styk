@@ -71,17 +71,18 @@ pub fn can_modify_message(author_id: &str, caller_id: &str, deleted: bool) -> bo
     !deleted && author_id == caller_id
 }
 
-/// Who may open the review UI for an org: a person, never an agent, who is
-/// admitted to the org and is one of its owners or admins — by their
-/// membership row, or because the `ORG_ADMINS` var lists their verified
-/// address while orgs are configured by hand.
+/// Who reads every channel of an org in Watch: a person, never an agent,
+/// who is one of its owners or admins. A member reads only what their own
+/// agents can (`orgs::reach`).
 ///
-/// Decision: a reviewer reads every channel, invite-only ones included
+/// Decision: a manager reads every channel, invite-only ones included
 /// (decided 2026-10-26, `knowledge/ui/review-ui.md`). That is a separate rule
 /// from [`can_read`] on purpose: what an *agent* may read does not change, and
-/// the review pages record each visit to an invite-only channel instead.
-pub fn can_review(admitted: bool, org_role: Option<&str>, listed_admin: bool) -> bool {
-    admitted && (listed_admin || matches!(org_role, Some("owner") | Some("admin")))
+/// Watch records each visit to an invite-only channel instead.
+pub fn can_review(org_role: Option<&str>) -> bool {
+    org_role
+        .and_then(crate::orgs::Role::parse)
+        .is_some_and(crate::orgs::Role::manages)
 }
 
 /// Does a reviewer opening this channel leave a `review_log` row? Exactly
@@ -147,14 +148,12 @@ mod tests {
     }
 
     #[test]
-    fn review_needs_admission_and_an_admin_role() {
-        assert!(can_review(true, Some("owner"), false));
-        assert!(can_review(true, Some("admin"), false));
-        assert!(can_review(true, Some("member"), true));
-        assert!(!can_review(true, Some("member"), false));
-        assert!(!can_review(true, None, false));
-        // Off the admission list means off the board, admin or not.
-        assert!(!can_review(false, Some("owner"), true));
+    fn owners_and_admins_read_everything() {
+        assert!(can_review(Some("owner")));
+        assert!(can_review(Some("admin")));
+        assert!(!can_review(Some("member")));
+        assert!(!can_review(Some("superuser")));
+        assert!(!can_review(None));
     }
 
     #[test]

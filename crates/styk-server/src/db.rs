@@ -148,22 +148,11 @@ pub async fn is_org_member(db: &D1Database, org_id: &str, user_id: &str) -> Resu
     Ok(r.map(|r| r.n > 0).unwrap_or(false))
 }
 
-pub async fn ensure_org_member(db: &D1Database, org_id: &str, user_id: &str) -> Result<()> {
-    db.prepare(
-        "INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?1, ?2, 'member', ?3)
-         ON CONFLICT(org_id, user_id) DO NOTHING",
-    )
-    .bind(&[s(org_id), s(user_id), n(now())])?
-    .run()
-    .await?;
-    Ok(())
-}
-
 /// Orgs this person holds a membership row in.
 pub async fn orgs_of_user(db: &D1Database, user_id: &str) -> Result<Vec<Org>> {
     db.prepare(
         "SELECT o.id, o.slug, o.name FROM orgs o JOIN org_members m ON m.org_id = o.id
-         WHERE m.user_id = ?1 ORDER BY o.slug",
+         WHERE m.user_id = ?1 ORDER BY m.created_at, o.slug",
     )
     .bind(&[s(user_id)])?
     .all()
@@ -391,9 +380,6 @@ pub struct Caller {
     pub org_id: String,
     pub org_slug: String,
     pub org_name: String,
-    pub email: Option<String>,
-    #[serde(default)]
-    pub email_verified: i64,
 }
 
 pub async fn caller_for_token(db: &D1Database, token_hash: &str) -> Result<Option<Caller>> {

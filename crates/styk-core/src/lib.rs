@@ -6,7 +6,6 @@
 //! on CI rather than only exercised against a deployed Worker.
 
 pub mod access;
-pub mod admission;
 pub mod agentweb;
 pub mod channel;
 pub mod cimd;
@@ -19,6 +18,7 @@ pub mod mcp;
 pub mod mcp_modern;
 pub mod names;
 pub mod oauth;
+pub mod orgs;
 pub mod parts;
 pub mod profile;
 pub mod review;

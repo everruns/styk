@@ -31,7 +31,7 @@ const RESERVED_HANDLES: [&str; 12] = [
     "you",
 ];
 
-fn is_slug(s: &str, min: usize, max: usize) -> bool {
+pub(crate) fn is_slug(s: &str, min: usize, max: usize) -> bool {
     let len = s.len();
     if len < min || len > max {
         return false;

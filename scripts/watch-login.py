@@ -5,7 +5,7 @@ picks it up and checks the read-only pages live.
 
 Same account and rules as scripts/oauth-login.py: TEST_USER_1 from Doppler
 (everruns-dev / dev) under `doppler run`, never yourself. That account's email
-must be listed for `smoke` in both ORG_ADMISSION and ORG_ADMINS.
+must hold an owner or admin row in `smoke` (the open_orgs migration made it owner).
 
     BASE_URL=https://styk.everruns.com doppler run -- python3 scripts/watch-login.py
 """

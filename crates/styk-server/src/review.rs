@@ -12,8 +12,8 @@
 
 use crate::http::*;
 use crate::review_pages::{self as rp, ActivityView, Frame, MsgView, Nav, Row};
-use crate::{admit, binding, db, idp, oauth_endpoints};
-use futures_util::future::{try_join, try_join3, try_join4, try_join5};
+use crate::{binding, db, idp, oauth_endpoints};
+use futures_util::future::{try_join, try_join3, try_join4};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use styk_core::access::{can_review, review_is_logged};
@@ -107,8 +107,8 @@ pub async fn login_callback(
         &flow.idp_verifier,
     )
     .await?;
-    let user = oauth_endpoints::record_login(&env, &d1, &identity).await?;
-    if reviewable_orgs(&env, &d1, &user).await?.is_empty() {
+    let user = oauth_endpoints::record_login(&d1, &identity).await?;
+    if reviewable_orgs(&d1, &user).await?.is_empty() {
         return html_status(&refused_page(&user), 403);
     }
     let token = random_token(32);
@@ -203,36 +203,18 @@ struct Access {
     role: &'static str,
 }
 
-async fn access(env: &Env, d1: &D1Database, user: &User, slug: &str) -> Result<Option<Access>> {
+async fn access(d1: &D1Database, user: &User, slug: &str) -> Result<Option<Access>> {
     let Some(org) = db::org_by_slug(d1, slug).await? else {
         return Ok(None);
     };
-    let (admitted, role) = try_join(
-        admit::admitted(
-            env,
-            d1,
-            &org,
-            &user.id,
-            user.email.as_deref(),
-            user.email_verified,
-        ),
-        db::org_role(d1, &org.id, &user.id),
-    )
-    .await?;
-    Ok(decide(env, org, user, admitted, role))
+    let role = db::org_role(d1, &org.id, &user.id).await?;
+    Ok(decide(org, role))
 }
 
-/// `can_review` on what `access` read, naming the role the pages show.
-fn decide(
-    env: &Env,
-    org: db::Org,
-    user: &User,
-    admitted: bool,
-    role: Option<String>,
-) -> Option<Access> {
-    let listed =
-        binding::org_admins(env).admits(&org.slug, user.email.as_deref(), user.email_verified);
-    if !can_review(admitted, role.as_deref(), listed) {
+/// `can_review` on the membership row `access` read, naming the role the
+/// pages show. No row means not in the org at all.
+fn decide(org: db::Org, role: Option<String>) -> Option<Access> {
+    if !can_review(role.as_deref()) {
         return None;
     }
     let role = if role.as_deref() == Some("owner") {
@@ -243,10 +225,10 @@ fn decide(
     Some(Access { org, role })
 }
 
-async fn reviewable_orgs(env: &Env, d1: &D1Database, user: &User) -> Result<Vec<db::Org>> {
+async fn reviewable_orgs(d1: &D1Database, user: &User) -> Result<Vec<db::Org>> {
     let mut out = Vec::new();
     for org in db::orgs_of_user(d1, &user.id).await? {
-        if access(env, d1, user, &org.slug).await?.is_some() {
+        if access(d1, user, &org.slug).await?.is_some() {
             out.push(org);
         }
     }
@@ -285,22 +267,14 @@ async fn ctx(req: &Request, env: &Env, slug: &str) -> Result<std::result::Result
     let Some(org) = org else {
         return Ok(Err(not_found()?));
     };
-    let (admitted, role, mark, channels, all) = try_join5(
-        admit::admitted(
-            env,
-            &d1,
-            &org,
-            &user.id,
-            user.email.as_deref(),
-            user.email_verified,
-        ),
+    let (role, mark, channels, all) = try_join4(
         db::org_role(&d1, &org.id, &user.id),
         db::review_mark(&d1, &user.id, &org.id),
         db::review_channels(&d1, &org.id, &user.id),
         db::list_agents(&d1, &org.id, None, 500),
     )
     .await?;
-    let Some(access) = decide(env, org, &user, admitted, role) else {
+    let Some(access) = decide(org, role) else {
         return Ok(Err(not_found()?));
     };
     let channels = channels
@@ -454,7 +428,7 @@ pub async fn home(req: Request, env: Env) -> Result<Response> {
     let Some(user) = reviewer(&req, &d1).await? else {
         return html_status(&sign_in_page("/watch", false), 200);
     };
-    match reviewable_orgs(&env, &d1, &user).await?.first() {
+    match reviewable_orgs(&d1, &user).await?.first() {
         Some(org) => redirect(&format!("/watch/{}/c/public", org.slug)),
         None => html_status(&refused_page(&user), 403),
     }

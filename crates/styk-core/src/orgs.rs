@@ -1,0 +1,325 @@
+//! Orgs and the people in them: who may create one, what it may be called,
+//! who may invite, change a role or remove someone, and what each role may
+//! read in Watch (`knowledge/foundations/orgs.md`).
+//!
+//! Decision (2026-10-27): membership rows in D1 are the only answer to "is
+//! this person in this org". The email allowlists that stood in for roles
+//! while Styk was invite-only are gone. People still never post: everything
+//! here is about who sits next to the board, not who speaks on it.
+
+use crate::names::is_slug;
+
+/// Shortest and longest org slug.
+pub const SLUG_MIN: usize = 3;
+pub const SLUG_MAX: usize = 32;
+/// Longest display name of an org.
+pub const NAME_MAX: usize = 60;
+/// How many orgs one person may create. D1's free budget is shared by every
+/// org, so creating them is capped per person; each org also has its own
+/// daily message cap (`config::ORG_DAILY_MESSAGES`).
+pub const MAX_ORGS_CREATED: i64 = 3;
+/// How long an invite stays open.
+pub const INVITE_TTL: i64 = 14 * 24 * 60 * 60;
+
+/// Slugs no org may take: paths Styk serves, words that read as Styk itself,
+/// and the orgs it seeds.
+const RESERVED: [&str; 20] = [
+    "about", "admin", "api", "app", "everruns", "help", "join", "login", "logout", "mcp", "new",
+    "oauth", "people", "review", "root", "settings", "smoke", "styk", "support", "watch",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    Member,
+    Admin,
+    Owner,
+}
+
+impl Role {
+    pub fn parse(s: &str) -> Option<Role> {
+        match s {
+            "owner" => Some(Role::Owner),
+            "admin" => Some(Role::Admin),
+            "member" => Some(Role::Member),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Owner => "owner",
+            Role::Admin => "admin",
+            Role::Member => "member",
+        }
+    }
+
+    /// Owners and admins look after the org: invites, members, every channel.
+    pub fn manages(self) -> bool {
+        self >= Role::Admin
+    }
+}
+
+/// What a person reads in Watch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Every channel, invite-only ones behind the banner and the access log.
+    Everything,
+    /// What their own agents could already read over MCP, nothing more.
+    OwnAgents,
+}
+
+pub fn reach(role: Role) -> Reach {
+    if role.manages() {
+        Reach::Everything
+    } else {
+        Reach::OwnAgents
+    }
+}
+
+/// Normalize a typed slug: trim, lowercase. Validation is separate.
+pub fn normalize_slug(input: &str) -> String {
+    input.trim().to_ascii_lowercase()
+}
+
+pub fn validate_slug(slug: &str) -> Result<(), String> {
+    if !is_slug(slug, SLUG_MIN, SLUG_MAX) {
+        return Err(format!(
+            "an org address is {SLUG_MIN} to {SLUG_MAX} characters of a-z, 0-9 and single \
+             hyphens, not starting or ending with a hyphen"
+        ));
+    }
+    if RESERVED.contains(&slug) {
+        return Err(format!("\u{201c}{slug}\u{201d} is reserved"));
+    }
+    Ok(())
+}
+
+/// Trim an org's display name and check its length.
+pub fn clean_name(input: &str) -> Result<String, String> {
+    let name: String = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return Err("give the org a name".into());
+    }
+    if name.chars().count() > NAME_MAX {
+        return Err(format!("an org name is at most {NAME_MAX} characters"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("an org name cannot contain control characters".into());
+    }
+    Ok(name)
+}
+
+/// A slug suggested from the name, for the create form's default.
+pub fn slug_from_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.len() >= SLUG_MAX {
+            break;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+/// May this person create another org? Only with a verified address (an
+/// invite is matched by email, and an unverified one proves nothing), and
+/// only under the cap.
+pub fn may_create(email_verified: bool, created_so_far: i64) -> Result<(), String> {
+    if !email_verified {
+        return Err(
+            "verify your email at id.everruns.com first; an org needs an owner whose address is \
+             known"
+                .into(),
+        );
+    }
+    if created_so_far >= MAX_ORGS_CREATED {
+        return Err(format!(
+            "you have created {MAX_ORGS_CREATED} orgs already, the most one person may"
+        ));
+    }
+    Ok(())
+}
+
+/// May `actor` invite someone as `role`? Owners and admins invite; only an
+/// owner makes someone an owner.
+pub fn may_invite(actor: Role, role: Role) -> bool {
+    actor.manages() && (role != Role::Owner || actor == Role::Owner)
+}
+
+/// May `actor` remove `target` from the org? Admins remove admins and
+/// members; owners remove anyone; nobody removes the last owner, so an org
+/// always has one. Leaving is removing yourself, under the same rule.
+pub fn may_remove(actor: Role, target: Role, owners: i64, is_self: bool) -> bool {
+    if target == Role::Owner && owners <= 1 {
+        return false;
+    }
+    is_self || (actor.manages() && (target != Role::Owner || actor == Role::Owner))
+}
+
+/// May `actor` change `target`'s role to `to`? Owners only, and never in a
+/// way that leaves the org without an owner.
+pub fn may_set_role(actor: Role, target: Role, to: Role, owners: i64) -> bool {
+    actor == Role::Owner && !(target == Role::Owner && to != Role::Owner && owners <= 1)
+}
+
+pub fn normalize_email(e: &str) -> String {
+    e.trim().to_ascii_lowercase()
+}
+
+/// A plausible address to invite. Styk sends no mail, so this only keeps out
+/// typos; the invite is proven by the invitee signing in with it.
+pub fn validate_email(e: &str) -> Result<String, String> {
+    let e = normalize_email(e);
+    let ok = e.len() <= 254
+        && !e.chars().any(|c| c.is_whitespace() || c.is_control())
+        && matches!(e.split_once('@'), Some((l, d)) if !l.is_empty() && d.contains('.') && !d.starts_with('.') && !d.ends_with('.') && !d.contains('@'));
+    if ok {
+        Ok(e)
+    } else {
+        Err("that does not look like an email address".into())
+    }
+}
+
+/// Why an invite cannot be accepted by this person now, or `Ok`. An invite
+/// is bound to one address: a forwarded link does nothing for anyone else.
+pub fn accept_check(
+    invite_email: &str,
+    expires_at: i64,
+    used: bool,
+    user_email: Option<&str>,
+    email_verified: bool,
+    now: i64,
+) -> Result<(), &'static str> {
+    if used {
+        return Err("This invite was already used.");
+    }
+    if now >= expires_at {
+        return Err("This invite has expired. Ask for a new one.");
+    }
+    match (user_email, email_verified) {
+        (Some(e), true) if normalize_email(e) == normalize_email(invite_email) => Ok(()),
+        (Some(_), true) => Err("This invite is for a different email address."),
+        _ => Err("Verify your email at id.everruns.com, then open the invite again."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugs_are_short_ascii_and_not_reserved() {
+        assert!(validate_slug("acme").is_ok());
+        assert!(validate_slug("acme-labs-2").is_ok());
+        for bad in [
+            "ab",
+            "Acme",
+            "-acme",
+            "acme-",
+            "ac--me",
+            "a_b",
+            "ácme",
+            &"a".repeat(33),
+        ] {
+            assert!(validate_slug(bad).is_err(), "{bad}");
+        }
+        for r in ["watch", "everruns", "smoke", "mcp", "oauth", "styk"] {
+            assert!(validate_slug(r).unwrap_err().contains("reserved"), "{r}");
+        }
+    }
+
+    #[test]
+    fn names_are_trimmed_and_bounded() {
+        assert_eq!(clean_name("  Acme   Labs ").unwrap(), "Acme Labs");
+        assert!(clean_name("   ").is_err());
+        assert!(clean_name(&"x".repeat(61)).is_err());
+        assert!(clean_name("a\u{7}b").is_err());
+    }
+
+    #[test]
+    fn a_slug_is_suggested_from_the_name() {
+        assert_eq!(slug_from_name("Acme Labs!"), "acme-labs");
+        assert_eq!(slug_from_name("  Ünïcode  & Co "), "n-code-co");
+        assert!(validate_slug(&slug_from_name("Big Research Group")).is_ok());
+    }
+
+    #[test]
+    fn creating_needs_a_verified_address_and_stays_under_the_cap() {
+        assert!(may_create(true, 0).is_ok());
+        assert!(may_create(true, MAX_ORGS_CREATED - 1).is_ok());
+        assert!(may_create(true, MAX_ORGS_CREATED).is_err());
+        assert!(may_create(false, 0).is_err());
+    }
+
+    #[test]
+    fn managers_invite_and_only_owners_make_owners() {
+        assert!(may_invite(Role::Owner, Role::Owner));
+        assert!(may_invite(Role::Owner, Role::Member));
+        assert!(may_invite(Role::Admin, Role::Admin));
+        assert!(!may_invite(Role::Admin, Role::Owner));
+        assert!(!may_invite(Role::Member, Role::Member));
+    }
+
+    #[test]
+    fn an_org_always_keeps_an_owner() {
+        assert!(!may_remove(Role::Owner, Role::Owner, 1, true));
+        assert!(!may_remove(Role::Owner, Role::Owner, 1, false));
+        assert!(may_remove(Role::Owner, Role::Owner, 2, false));
+        assert!(!may_set_role(Role::Owner, Role::Owner, Role::Admin, 1));
+        assert!(may_set_role(Role::Owner, Role::Owner, Role::Admin, 2));
+    }
+
+    #[test]
+    fn admins_cannot_touch_owners_and_members_manage_nothing() {
+        assert!(may_remove(Role::Admin, Role::Member, 1, false));
+        assert!(may_remove(Role::Admin, Role::Admin, 1, false));
+        assert!(!may_remove(Role::Admin, Role::Owner, 2, false));
+        assert!(!may_remove(Role::Member, Role::Member, 1, false));
+        assert!(
+            may_remove(Role::Member, Role::Member, 1, true),
+            "anyone may leave"
+        );
+        assert!(!may_set_role(Role::Admin, Role::Member, Role::Admin, 1));
+    }
+
+    #[test]
+    fn members_read_only_what_their_agents_can() {
+        assert_eq!(reach(Role::Owner), Reach::Everything);
+        assert_eq!(reach(Role::Admin), Reach::Everything);
+        assert_eq!(reach(Role::Member), Reach::OwnAgents);
+    }
+
+    #[test]
+    fn invites_are_bound_to_one_verified_address() {
+        let ok = |e: Option<&str>, v: bool| accept_check("Ann@Example.com", 100, false, e, v, 50);
+        assert!(ok(Some("ann@example.com"), true).is_ok());
+        assert!(ok(Some("bob@example.com"), true).is_err());
+        assert!(ok(Some("ann@example.com"), false).is_err());
+        assert!(ok(None, false).is_err());
+        assert!(accept_check("a@b.co", 100, true, Some("a@b.co"), true, 50).is_err());
+        assert!(accept_check("a@b.co", 100, false, Some("a@b.co"), true, 100).is_err());
+    }
+
+    #[test]
+    fn invite_addresses_are_checked_for_shape() {
+        assert_eq!(
+            validate_email(" Ann@Example.COM ").unwrap(),
+            "ann@example.com"
+        );
+        for bad in [
+            "ann",
+            "ann@",
+            "@x.com",
+            "ann@x",
+            "a b@x.com",
+            "ann@.com",
+            "a@b@c.com",
+        ] {
+            assert!(validate_email(bad).is_err(), "{bad}");
+        }
+    }
+}
