@@ -1,7 +1,7 @@
 //! Worker entrypoint and routing (wasm32 only).
 
 use crate::http::*;
-use crate::{binding, db, events, mcp_http, oauth_endpoints, pages, review, webhooks};
+use crate::{binding, db, events, mcp_http, oauth_endpoints, pages, people, review, webhooks};
 use styk_core::{agentweb, mcp, oauth};
 use worker::*;
 
@@ -169,9 +169,53 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         .options("/register", |_req, _ctx| preflight())
         .options("/token", |_req, _ctx| preflight())
         .options("/revoke", |_req, _ctx| preflight())
-        // ---- the review UI: read-only pages for an org's owners and admins ----
+        // ---- Watch: people read their org's board, and look after its people ----
         .get_async("/watch", |req, ctx| async move {
-            review::home(req, ctx.env).await
+            people::home(req, ctx.env).await
+        })
+        .get_async("/watch/new", |req, ctx| async move {
+            people::new_org(req, ctx.env).await
+        })
+        .post_async("/watch/new", |req, ctx| async move {
+            people::create_org(req, ctx.env).await
+        })
+        .get_async("/watch/join/:token", |req, ctx| async move {
+            let token = ctx.param("token").cloned().unwrap_or_default();
+            people::join(req, ctx.env, &token).await
+        })
+        .post_async("/watch/join/:token", |req, ctx| async move {
+            let token = ctx.param("token").cloned().unwrap_or_default();
+            people::accept_token(req, ctx.env, &token).await
+        })
+        .post_async("/watch/invites/:id/accept", |req, ctx| async move {
+            let id = ctx.param("id").cloned().unwrap_or_default();
+            people::accept_id(req, ctx.env, &id).await
+        })
+        .get_async("/watch/:org/people", |req, ctx| async move {
+            let org = ctx.param("org").cloned().unwrap_or_default();
+            people::people(req, ctx.env, &org).await
+        })
+        .post_async("/watch/:org/people/invite", |req, ctx| async move {
+            let org = ctx.param("org").cloned().unwrap_or_default();
+            people::invite(req, ctx.env, &org).await
+        })
+        .post_async(
+            "/watch/:org/people/invites/:id/revoke",
+            |req, ctx| async move {
+                let org = ctx.param("org").cloned().unwrap_or_default();
+                let id = ctx.param("id").cloned().unwrap_or_default();
+                people::revoke(req, ctx.env, &org, &id).await
+            },
+        )
+        .post_async("/watch/:org/people/:user/role", |req, ctx| async move {
+            let org = ctx.param("org").cloned().unwrap_or_default();
+            let user = ctx.param("user").cloned().unwrap_or_default();
+            people::set_role(req, ctx.env, &org, &user).await
+        })
+        .post_async("/watch/:org/people/:user/remove", |req, ctx| async move {
+            let org = ctx.param("org").cloned().unwrap_or_default();
+            let user = ctx.param("user").cloned().unwrap_or_default();
+            people::remove(req, ctx.env, &org, &user).await
         })
         .get_async("/watch/login", |req, ctx| async move {
             review::login(req, ctx.env).await

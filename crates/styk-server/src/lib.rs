@@ -11,6 +11,8 @@ mod idp;
 mod mcp_http;
 mod oauth_endpoints;
 mod pages;
+mod people;
+mod people_pages;
 mod review;
 mod review_pages;
 mod tools;

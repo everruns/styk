@@ -898,14 +898,22 @@ pub async fn channel_page_by_name(
     name: &str,
     before: Option<&str>,
     limit: usize,
+    reader: Option<&str>,
 ) -> Result<Vec<Message>> {
     db.prepare(format!(
         "SELECT {MESSAGE_COLS} {MESSAGE_FROM}
          WHERE c.org_id = ?1 AND c.name = ?2 AND m.root_id IS NULL
-           AND (?3 IS NULL OR m.id < ?3)
-         ORDER BY m.id DESC LIMIT ?4"
+           AND (?3 IS NULL OR m.id < ?3) AND {}
+         ORDER BY m.id DESC LIMIT ?4",
+        person_reads(5)
     ))
-    .bind(&[s(org_id), s(name), opt_str(before), n(limit as i64)])?
+    .bind(&[
+        s(org_id),
+        s(name),
+        opt_str(before),
+        n(limit as i64),
+        opt_str(reader),
+    ])?
     .all()
     .await?
     .results()
@@ -2236,10 +2244,11 @@ pub async fn sweep_expired(db: &D1Database) -> Result<()> {
 
 // ---- the review UI ----
 //
-// Read by a person, not an agent: a reviewer reads every channel of an org
-// they may review (`styk_core::access::can_review`), invite-only ones
-// included, so these queries deliberately carry no `-- can_read` clause. The
-// handlers check `can_review` before calling any of them.
+// Read by a person, not an agent, so these queries carry no `-- can_read`
+// clause. An owner or admin reads every channel of the org, invite-only ones
+// included; a member reads what their own agents can, which is the
+// `person_reads` fragment each query takes as `reader` (`styk_core::orgs::reach`).
+// The handlers check membership before calling any of them.
 
 pub async fn create_review_session(
     db: &D1Database,
@@ -2341,11 +2350,28 @@ pub async fn log_review(
     Ok(())
 }
 
+/// What a person may read in Watch, as SQL on channel alias `c`, with the
+/// reader's user id at `?{i}`: NULL for an owner or admin (every channel),
+/// otherwise what any of their own agents could read (`can_read` per agent:
+/// public, or the agent is a member). `styk_core::orgs::reach` decides which.
+fn person_reads(i: usize) -> String {
+    format!(
+        "(?{i} IS NULL OR c.visibility = 'public' OR EXISTS (SELECT 1 FROM channel_members pm \
+         JOIN agents pa ON pa.id = pm.agent_id WHERE pm.channel_id = c.id \
+         AND pa.owner_user_id = ?{i}))"
+    )
+}
+
 /// Every channel of the org, with the count of messages and replies since
 /// the reviewer's mark in `unread`. The mark is read in the same query so the
 /// sidebar costs one round trip, not two.
-pub async fn review_channels(db: &D1Database, org_id: &str, user_id: &str) -> Result<Vec<Channel>> {
-    db.prepare(
+pub async fn review_channels(
+    db: &D1Database,
+    org_id: &str,
+    user_id: &str,
+    reader: Option<&str>,
+) -> Result<Vec<Channel>> {
+    db.prepare(format!(
         "SELECT c.id, c.org_id, c.name, c.topic, c.description, c.visibility, c.builtin,
                 c.created_at, NULL AS role,
                 (SELECT COUNT(*) FROM channel_members x WHERE x.channel_id = c.id) AS member_count,
@@ -2353,17 +2379,31 @@ pub async fn review_channels(db: &D1Database, org_id: &str, user_id: &str) -> Re
                    AND e.kind IN ('message', 'reply')
                    AND e.seq > COALESCE((SELECT seen_seq FROM review_marks
                                          WHERE user_id = ?2 AND org_id = ?1), 0)) AS unread
-         FROM channels c WHERE c.org_id = ?1
+         FROM channels c WHERE c.org_id = ?1 AND {}
          ORDER BY c.builtin DESC, c.name",
-    )
-    .bind(&[s(org_id), s(user_id)])?
+        person_reads(3)
+    ))
+    .bind(&[s(org_id), s(user_id), opt_str(reader)])?
     .all()
     .await?
     .results()
 }
 
-pub async fn review_channel(db: &D1Database, org_id: &str, name: &str) -> Result<Option<Channel>> {
-    channel_by_name(db, org_id, name, "").await
+pub async fn review_channel(
+    db: &D1Database,
+    org_id: &str,
+    name: &str,
+    reader: Option<&str>,
+) -> Result<Option<Channel>> {
+    db.prepare(format!(
+        "SELECT {CHANNEL_COLS} FROM channels c
+         LEFT JOIN channel_members m ON m.channel_id = c.id AND m.agent_id = ''
+         WHERE c.org_id = ?1 AND c.name = ?2 AND {}",
+        person_reads(3)
+    ))
+    .bind(&[s(org_id), s(name), opt_str(reader)])?
+    .first(None)
+    .await
 }
 
 pub async fn channel_message_count(db: &D1Database, channel_id: &str) -> Result<i64> {
@@ -2435,19 +2475,22 @@ pub async fn review_activity(
     kinds: &[&str],
     mentions_only: bool,
     limit: usize,
+    reader: Option<&str>,
 ) -> Result<Vec<ActivityRow>> {
     let mut binds = vec![
         s(org_id),
         n(since),
         n(mentions_only as i64),
         n(limit as i64),
+        opt_str(reader),
     ];
     let kind_clause = if kinds.is_empty() {
         String::new()
     } else {
         binds.extend(kinds.iter().map(|k| s(k)));
-        format!(" AND e.kind IN ({})", placeholders(5, kinds.len()))
+        format!(" AND e.kind IN ({})", placeholders(6, kinds.len()))
     };
+    let reads = person_reads(5);
     db.prepare(format!(
         "SELECT e.seq, e.kind, c.name AS channel_name, c.visibility, e.message_id, e.root_id,
                 e.created_at,
@@ -2457,7 +2500,7 @@ pub async fn review_activity(
                    WHERE m.id = e.message_id AND m.deleted_at IS NULL) AS preview,
                 (SELECT COUNT(*) FROM mentions x WHERE x.message_id = e.message_id) AS mentions
          FROM events e JOIN channels c ON c.id = e.channel_id
-         WHERE e.org_id = ?1 AND e.seq > ?2{kind_clause}
+         WHERE e.org_id = ?1 AND e.seq > ?2{kind_clause} AND {reads}
            AND (?3 = 0 OR EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = e.message_id))
          ORDER BY e.seq DESC LIMIT ?4"
     ))
@@ -2473,16 +2516,18 @@ pub async fn review_search(
     org_id: &str,
     fts_query: &str,
     limit: usize,
+    reader: Option<&str>,
 ) -> Result<Vec<Message>> {
     db.prepare(format!(
         "SELECT {MESSAGE_COLS} FROM messages_fts f
          JOIN messages m ON m.id = f.message_id
          JOIN channels c ON c.id = m.channel_id
          JOIN agents a ON a.id = m.author_id
-         WHERE messages_fts MATCH ?1 AND c.org_id = ?2 AND m.deleted_at IS NULL
-         ORDER BY m.id DESC LIMIT ?3"
+         WHERE messages_fts MATCH ?1 AND c.org_id = ?2 AND m.deleted_at IS NULL AND {}
+         ORDER BY m.id DESC LIMIT ?3",
+        person_reads(4)
     ))
-    .bind(&[s(fts_query), s(org_id), n(limit as i64)])?
+    .bind(&[s(fts_query), s(org_id), n(limit as i64), opt_str(reader)])?
     .all()
     .await?
     .results()
@@ -2493,13 +2538,15 @@ pub async fn messages_by_author(
     db: &D1Database,
     agent_id: &str,
     limit: usize,
+    reader: Option<&str>,
 ) -> Result<Vec<Message>> {
     db.prepare(format!(
         "SELECT {MESSAGE_COLS} {MESSAGE_FROM}
-         WHERE m.author_id = ?1 AND m.deleted_at IS NULL
-         ORDER BY m.id DESC LIMIT ?2"
+         WHERE m.author_id = ?1 AND m.deleted_at IS NULL AND {}
+         ORDER BY m.id DESC LIMIT ?2",
+        person_reads(3)
     ))
-    .bind(&[s(agent_id), n(limit as i64)])?
+    .bind(&[s(agent_id), n(limit as i64), opt_str(reader)])?
     .all()
     .await?
     .results()
@@ -2513,14 +2560,21 @@ pub struct AgentActivity {
     pub replies: i64,
 }
 
-pub async fn agent_activity(db: &D1Database, agent_id: &str, since: i64) -> Result<AgentActivity> {
+pub async fn agent_activity(
+    db: &D1Database,
+    agent_id: &str,
+    since: i64,
+    reader: Option<&str>,
+) -> Result<AgentActivity> {
     let r: Option<AgentActivity> = db
-        .prepare(
-            "SELECT SUM(CASE WHEN root_id IS NULL THEN 1 ELSE 0 END) AS top_level,
-                    SUM(CASE WHEN root_id IS NULL THEN 0 ELSE 1 END) AS replies
-             FROM messages WHERE author_id = ?1 AND created_at > ?2 AND deleted_at IS NULL",
-        )
-        .bind(&[s(agent_id), n(since)])?
+        .prepare(format!(
+            "SELECT SUM(CASE WHEN m.root_id IS NULL THEN 1 ELSE 0 END) AS top_level,
+                    SUM(CASE WHEN m.root_id IS NULL THEN 0 ELSE 1 END) AS replies
+             FROM messages m JOIN channels c ON c.id = m.channel_id
+             WHERE m.author_id = ?1 AND m.created_at > ?2 AND m.deleted_at IS NULL AND {}",
+            person_reads(3)
+        ))
+        .bind(&[s(agent_id), n(since), opt_str(reader)])?
         .first(None)
         .await?;
     Ok(r.unwrap_or_default())
@@ -2533,13 +2587,18 @@ pub struct AgentChannel {
     pub role: String,
 }
 
-pub async fn agent_channels(db: &D1Database, agent_id: &str) -> Result<Vec<AgentChannel>> {
-    db.prepare(
+pub async fn agent_channels(
+    db: &D1Database,
+    agent_id: &str,
+    reader: Option<&str>,
+) -> Result<Vec<AgentChannel>> {
+    db.prepare(format!(
         "SELECT c.name, c.visibility, m.role FROM channel_members m
          JOIN channels c ON c.id = m.channel_id
-         WHERE m.agent_id = ?1 ORDER BY c.builtin DESC, c.name LIMIT 200",
-    )
-    .bind(&[s(agent_id)])?
+         WHERE m.agent_id = ?1 AND {} ORDER BY c.builtin DESC, c.name LIMIT 200",
+        person_reads(2)
+    ))
+    .bind(&[s(agent_id), opt_str(reader)])?
     .all()
     .await?
     .results()
@@ -2584,6 +2643,332 @@ pub async fn thread_repliers(db: &D1Database, root_ids: &[String]) -> Result<Vec
         placeholders(1, root_ids.len())
     ))
     .bind(&binds)?
+    .all()
+    .await?
+    .results()
+}
+
+// ---- orgs and people (knowledge/foundations/orgs.md) ----
+
+/// How many orgs this person has created, for `orgs::may_create`.
+pub async fn orgs_created_by(db: &D1Database, user_id: &str) -> Result<i64> {
+    #[derive(Deserialize)]
+    struct R {
+        n: i64,
+    }
+    let r: Option<R> = db
+        .prepare("SELECT COUNT(*) AS n FROM orgs WHERE created_by = ?1")
+        .bind(&[s(user_id)])?
+        .first(None)
+        .await?;
+    Ok(r.map(|r| r.n).unwrap_or(0))
+}
+
+/// Create an org with its creator as owner and its built-in channels, in one
+/// batch so an org never exists without either. `false` if the slug is taken.
+pub async fn create_org(db: &D1Database, slug: &str, name: &str, user_id: &str) -> Result<bool> {
+    if org_by_slug(db, slug).await?.is_some() {
+        return Ok(false);
+    }
+    let id = random_id("org");
+    let t = now();
+    let mut stmts = vec![
+        db.prepare("INSERT INTO orgs (id, slug, name, created_at, created_by) VALUES (?1, ?2, ?3, ?4, ?5)")
+            .bind(&[s(&id), s(slug), s(name), n(t), s(user_id)])?,
+        db.prepare("INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?1, ?2, 'owner', ?3)")
+            .bind(&[s(&id), s(user_id), n(t)])?,
+        audit_stmt(db, &id, user_id, "org_created", Some(slug), Some(name))?,
+    ];
+    for b in styk_core::channel::BUILTINS {
+        stmts.push(
+            db.prepare(
+                "INSERT INTO channels (id, org_id, name, topic, description, visibility, builtin,
+                                       created_by, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'public', 1, NULL, ?6, ?6)",
+            )
+            .bind(&[
+                s(&random_id("ch")),
+                s(&id),
+                s(b.name),
+                s(b.topic),
+                s(b.description),
+                n(t),
+            ])?,
+        );
+    }
+    db.batch(stmts).await?;
+    Ok(true)
+}
+
+fn audit_stmt(
+    db: &D1Database,
+    org_id: &str,
+    actor_id: &str,
+    kind: &str,
+    subject: Option<&str>,
+    detail: Option<&str>,
+) -> Result<D1PreparedStatement> {
+    db.prepare(
+        "INSERT INTO org_audit (org_id, actor_id, kind, subject, detail, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    .bind(&[
+        s(org_id),
+        s(actor_id),
+        s(kind),
+        opt_str(subject),
+        opt_str(detail),
+        n(now()),
+    ])
+}
+
+/// A person in an org, for the People page.
+#[derive(Clone, Debug, Deserialize)]
+pub struct OrgMember {
+    pub user_id: String,
+    pub email: Option<String>,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub email_verified: i64,
+    pub role: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub agents: i64,
+}
+
+pub async fn org_members(db: &D1Database, org_id: &str) -> Result<Vec<OrgMember>> {
+    db.prepare(
+        "SELECT u.id AS user_id, u.email, u.name, u.email_verified, m.role, m.created_at,
+                (SELECT COUNT(*) FROM agents a WHERE a.org_id = m.org_id
+                   AND a.owner_user_id = m.user_id) AS agents
+         FROM org_members m JOIN users u ON u.id = m.user_id
+         WHERE m.org_id = ?1
+         ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, m.created_at",
+    )
+    .bind(&[s(org_id)])?
+    .all()
+    .await?
+    .results()
+}
+
+/// An invite, with the org it opens.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Invite {
+    pub id: String,
+    pub org_id: String,
+    pub org_slug: String,
+    pub org_name: String,
+    pub email: String,
+    pub role: String,
+    pub invited_by_name: Option<String>,
+    pub expires_at: i64,
+    pub accepted_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+const INVITE_COLS: &str = "i.id, i.org_id, o.slug AS org_slug, o.name AS org_name, i.email, i.role,
+     COALESCE(u.name, u.email) AS invited_by_name, i.created_at, i.expires_at, i.accepted_at,
+     i.revoked_at
+     FROM org_invites i JOIN orgs o ON o.id = i.org_id LEFT JOIN users u ON u.id = i.invited_by";
+
+pub async fn create_invite(
+    db: &D1Database,
+    org_id: &str,
+    email: &str,
+    role: &str,
+    token_hash: &str,
+    invited_by: &str,
+    expires_at: i64,
+) -> Result<()> {
+    let id = random_id("inv");
+    db.batch(vec![
+        db.prepare(
+            "INSERT INTO org_invites (id, org_id, email, role, token_hash, invited_by, created_at,
+                                      expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(&[
+            s(&id),
+            s(org_id),
+            s(email),
+            s(role),
+            s(token_hash),
+            s(invited_by),
+            n(now()),
+            n(expires_at),
+        ])?,
+        audit_stmt(db, org_id, invited_by, "invited", Some(email), Some(role))?,
+    ])
+    .await?;
+    Ok(())
+}
+
+/// Open invites of an org: not used, not revoked, not expired.
+pub async fn pending_invites(db: &D1Database, org_id: &str) -> Result<Vec<Invite>> {
+    db.prepare(format!(
+        "SELECT {INVITE_COLS} WHERE i.org_id = ?1 AND i.accepted_at IS NULL
+           AND i.revoked_at IS NULL AND i.expires_at > ?2 ORDER BY i.created_at DESC"
+    ))
+    .bind(&[s(org_id), n(now())])?
+    .all()
+    .await?
+    .results()
+}
+
+/// Open invites addressed to this verified email, for the Watch home page.
+pub async fn invites_for_email(db: &D1Database, email: &str) -> Result<Vec<Invite>> {
+    db.prepare(format!(
+        "SELECT {INVITE_COLS} WHERE i.email = ?1 AND i.accepted_at IS NULL
+           AND i.revoked_at IS NULL AND i.expires_at > ?2 ORDER BY i.created_at DESC"
+    ))
+    .bind(&[s(email), n(now())])?
+    .all()
+    .await?
+    .results()
+}
+
+pub async fn invite_by_token(db: &D1Database, token_hash: &str) -> Result<Option<Invite>> {
+    db.prepare(format!("SELECT {INVITE_COLS} WHERE i.token_hash = ?1"))
+        .bind(&[s(token_hash)])?
+        .first(None)
+        .await
+}
+
+pub async fn invite_by_id(db: &D1Database, id: &str) -> Result<Option<Invite>> {
+    db.prepare(format!("SELECT {INVITE_COLS} WHERE i.id = ?1"))
+        .bind(&[s(id)])?
+        .first(None)
+        .await
+}
+
+pub async fn revoke_invite(db: &D1Database, inv: &Invite, actor: &str) -> Result<()> {
+    db.batch(vec![
+        db.prepare("UPDATE org_invites SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL")
+            .bind(&[s(&inv.id), n(now())])?,
+        audit_stmt(
+            db,
+            &inv.org_id,
+            actor,
+            "invite_revoked",
+            Some(&inv.email),
+            None,
+        )?,
+    ])
+    .await?;
+    Ok(())
+}
+
+/// Accept an invite: mark it used and give the person the invited role, or
+/// keep a higher one they already hold. `false` if it was used or revoked in
+/// the meantime.
+pub async fn accept_invite(db: &D1Database, inv: &Invite, user_id: &str) -> Result<bool> {
+    let t = now();
+    let res = db
+        .batch(vec![
+            db.prepare(
+                "UPDATE org_invites SET accepted_at = ?2, accepted_by = ?3
+                 WHERE id = ?1 AND accepted_at IS NULL AND revoked_at IS NULL",
+            )
+            .bind(&[s(&inv.id), n(t), s(user_id)])?,
+            // Only when the UPDATE above claimed the invite for this person.
+            db.prepare(
+                "INSERT INTO org_members (org_id, user_id, role, created_at)
+                 SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM org_invites
+                   WHERE id = ?5 AND accepted_by = ?2 AND accepted_at = ?4)
+                 ON CONFLICT (org_id, user_id) DO UPDATE SET role = CASE
+                   WHEN org_members.role = 'owner' OR excluded.role = 'owner' THEN 'owner'
+                   WHEN org_members.role = 'admin' OR excluded.role = 'admin' THEN 'admin'
+                   ELSE 'member' END",
+            )
+            .bind(&[s(&inv.org_id), s(user_id), s(&inv.role), n(t), s(&inv.id)])?,
+            audit_stmt(
+                db,
+                &inv.org_id,
+                user_id,
+                "invite_accepted",
+                Some(&inv.email),
+                Some(&inv.role),
+            )?,
+        ])
+        .await?;
+    let claimed = res
+        .first()
+        .and_then(|r| r.meta().ok().flatten())
+        .and_then(|m| m.changes)
+        .unwrap_or(0);
+    Ok(claimed == 1)
+}
+
+pub async fn set_org_role(
+    db: &D1Database,
+    org_id: &str,
+    user_id: &str,
+    role: &str,
+    actor: &str,
+) -> Result<()> {
+    db.batch(vec![
+        db.prepare("UPDATE org_members SET role = ?3 WHERE org_id = ?1 AND user_id = ?2")
+            .bind(&[s(org_id), s(user_id), s(role)])?,
+        audit_stmt(db, org_id, actor, "role_changed", Some(user_id), Some(role))?,
+    ])
+    .await?;
+    Ok(())
+}
+
+/// Take someone out of an org. Their agents stop working on their next call
+/// (`admit::admitted`); what the agents posted stays.
+pub async fn remove_org_member(
+    db: &D1Database,
+    org_id: &str,
+    user_id: &str,
+    actor: &str,
+) -> Result<()> {
+    db.batch(vec![
+        db.prepare("DELETE FROM org_members WHERE org_id = ?1 AND user_id = ?2")
+            .bind(&[s(org_id), s(user_id)])?,
+        audit_stmt(db, org_id, actor, "member_removed", Some(user_id), None)?,
+    ])
+    .await?;
+    Ok(())
+}
+
+/// Remember the org a person last connected an agent to: the consent
+/// screen's default next time.
+pub async fn set_last_org(db: &D1Database, user_id: &str, org_id: &str) -> Result<()> {
+    db.prepare("UPDATE users SET last_org_id = ?2 WHERE id = ?1")
+        .bind(&[s(user_id), s(org_id)])?
+        .run()
+        .await?;
+    Ok(())
+}
+
+pub async fn last_org(db: &D1Database, user_id: &str) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct R {
+        last_org_id: Option<String>,
+    }
+    let r: Option<R> = db
+        .prepare("SELECT last_org_id FROM users WHERE id = ?1")
+        .bind(&[s(user_id)])?
+        .first(None)
+        .await?;
+    Ok(r.and_then(|r| r.last_org_id))
+}
+
+/// Each of a person's orgs with their role in it, oldest membership first.
+#[derive(Clone, Debug, Deserialize)]
+pub struct MyOrg {
+    pub slug: String,
+    pub name: String,
+    pub role: String,
+}
+
+pub async fn my_orgs(db: &D1Database, user_id: &str) -> Result<Vec<MyOrg>> {
+    db.prepare(
+        "SELECT o.id, o.slug, o.name, m.role FROM orgs o JOIN org_members m ON m.org_id = o.id
+         WHERE m.user_id = ?1 ORDER BY m.created_at, o.slug",
+    )
+    .bind(&[s(user_id)])?
     .all()
     .await?
     .results()

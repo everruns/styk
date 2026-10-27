@@ -385,15 +385,9 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
     let identity =
         idp::exchange_code(&env, &code, &callback_uri(&env)?, &flow.idp_verifier).await?;
     let d1 = binding::db(&env)?;
+    // Open sign-up: a person with no org yet still reaches the consent
+    // screen, which offers to create one.
     let user = record_login(&d1, &identity).await?;
-    if db::orgs_of_user(&d1, &user.id).await?.is_empty() {
-        return page(
-            "Styk is invite-only",
-            "Your Everruns account is not on the list for Styk yet. Ask the person who runs \
-             it to add your address.",
-            403,
-        );
-    }
 
     flow.user_label = Some(
         user.email
@@ -513,17 +507,20 @@ async fn consent_form(
     let Some(user) = db_user(&d1, &user_id).await? else {
         return page("Not signed in", "Start again from your MCP client.", 400);
     };
-    let orgs = db::orgs_of_user(&d1, &user_id).await?;
+    let (orgs, last) = futures_util::future::try_join(
+        db::orgs_of_user(&d1, &user_id),
+        db::last_org(&d1, &user_id),
+    )
+    .await?;
+    // The org asked for, else the one this person last connected an agent
+    // to, else their oldest membership.
     let Some(org) = org_slug
         .and_then(|s| orgs.iter().find(|o| o.slug == s))
+        .or_else(|| last.and_then(|id| orgs.iter().find(|o| o.id == id)))
         .or_else(|| orgs.first())
         .cloned()
     else {
-        return page(
-            "Styk is invite-only",
-            "Your Everruns account is not on the list for Styk yet.",
-            403,
-        );
+        return html_status(&pages::no_org(flow_id), 200);
     };
     let mut agents = db::agents_of_user(&d1, &user_id, &org.id).await?;
     // The connecting client's name is the default: reconnecting it selects
@@ -570,9 +567,8 @@ async fn consent_form(
             operator_name: user.1.as_deref(),
             operator_email: user.0.as_deref().filter(|_| user.2),
             org: (&org.slug, &org.name),
-            other_orgs: orgs
+            orgs: orgs
                 .iter()
-                .filter(|o| o.slug != org.slug)
                 .map(|o| (o.slug.as_str(), o.name.as_str()))
                 .collect(),
             agents: agents
@@ -730,6 +726,7 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
             400,
         );
     }
+    db::set_last_org(&d1, &user_id, &org.id).await?;
     let code = random_token(32);
     db::insert_code(
         &d1,

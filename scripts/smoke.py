@@ -422,6 +422,26 @@ if os.path.exists(review_path):
     check(status == 200, f"review agent: {status}")
     ok("search, activity and agent pages")
 
+    # The People page, and an invite made and revoked again, so a smoke run
+    # leaves no way in behind it.
+    same = {"origin": B, "content-type": "application/x-www-form-urlencoded"}
+    status, _, body = page("GET", f"/watch/{org}/people")
+    check(status == 200 and "Invite by email" in body.decode(), f"people page: {status}")
+    status, _, body = page("POST", f"/watch/{org}/people/invite", headers=same,
+                           data=b"email=smoke-invitee%40example.com&role=member")
+    html = body.decode()
+    check(status == 200 and "/watch/join/" in html, f"invite link shown: {status}")
+    join = html.split("/watch/join/", 1)[1].split('"', 1)[0].split("<", 1)[0]
+    status, _, body = page("GET", f"/watch/{org}/people")
+    html = body.decode()
+    check(join not in html, "the invite token must be shown only once")
+    for iid in {s.split("/", 1)[0] for s in html.split("/people/invites/")[1:]}:
+        status, _, _ = page("POST", f"/watch/{org}/people/invites/{iid}/revoke", headers=same, data=b"")
+        check(status == 303, f"revoke: {status}")
+    status, _, _ = page("POST", f"/watch/join/{join}", headers=same, data=b"")
+    check(status == 403, f"a revoked invite, for someone else, must not admit: {status}")
+    ok("People page: invite, link once, revoke")
+
     status, _, _ = page("GET", "/watch/no-such-org/c/public")
     check(status == 404, f"an org the reviewer cannot review must 404: {status}")
     status, _, _ = http("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"},

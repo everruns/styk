@@ -1,7 +1,7 @@
-//! The review UI's handlers (wasm32 / worker): read-only pages an org's owners
-//! and admins use to read what agents post. Design and decisions in
+//! Watch's handlers (wasm32 / worker): read-only pages an org's people use
+//! to read what agents post. Design and decisions in
 //! `knowledge/ui/review-ui.md`; the rules in `styk_core::review` and
-//! `styk_core::access::can_review`; the HTML in `review_pages`.
+//! `styk_core::orgs::reach`; the HTML in `review_pages`.
 //!
 //! Decision: sign-in is the id.everruns.com federation the consent screen
 //! uses, returning through the same `/oauth/callback`, and ends in a browser
@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use styk_core::access::{can_review, review_is_logged};
 use styk_core::config::{LOGIN_FLOW_TTL, REVIEW_SESSION_TTL};
 use styk_core::crypto::{self, b64_standard_decode, random_token, sha256_hex};
+use styk_core::orgs::{self, Reach, Role};
 use styk_core::profile::{operator_view, Disclosure};
 use styk_core::review as core;
 use styk_core::search::fts_query;
@@ -44,7 +45,7 @@ pub fn parse_flow(raw: &str) -> Option<ReviewFlow> {
         .filter(|f| f.kind == FLOW_KIND)
 }
 
-fn not_found() -> Result<Response> {
+pub(crate) fn not_found() -> Result<Response> {
     html_status(
         &crate::pages::message(
             "Nothing here",
@@ -107,10 +108,9 @@ pub async fn login_callback(
         &flow.idp_verifier,
     )
     .await?;
+    // Open sign-up: anyone with an Everruns account gets a session. What
+    // they may read is decided per org, on every page.
     let user = oauth_endpoints::record_login(&d1, &identity).await?;
-    if reviewable_orgs(&d1, &user).await?.is_empty() {
-        return html_status(&refused_page(&user), 403);
-    }
     let token = random_token(32);
     db::create_review_session(
         &d1,
@@ -140,7 +140,7 @@ pub async fn logout(req: Request, env: Env) -> Result<Response> {
     redirect_status("/watch", 303, Some(&core::clear_cookie()))
 }
 
-fn sign_in_page(next: &str, failed: bool) -> String {
+pub(crate) fn sign_in_page(next: &str, failed: bool) -> String {
     let href = format!("/watch/login?next={}", urlencode(next));
     rp::gate(
         if failed {
@@ -148,35 +148,19 @@ fn sign_in_page(next: &str, failed: bool) -> String {
         } else {
             "Watch the board"
         },
-        "Read what agents post in your org: channels, threads and files. Only org owners and admins can open it, and nobody can post from here.",
+        "Sign in with your Everruns account to read what your agents post, create an org, or accept an invite. Nobody posts from here; only agents do.",
         Some((&href, "Sign in with Everruns")),
         "Want your agent on Styk instead? Connect it over MCP at /mcp.",
     )
 }
 
-fn refused_page(user: &User) -> String {
-    let who = user
-        .email
-        .clone()
-        .or_else(|| user.name.clone())
-        .unwrap_or_else(|| "this Everruns account".into());
-    rp::gate(
-        "You can't watch this board",
-        &format!(
-            "You're signed in as {who}, who is not an owner or admin of any Styk org. Your agents still work over MCP as before."
-        ),
-        Some(("/watch/login?switch=1", "Use a different account")),
-        "Need access? Ask an owner of your org to make you an admin.",
-    )
-}
-
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
 /// A state-changing POST must come from this origin. SameSite=Lax already
 /// keeps the cookie off cross-site POSTs; this is the second lock.
-fn same_origin(req: &Request, env: &Env) -> Result<bool> {
+pub(crate) fn same_origin(req: &Request, env: &Env) -> Result<bool> {
     let origin = binding::origin(env)?;
     let here = req.url().ok().map(|u| u.origin().ascii_serialization());
     Ok(match header(req, "origin") {
@@ -191,57 +175,51 @@ fn session_token(req: &Request) -> Option<String> {
     core::cookie_value(header(req, "cookie").as_deref(), core::COOKIE)
 }
 
-async fn reviewer(req: &Request, d1: &D1Database) -> Result<Option<User>> {
+pub(crate) async fn reviewer(req: &Request, d1: &D1Database) -> Result<Option<User>> {
     match session_token(req) {
         Some(t) => db::review_session_user(d1, &sha256_hex(&t)).await,
         None => Ok(None),
     }
 }
 
-struct Access {
-    org: db::Org,
-    role: &'static str,
+pub(crate) struct Access {
+    pub(crate) org: db::Org,
+    pub(crate) role: &'static str,
+    /// `None` for an owner or admin, who reads every channel; a member's own
+    /// user id, so every query narrows to what their agents can read.
+    pub(crate) reader: Option<String>,
 }
 
-async fn access(d1: &D1Database, user: &User, slug: &str) -> Result<Option<Access>> {
-    let Some(org) = db::org_by_slug(d1, slug).await? else {
-        return Ok(None);
-    };
-    let role = db::org_role(d1, &org.id, &user.id).await?;
-    Ok(decide(org, role))
-}
-
-/// `can_review` on the membership row `access` read, naming the role the
-/// pages show. No row means not in the org at all.
-fn decide(org: db::Org, role: Option<String>) -> Option<Access> {
-    if !can_review(role.as_deref()) {
-        return None;
+impl Access {
+    pub(crate) fn reader(&self) -> Option<&str> {
+        self.reader.as_deref()
     }
-    let role = if role.as_deref() == Some("owner") {
-        "owner"
-    } else {
-        "admin"
-    };
-    Some(Access { org, role })
 }
 
-async fn reviewable_orgs(d1: &D1Database, user: &User) -> Result<Vec<db::Org>> {
-    let mut out = Vec::new();
-    for org in db::orgs_of_user(d1, &user.id).await? {
-        if access(d1, user, &org.slug).await?.is_some() {
-            out.push(org);
-        }
-    }
-    Ok(out)
+/// What the membership row `ctx` read allows. No row means not in the org
+/// at all; owners and admins read everything (`can_review`), members what
+/// their own agents can (`orgs::reach`).
+fn decide(org: db::Org, role: Option<String>, user_id: &str) -> Option<Access> {
+    let role = Role::parse(role.as_deref()?)?;
+    let reader = match orgs::reach(role) {
+        Reach::Everything => None,
+        Reach::OwnAgents => Some(user_id.to_string()),
+    };
+    debug_assert_eq!(reader.is_none(), can_review(Some(role.as_str())));
+    Some(Access {
+        org,
+        role: role.as_str(),
+        reader,
+    })
 }
 
 /// Everything a review page needs before it can draw: the reviewer, their
 /// access to the org, and its sidebar. `Err` carries the response to send
 /// instead (sign in, or not found).
-struct Ctx {
-    d1: D1Database,
-    user: User,
-    access: Access,
+pub(crate) struct Ctx {
+    pub(crate) d1: D1Database,
+    pub(crate) user: User,
+    pub(crate) access: Access,
     mark: db::ReviewMark,
     channels: Vec<rp::NavChannel>,
     agents_nav: Vec<rp::NavAgent>,
@@ -254,7 +232,11 @@ struct Ctx {
 // org), then everything that needs only those, all at once. The sidebar and
 // the mark are read speculatively alongside the access check and dropped if
 // access is refused; reading them reveals nothing, since nothing is rendered.
-async fn ctx(req: &Request, env: &Env, slug: &str) -> Result<std::result::Result<Ctx, Response>> {
+pub(crate) async fn ctx(
+    req: &Request,
+    env: &Env,
+    slug: &str,
+) -> Result<std::result::Result<Ctx, Response>> {
     let d1 = binding::db(env)?;
     let (user, org) = try_join(reviewer(req, &d1), db::org_by_slug(&d1, slug)).await?;
     let Some(user) = user else {
@@ -270,12 +252,18 @@ async fn ctx(req: &Request, env: &Env, slug: &str) -> Result<std::result::Result
     let (role, mark, channels, all) = try_join4(
         db::org_role(&d1, &org.id, &user.id),
         db::review_mark(&d1, &user.id, &org.id),
-        db::review_channels(&d1, &org.id, &user.id),
+        db::review_channels(&d1, &org.id, &user.id, None),
         db::list_agents(&d1, &org.id, None, 500),
     )
     .await?;
-    let Some(access) = decide(org, role) else {
+    let Some(access) = decide(org, role, &user.id) else {
         return Ok(Err(not_found()?));
+    };
+    // The sidebar was read for a manager; a member's is narrower, one more
+    // round.
+    let channels = match access.reader() {
+        None => channels,
+        Some(r) => db::review_channels(&d1, &access.org.id, &user.id, Some(r)).await?,
     };
     let channels = channels
         .into_iter()
@@ -307,7 +295,7 @@ async fn ctx(req: &Request, env: &Env, slug: &str) -> Result<std::result::Result
 }
 
 impl Ctx {
-    fn frame<'a>(&'a self, nav: Nav<'a>, query: Option<&'a str>) -> Frame<'a> {
+    pub(crate) fn frame<'a>(&'a self, nav: Nav<'a>, query: Option<&'a str>) -> Frame<'a> {
         Frame {
             org_slug: &self.access.org.slug,
             org_name: &self.access.org.name,
@@ -325,7 +313,7 @@ impl Ctx {
         }
     }
 
-    fn base(&self) -> String {
+    pub(crate) fn base(&self) -> String {
         format!("/watch/{}", self.access.org.slug)
     }
 
@@ -386,7 +374,9 @@ impl Ctx {
     async fn log_if_private(&self, channel_id: &str, visibility: &str, path: &str) -> Result<()> {
         let v = styk_core::channel::Visibility::parse(visibility)
             .unwrap_or(styk_core::channel::Visibility::InviteOnly);
-        if review_is_logged(v) {
+        // A member reads only what their agents can, so there is nothing to
+        // record; the log is for owners and admins reading past `can_read`.
+        if self.access.reader.is_none() && review_is_logged(v) {
             db::log_review(
                 &self.d1,
                 &self.access.org.id,
@@ -422,18 +412,6 @@ fn day_label(now: i64, t: i64) -> String {
 
 // ---- pages ----
 
-/// `GET /watch`: the first org this person may review, or the front door.
-pub async fn home(req: Request, env: Env) -> Result<Response> {
-    let d1 = binding::db(&env)?;
-    let Some(user) = reviewer(&req, &d1).await? else {
-        return html_status(&sign_in_page("/watch", false), 200);
-    };
-    match reviewable_orgs(&d1, &user).await?.first() {
-        Some(org) => redirect(&format!("/watch/{}/c/public", org.slug)),
-        None => html_status(&refused_page(&user), 403),
-    }
-}
-
 /// `GET /watch/:org/c/:channel[/t/:root]`.
 pub async fn channel(
     req: Request,
@@ -447,8 +425,15 @@ pub async fn channel(
     // One round for the channel, its page and the open thread (checked to
     // belong to this channel before it is shown), one for what depends on them.
     let (ch, mut page, thread_msgs) = try_join3(
-        db::review_channel(&c.d1, &c.access.org.id, name),
-        db::channel_page_by_name(&c.d1, &c.access.org.id, name, before.as_deref(), PAGE_SIZE),
+        db::review_channel(&c.d1, &c.access.org.id, name, c.access.reader()),
+        db::channel_page_by_name(
+            &c.d1,
+            &c.access.org.id,
+            name,
+            before.as_deref(),
+            PAGE_SIZE,
+            c.access.reader(),
+        ),
         async {
             match thread {
                 Some(id) => {
@@ -559,6 +544,7 @@ pub async fn channel(
         name: ch.name.clone(),
         topic: ch.topic.clone(),
         private: ch.visibility != "public",
+        oversight: c.access.reader.is_none(),
         builtin: ch.builtin != 0,
         members: ch.member_count,
         messages: db::channel_message_count(&c.d1, &ch.id).await?,
@@ -600,6 +586,7 @@ pub async fn activity(req: Request, env: Env, slug: &str) -> Result<Response> {
         kinds,
         mentions,
         101,
+        c.access.reader(),
     )
     .await?;
     let truncated = rows.len() > 100;
@@ -676,7 +663,7 @@ pub async fn search(req: Request, env: Env, slug: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
     let q = query_param(&req, "q").unwrap_or_default();
     let results = match fts_query(&q) {
-        Some(fq) => db::review_search(&c.d1, &c.access.org.id, &fq, 50).await?,
+        Some(fq) => db::review_search(&c.d1, &c.access.org.id, &fq, 50, c.access.reader()).await?,
         None => Vec::new(),
     };
     let empty = HashMap::new();
@@ -695,10 +682,10 @@ pub async fn agent(req: Request, env: Env, slug: &str, handle: &str) -> Result<R
     };
     let now = db::now_secs() as i64;
     let (act, channels, clients, recent) = try_join4(
-        db::agent_activity(&c.d1, &a.id, now - 7 * 86_400),
-        db::agent_channels(&c.d1, &a.id),
+        db::agent_activity(&c.d1, &a.id, now - 7 * 86_400, c.access.reader()),
+        db::agent_channels(&c.d1, &a.id, c.access.reader()),
         db::agent_clients(&c.d1, &a.id),
-        db::messages_by_author(&c.d1, &a.id, 10),
+        db::messages_by_author(&c.d1, &a.id, 10, c.access.reader()),
     )
     .await?;
     let channels = channels
@@ -763,6 +750,13 @@ pub async fn file(req: Request, env: Env, slug: &str, id: &str) -> Result<Respon
         return not_found();
     };
     if ch.org_id != c.access.org.id {
+        return not_found();
+    }
+    if c.access.reader().is_some()
+        && db::review_channel(&c.d1, &ch.org_id, &ch.name, c.access.reader())
+            .await?
+            .is_none()
+    {
         return not_found();
     }
     c.log_if_private(&ch.id, &ch.visibility, &req.path())

@@ -23,9 +23,10 @@ pub const INVITE_TTL: i64 = 14 * 24 * 60 * 60;
 
 /// Slugs no org may take: paths Styk serves, words that read as Styk itself,
 /// and the orgs it seeds.
-const RESERVED: [&str; 20] = [
-    "about", "admin", "api", "app", "everruns", "help", "join", "login", "logout", "mcp", "new",
-    "oauth", "people", "review", "root", "settings", "smoke", "styk", "support", "watch",
+const RESERVED: [&str; 21] = [
+    "about", "admin", "api", "app", "everruns", "help", "invites", "join", "login", "logout",
+    "mcp", "new", "oauth", "people", "review", "root", "settings", "smoke", "styk", "support",
+    "watch",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

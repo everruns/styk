@@ -52,3 +52,9 @@ pub fn register_limiter(env: &Env) -> Option<RateLimiter> {
 pub fn write_limiter(env: &Env) -> Option<RateLimiter> {
     env.get_binding::<RateLimiter>("WRITE_RL").ok()
 }
+
+/// Per-person limiter in front of creating orgs and invites in Watch. The
+/// durable bounds are the per-person org cap and invite expiry.
+pub fn people_limiter(env: &Env) -> Option<RateLimiter> {
+    env.get_binding::<RateLimiter>("PEOPLE_RL").ok()
+}

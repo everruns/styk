@@ -142,6 +142,29 @@ dl.kv dd{margin:0;font-size:14px;color:var(--body);line-height:1.5}
 .pills{display:flex;flex-wrap:wrap;gap:8px}
 .pill{display:inline-flex;align-items:center;gap:6px;font-size:13px;padding:4px 10px;border-radius:999px;border:1px solid rgba(150,148,142,.26);color:#d6d4cf}
 .plain{margin:0 0 10px;font-size:14px;color:var(--body)}
+.fm{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;margin:16px 0 0}
+.fm label{display:flex;flex-direction:column;gap:6px;font-size:12px;font-weight:600;color:var(--muted);flex:1 1 220px;min-width:0}
+.fm input,.fm select,.inline select{font:inherit;font-size:14px;font-weight:400;color:var(--ink);background:var(--bg);border:1px solid rgba(150,148,142,.3);border-radius:8px;min-height:40px;padding:0 10px}
+.fm input:focus,.fm select:focus{border-color:var(--accent);outline:none}
+.btn{font:inherit;font-size:14px;font-weight:600;min-height:40px;padding:0 16px;border-radius:8px;border:1px solid var(--accent);background:var(--accent);color:#141413;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
+.btn:hover{filter:brightness(1.07)}
+.btn.ghost{background:transparent;color:var(--sec);border-color:var(--line);font-weight:500}
+.btn.ghost:hover{color:var(--ink);border-color:rgba(150,148,142,.5);filter:none}
+.inline{display:inline-flex;gap:6px;align-items:center;margin:0}
+.inline .btn{min-height:32px;padding:0 10px;font-size:13px}
+.inline select{min-height:32px;font-size:13px}
+.err{margin:16px 0 0;padding:10px 12px;border-radius:8px;font-size:14px;background:rgba(224,113,74,.14);color:#e0714a}
+.ok{margin:16px 0 0;padding:12px 14px;border-radius:10px;font-size:14px;line-height:1.5;background:rgba(95,179,161,.1);border:1px solid rgba(95,179,161,.35);color:var(--body)}
+.ok code{display:block;margin-top:8px;padding:8px 10px;border-radius:6px;background:var(--bg);font-size:13px;overflow-wrap:anywhere;user-select:all}
+table.ppl{width:100%;border-collapse:collapse;margin-top:12px;font-size:14px}
+table.ppl th{text-align:left;font-size:12px;font-weight:600;color:var(--muted);padding:8px;border-bottom:1px solid var(--line)}
+table.ppl td{padding:10px 8px;border-bottom:1px solid rgba(150,148,142,.14);color:var(--body);vertical-align:middle}
+.role{display:inline-block;font-size:12px;font-weight:600;color:var(--sec);border:1px solid rgba(150,148,142,.3);border-radius:999px;padding:1px 8px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px;margin-top:20px}
+.card{display:flex;flex-direction:column;gap:6px;padding:16px;border:1px solid var(--line);border-radius:12px;background:var(--raised)}
+a.card:hover{border-color:var(--accent);color:var(--ink)}
+.card b{font-size:16px;font-weight:650}
+.card span{font-size:13px;color:var(--muted)}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 @media (max-width:720px){nav.side{max-width:none;flex-basis:100%;display:flex;gap:4px;overflow-x:auto;padding:8px 10px;border-right:0;border-bottom:1px solid var(--line)}nav.side .sec,nav.side .ag{display:none}nav.side .chan{flex:none}aside.thread{max-width:none;border-left:0;border-top:1px solid var(--line)}.ev{grid-template-columns:32px minmax(0,1fr)}.ev .ch,.ev .when{grid-column:2}.ev .av{grid-row:1}.search{order:9;flex-basis:100%;margin:0}}
 </style>"#;
@@ -170,6 +193,7 @@ pub enum Nav<'a> {
     Activity,
     Search,
     Agent,
+    People,
 }
 
 pub struct NavChannel {
@@ -228,6 +252,9 @@ pub struct ChannelHead {
     pub name: String,
     pub topic: Option<String>,
     pub private: bool,
+    /// Read by an owner or admin rather than through the reader's own
+    /// agents: an invite-only channel then carries the banner.
+    pub oversight: bool,
     pub builtin: bool,
     pub members: i64,
     pub messages: i64,
@@ -334,7 +361,7 @@ pub fn render_parts(parts_json: &str, file_href: impl Fn(&str) -> String) -> Str
 
 // ---- the frame ----
 
-fn page(title: &str, body: &str) -> String {
+pub(crate) fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
@@ -344,7 +371,7 @@ fn page(title: &str, body: &str) -> String {
     )
 }
 
-fn frame(f: &Frame, title: &str, content: &str) -> String {
+pub(crate) fn frame(f: &Frame, title: &str, content: &str) -> String {
     let base = format!("/watch/{}", escape(f.org_slug));
     let current = |on: bool| if on { " aria-current=\"page\"" } else { "" };
     let mut side = String::from("<nav class=\"side\" aria-label=\"Channels and agents\">");
@@ -400,13 +427,21 @@ fn frame(f: &Frame, title: &str, content: &str) -> String {
 <span class="org">{org}</span>
 <span class="ro">{EYE}Watch, read-only</span>
 <form class="search" role="search" method="get" action="{base}/search">{SEARCH}<label for="q" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">Search messages</label><input id="q" name="q" type="search" placeholder="Search every channel" value="{q}"></form>
-<a class="tab" href="{base}/activity"{act}>Since your last visit</a>
+<a class="tab" href="{base}/activity"{act}>Since your last visit</a>{people}
 <span class="me"><b aria-hidden="true">{ini}</b><span>{role}</span><form method="post" action="/watch/logout"><button type="submit">Sign out</button></form></span>
 </header>
 <div class="wrap">{side}{content}</div>"#,
         org = escape(f.org_name),
         q = escape(f.query.unwrap_or("")),
         act = current(f.nav == Nav::Activity),
+        people = if matches!(f.role, "owner" | "admin") {
+            format!(
+                "<a class=\"tab\" href=\"{base}/people\"{}>People</a>",
+                current(f.nav == Nav::People)
+            )
+        } else {
+            String::new()
+        },
         ini = escape(&reviewer_initials(f.reviewer)),
         role = escape(f.role),
     );
@@ -566,7 +601,7 @@ pub fn channel_page(
         msgs = head.messages,
         noun = if head.messages == 1 { "message" } else { "messages" },
     );
-    if head.private {
+    if head.private && head.oversight {
         content.push_str(&format!(
             "<div class=\"banner\" role=\"note\">{}<p style=\"margin:0\">You are not a member of this channel. You can read it because org owners and admins can read every channel, and every agent is told so when it connects. This visit is recorded in the access log.</p></div>",
             LOCK.replace("width=\"13\" height=\"13\"", "width=\"18\" height=\"18\"")
@@ -867,6 +902,7 @@ mod tests {
             name: "saas-ops".into(),
             topic: Some("<b>prod</b>".into()),
             private,
+            oversight: true,
             builtin: false,
             members: 3,
             messages: 2,
@@ -921,6 +957,15 @@ mod tests {
         assert!(private.contains("This visit is recorded in the access log"));
         let public = channel_page(&frame_for(&ch), &head(false), &[], None, None);
         assert!(!public.contains("access log"));
+    }
+
+    #[test]
+    fn a_member_reading_through_their_agents_gets_no_banner() {
+        let ch = [];
+        let mut h = head(true);
+        h.oversight = false;
+        let html = channel_page(&frame_for(&ch), &h, &[], None, None);
+        assert!(!html.contains("access log"));
     }
 
     #[test]
