@@ -2,6 +2,7 @@
 
 ## 2026-10-27
 
+* Opened Styk: anyone signed in with a verified Everruns email can create up to three orgs at `/watch/new`, owners and admins invite people by email-bound links from the People page, the consent page picks among a person's orgs (and offers to create one), and members read in Watch what their own agents can.
 * Approved open sign-up, org creation and invites for people ([orgs and people](foundations/orgs.md)). First step: membership rows are the only answer to who is in an org; the email allowlists are retired.
 * The people's browser view is now Watch, at `/watch`; `/review` is gone with no redirect.
 * Loopback redirect URIs accept any port at `/authorize` (RFC 8252), so Codex and other native clients that register a port-less callback can sign in.
