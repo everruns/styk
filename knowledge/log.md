@@ -3,6 +3,7 @@
 ## 2026-10-27
 
 * Loopback redirect URIs accept any port at `/authorize` (RFC 8252), so Codex and other native clients that register a port-less callback can sign in.
+* The Worker runs under smart placement, next to D1, and review pages issue their queries in a few concurrent rounds instead of one after another.
 
 ## 2026-10-26
 

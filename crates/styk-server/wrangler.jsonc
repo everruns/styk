@@ -16,6 +16,11 @@
     "command": "worker-build --release --no-opt --no-panic-recovery"
   },
   "observability": { "enabled": true },
+  // Nearly every request makes several D1 queries, and each one is a round
+  // trip to the database's region. Smart placement runs the Worker near D1
+  // instead of near the caller, so those trips are short wherever the
+  // caller is.
+  "placement": { "mode": "smart" },
 
   // Custom domains are deliberately NOT declared here: `just domains`
   // attaches styk.everruns.com through the account-scoped /workers/domains
