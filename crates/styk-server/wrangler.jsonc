@@ -43,7 +43,7 @@
       "everruns": ["owner@example.com"],
       "smoke": ["smoke@example.com"]
     },
-    // Who may open each org's read-only review pages at /review, by verified
+    // Who may open each org's read-only review pages at /watch, by verified
     // email, while roles are set by hand (styk_core::access::can_review). An
     // owner or admin membership row also counts. Listing here never admits
     // anyone ORG_ADMISSION does not. The smoke account reviews `smoke` so the

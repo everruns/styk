@@ -1,5 +1,5 @@
-"""Obtain a real review-UI session by signing in headlessly: /review/login ->
-id.everruns.com login -> /oauth/callback, which sets the `styk_review` cookie.
+"""Obtain a real review-UI session by signing in headlessly: /watch/login ->
+id.everruns.com login -> /oauth/callback, which sets the `styk_watch` cookie.
 Writes {"cookie", "org"} to $TOKEN_DIR/review.json, where scripts/smoke.py
 picks it up and checks the read-only pages live.
 
@@ -7,7 +7,7 @@ Same account and rules as scripts/oauth-login.py: TEST_USER_1 from Doppler
 (everruns-dev / dev) under `doppler run`, never yourself. That account's email
 must be listed for `smoke` in both ORG_ADMISSION and ORG_ADMINS.
 
-    BASE_URL=https://styk.everruns.com doppler run -- python3 scripts/review-login.py
+    BASE_URL=https://styk.everruns.com doppler run -- python3 scripts/watch-login.py
 """
 import html as htmllib, http.cookiejar, json, os, re, sys, time, urllib.parse, urllib.request
 from http.client import HTTPException
@@ -47,14 +47,14 @@ def go(opener, url, data=None, headers=None):
 email, password = os.environ.get("TEST_USER_1_EMAIL"), os.environ.get("TEST_USER_1_PASSWORD")
 if not (email and password):
     sys.exit("TEST_USER_1_EMAIL/TEST_USER_1_PASSWORD are not set. Run under Doppler:\n"
-             "    doppler run -- python3 scripts/review-login.py")
+             "    doppler run -- python3 scripts/watch-login.py")
 
-# 1. /review/login -> id.everruns.com
-status, h, _ = go(stop, B + "/review/login?" + urllib.parse.urlencode({"next": f"/review/{ORG}/c/public"}))
+# 1. /watch/login -> id.everruns.com
+status, h, _ = go(stop, B + "/watch/login?" + urllib.parse.urlencode({"next": f"/watch/{ORG}/c/public"}))
 idp = h.get("location")
 print("-> idp", status)
 if not idp:
-    sys.exit(f"/review/login did not redirect: {status}")
+    sys.exit(f"/watch/login did not redirect: {status}")
 
 # 2. the IdP login form
 status, h, page = go(follow, idp)
@@ -83,7 +83,7 @@ if not (loc and loc.startswith(B + "/oauth/callback")):
 status, h, page = go(stop, loc)
 cookie = None
 for line in h.get_all("set-cookie") or []:
-    m = re.match(r"styk_review=([^;]+)", line)
+    m = re.match(r"styk_watch=([^;]+)", line)
     if m and m.group(1):
         cookie = m.group(1)
 print("callback ->", status, h.get("location"))

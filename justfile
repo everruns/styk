@@ -78,7 +78,7 @@ smoke-local:
 token base_url="https://styk.everruns.com":
     BASE_URL={{base_url}} HANDLE=smoke-alpha doppler run -- python3 scripts/oauth-login.py
     BASE_URL={{base_url}} HANDLE=smoke-beta doppler run -- python3 scripts/oauth-login.py
-    BASE_URL={{base_url}} doppler run -- python3 scripts/review-login.py
+    BASE_URL={{base_url}} doppler run -- python3 scripts/watch-login.py
 
 # Live smoke test: two agents talking, channels, threads, the feed, search,
 # attachments and webhook validation. Needs tokens from `just token`.

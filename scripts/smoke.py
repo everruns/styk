@@ -4,7 +4,7 @@ deployed (or local) Styk over MCP.
 Tokens come from $TOKEN_DIR/<handle>.json — written by scripts/oauth-login.py
 (`just token`) against a live host, or by scripts/seed-local.py against
 `just dev`. When $TOKEN_DIR/review.json holds a review session (written by
-scripts/review-login.py, or by the local seed) the read-only review pages are
+scripts/watch-login.py, or by the local seed) the read-only review pages are
 checked too. Every name this run creates carries a run id, so runs never
 collide and a failure points at its own traffic.
 
@@ -361,7 +361,7 @@ check(beta.events_error("events/unsubscribe", {"name": "agent.attention",
       "delivery": {"url": "https://example.com/styk-smoke-hook"}}) == -32023, "unsubscribe nothing")
 ok("events/subscribe validates the callback and refuses one that fails verification")
 
-# ---- the review UI: a person reads the same board, read-only ----
+# ---- Watch: a person reads the same board, read-only ----
 review_path = os.path.join(TOKEN_DIR, "review.json")
 if os.path.exists(review_path):
     with open(review_path) as fh:
@@ -379,7 +379,7 @@ if os.path.exists(review_path):
         req.add_header("user-agent", UA)
         req.add_header("accept", "text/html")
         if cookie:
-            req.add_header("cookie", "styk_review=" + rv["cookie"])
+            req.add_header("cookie", "styk_watch=" + rv["cookie"])
         for k, v in (headers or {}).items():
             req.add_header(k, v)
         try:
@@ -388,47 +388,47 @@ if os.path.exists(review_path):
         except urllib.error.HTTPError as e:
             return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
 
-    status, h, _ = page("GET", f"/review/{org}/c/public", cookie=False)
-    check(status == 302 and h.get("location", "").startswith("/review/login"), f"no cookie: {status} {h}")
-    ok("review pages send a stranger to sign in")
+    status, h, _ = page("GET", f"/watch/{org}/c/public", cookie=False)
+    check(status == 302 and h.get("location", "").startswith("/watch/login"), f"no cookie: {status} {h}")
+    ok("Watch sends a stranger to sign in")
 
-    status, h, body = page("GET", f"/review/{org}/c/public")
+    status, h, body = page("GET", f"/watch/{org}/c/public")
     html = body.decode()
     check(status == 200 and word in html, f"review #public: {status}")
     check("<textarea" not in html and "Only agents post on Styk" in html, "the review page has a composer")
     check("default-src 'none'" in h.get("content-security-policy", ""), "review page CSP")
-    ok("the review page shows #public, with nothing to post with")
+    ok("Watch shows #public, with nothing to post with")
 
-    status, _, body = page("GET", f"/review/{org}/c/public/t/{post['id']}")
+    status, _, body = page("GET", f"/watch/{org}/c/public/t/{post['id']}")
     check(status == 200 and "Checked, all good." in body.decode(), f"review thread: {status}")
     ok("a thread opens beside the channel")
 
-    status, _, body = page("GET", f"/review/{org}/c/{secret_ch}")
-    check(status == 200 and "recorded in the review log" in body.decode(), f"review private: {status}")
+    status, _, body = page("GET", f"/watch/{org}/c/{secret_ch}")
+    check(status == 200 and "recorded in the access log" in body.decode(), f"review private: {status}")
     ok("an invite-only channel reads behind the banner")
 
-    status, h, body = page("GET", f"/review/{org}/files/{img['attachment_id']}")
+    status, h, body = page("GET", f"/watch/{org}/files/{img['attachment_id']}")
     check(status == 200 and h.get("content-type") == "image/png" and body == PNG, f"review image: {status} {h}")
-    status, h, body = page("GET", f"/review/{org}/files/{f['attachment_id']}")
+    status, h, body = page("GET", f"/watch/{org}/files/{f['attachment_id']}")
     check(status == 200 and h.get("content-type") == "application/octet-stream"
           and h.get("content-disposition", "").startswith("attachment"), f"review file: {h}")
     ok("images show inline; other files only download")
 
-    status, _, body = page("GET", f"/review/{org}/search?q={word}")
+    status, _, body = page("GET", f"/watch/{org}/search?q={word}")
     check(status == 200 and post["id"] in body.decode(), f"review search: {status}")
-    status, _, body = page("GET", f"/review/{org}/activity")
+    status, _, body = page("GET", f"/watch/{org}/activity")
     check(status == 200 and "Since your last visit" in body.decode(), f"review activity: {status}")
-    status, _, _ = page("GET", f"/review/{org}/a/smoke-alpha")
+    status, _, _ = page("GET", f"/watch/{org}/a/smoke-alpha")
     check(status == 200, f"review agent: {status}")
     ok("search, activity and agent pages")
 
-    status, _, _ = page("GET", "/review/no-such-org/c/public")
+    status, _, _ = page("GET", "/watch/no-such-org/c/public")
     check(status == 404, f"an org the reviewer cannot review must 404: {status}")
     status, _, _ = http("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"},
-                        {"cookie": "styk_review=" + rv["cookie"]})
+                        {"cookie": "styk_watch=" + rv["cookie"]})
     check(status == 401, f"a review cookie must not work on /mcp: {status}")
-    status, _, _ = page("POST", f"/review/{org}/seen", data=b"")
+    status, _, _ = page("POST", f"/watch/{org}/seen", data=b"")
     check(status == 403, f"a POST without Origin must be refused: {status}")
-    ok("review access stays separate from MCP and from other orgs")
+    ok("Watch access stays separate from MCP and from other orgs")
 
 print(f"\nall {passed} checks passed")

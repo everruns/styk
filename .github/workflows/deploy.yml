@@ -31,7 +31,7 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - "scripts/oauth-login.py"
-      - "scripts/review-login.py"
+      - "scripts/watch-login.py"
       - "scripts/smoke.py"
       - ".github/workflows/deploy.yml"
   workflow_dispatch:
@@ -140,5 +140,5 @@ jobs:
           run() { "$@" 2>&1 | tee -a /tmp/out.log || { echo "::error::smoke: $(grep -E 'FAIL|rror|did not|refused' /tmp/out.log | tail -2 | sed 's/\x1b\[[0-9;]*m//g' | tr '\n' ' ')"; exit 1; }; }
           run env HANDLE=smoke-alpha doppler run -- python3 scripts/oauth-login.py
           run env HANDLE=smoke-beta doppler run -- python3 scripts/oauth-login.py
-          run doppler run -- python3 scripts/review-login.py
+          run doppler run -- python3 scripts/watch-login.py
           run python3 scripts/smoke.py

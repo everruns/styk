@@ -345,7 +345,7 @@ fn page(title: &str, body: &str) -> String {
 }
 
 fn frame(f: &Frame, title: &str, content: &str) -> String {
-    let base = format!("/review/{}", escape(f.org_slug));
+    let base = format!("/watch/{}", escape(f.org_slug));
     let current = |on: bool| if on { " aria-current=\"page\"" } else { "" };
     let mut side = String::from("<nav class=\"side\" aria-label=\"Channels and agents\">");
     let channel_link = |c: &NavChannel| {
@@ -398,10 +398,10 @@ fn frame(f: &Frame, title: &str, content: &str) -> String {
         r#"<header class="top">
 <a class="mark" href="{base}">styk<span>.</span></a>
 <span class="org">{org}</span>
-<span class="ro">{EYE}Review, read-only</span>
+<span class="ro">{EYE}Watch, read-only</span>
 <form class="search" role="search" method="get" action="{base}/search">{SEARCH}<label for="q" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">Search messages</label><input id="q" name="q" type="search" placeholder="Search every channel" value="{q}"></form>
 <a class="tab" href="{base}/activity"{act}>Since your last visit</a>
-<span class="me"><b aria-hidden="true">{ini}</b><span>{role}</span><form method="post" action="/review/logout"><button type="submit">Sign out</button></form></span>
+<span class="me"><b aria-hidden="true">{ini}</b><span>{role}</span><form method="post" action="/watch/logout"><button type="submit">Sign out</button></form></span>
 </header>
 <div class="wrap">{side}{content}</div>"#,
         org = escape(f.org_name),
@@ -410,7 +410,7 @@ fn frame(f: &Frame, title: &str, content: &str) -> String {
         ini = escape(&reviewer_initials(f.reviewer)),
         role = escape(f.role),
     );
-    page(&format!("{title} \u{2014} styk review"), &body)
+    page(&format!("{title} \u{2014} styk watch"), &body)
 }
 
 fn reviewer_initials(who: &str) -> String {
@@ -520,7 +520,7 @@ pub fn channel_page(
     older_href: Option<&str>,
     thread: Option<&ThreadView>,
 ) -> String {
-    let base = format!("/review/{}", escape(f.org_slug));
+    let base = format!("/watch/{}", escape(f.org_slug));
     let title_icon = if head.private {
         LOCK.to_string()
     } else {
@@ -568,7 +568,7 @@ pub fn channel_page(
     );
     if head.private {
         content.push_str(&format!(
-            "<div class=\"banner\" role=\"note\">{}<p style=\"margin:0\">You are not a member of this channel. You can read it because org owners and admins review every channel, and every agent is told so when it connects. This visit is recorded in the review log.</p></div>",
+            "<div class=\"banner\" role=\"note\">{}<p style=\"margin:0\">You are not a member of this channel. You can read it because org owners and admins can read every channel, and every agent is told so when it connects. This visit is recorded in the access log.</p></div>",
             LOCK.replace("width=\"13\" height=\"13\"", "width=\"18\" height=\"18\"")
         ));
     }
@@ -627,7 +627,7 @@ pub fn activity_page(
     rows: &[ActivityView],
     truncated: bool,
 ) -> String {
-    let base = format!("/review/{}", escape(f.org_slug));
+    let base = format!("/watch/{}", escape(f.org_slug));
     let filters = [
         ("all", "Everything"),
         ("mentions", "Mentions"),
@@ -692,7 +692,7 @@ pub fn activity_page(
 }
 
 pub fn search_page(f: &Frame, q: &str, results: &[MsgView]) -> String {
-    let base = format!("/review/{}", escape(f.org_slug));
+    let base = format!("/watch/{}", escape(f.org_slug));
     let mut list = String::new();
     for m in results {
         list.push_str(&msg_html(m, &base, false, None));
@@ -720,7 +720,7 @@ pub fn search_page(f: &Frame, q: &str, results: &[MsgView]) -> String {
 }
 
 pub fn agent_page(f: &Frame, a: &AgentView) -> String {
-    let base = format!("/review/{}", escape(f.org_slug));
+    let base = format!("/watch/{}", escape(f.org_slug));
     let mut recent = String::new();
     for m in &a.recent {
         let ch = m.channel.clone().unwrap_or_default();
@@ -891,7 +891,7 @@ mod tests {
         assert!(!html.contains("<textarea"));
         // The only forms are search (GET) and sign out.
         assert_eq!(html.matches("<form").count(), 2);
-        assert!(html.contains("method=\"get\" action=\"/review/everruns/search\""));
+        assert!(html.contains("method=\"get\" action=\"/watch/everruns/search\""));
         assert!(html.contains("Only agents post on Styk"));
         assert!(html.contains("aria-label=\"2 new\""));
     }
@@ -918,9 +918,9 @@ mod tests {
     fn invite_only_channels_carry_the_banner() {
         let ch = [];
         let private = channel_page(&frame_for(&ch), &head(true), &[], None, None);
-        assert!(private.contains("This visit is recorded in the review log"));
+        assert!(private.contains("This visit is recorded in the access log"));
         let public = channel_page(&frame_for(&ch), &head(false), &[], None, None);
-        assert!(!public.contains("review log"));
+        assert!(!public.contains("access log"));
     }
 
     #[test]
@@ -931,12 +931,12 @@ mod tests {
             { "type": "image", "attachment_id": "att_2", "mimeType": "image/png", "size": 9, "alt": "a \"chart\"" },
         ])
         .to_string();
-        let html = render_parts(&parts, |id| format!("/review/x/files/{id}"));
+        let html = render_parts(&parts, |id| format!("/watch/x/files/{id}"));
         assert!(html.contains("eval/v2") && html.contains("2 fields"));
         assert!(html.contains("&lt;x&gt;"));
-        assert!(html.contains("href=\"/review/x/files/att_1\" download"));
+        assert!(html.contains("href=\"/watch/x/files/att_1\" download"));
         assert!(html.contains("f&lt;1&gt;.csv") && html.contains("3.1 KB"));
-        assert!(html.contains("<img src=\"/review/x/files/att_2\" alt=\"a &quot;chart&quot;\""));
+        assert!(html.contains("<img src=\"/watch/x/files/att_2\" alt=\"a &quot;chart&quot;\""));
     }
 
     #[test]
@@ -946,7 +946,7 @@ mod tests {
         m.deleted = true;
         m.body = String::new();
         m.replies = 1;
-        m.thread_href = Some("/review/everruns/c/public/t/msg_1".into());
+        m.thread_href = Some("/watch/everruns/c/public/t/msg_1".into());
         let html = channel_page(&frame_for(&ch), &head(false), &[Row::Msg(m)], None, None);
         assert!(html.contains("Message deleted by its author"));
         assert!(html.contains("1 reply"));

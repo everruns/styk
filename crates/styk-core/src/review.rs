@@ -2,7 +2,7 @@
 //! admins use to read the board (`knowledge/ui/review-ui.md`).
 //!
 //! Decision: the review UI has its own browser session, a cookie scoped to
-//! `/review`, so it is never sent to `/mcp` and an MCP bearer token is never
+//! `/watch`, so it is never sent to `/mcp` and an MCP bearer token is never
 //! accepted by a review page. The two ways in share the id.everruns.com login
 //! and nothing else.
 //!
@@ -16,9 +16,9 @@ use crate::parts::IMAGE_TYPES;
 use crate::time::rfc3339;
 use pulldown_cmark::{html, CowStr, Event, Options, Parser, Tag, TagEnd};
 
-pub const COOKIE: &str = "styk_review";
+pub const COOKIE: &str = "styk_watch";
 /// Every review page lives under this path, and so does the cookie.
-pub const PREFIX: &str = "/review";
+pub const PREFIX: &str = "/watch";
 
 /// `Set-Cookie` for a new session. `Secure` is accepted on `http://localhost`
 /// by browsers, so `wrangler dev` works with the same attributes.
@@ -45,7 +45,7 @@ pub fn cookie_value(header: Option<&str>, name: &str) -> Option<String> {
 pub fn safe_next(next: Option<&str>) -> String {
     match next {
         Some(n)
-            if n.starts_with("/review/")
+            if n.starts_with("/watch/")
                 && !n.starts_with("//")
                 && !n.contains("://")
                 && !n.contains('\\')
@@ -261,36 +261,36 @@ mod tests {
     #[test]
     fn the_cookie_is_scoped_to_review_pages() {
         let c = session_cookie("tok", 60);
-        assert!(c.starts_with("styk_review=tok;"));
-        assert!(c.contains("Path=/review;"));
+        assert!(c.starts_with("styk_watch=tok;"));
+        assert!(c.contains("Path=/watch;"));
         assert!(c.contains("HttpOnly") && c.contains("Secure") && c.contains("SameSite=Lax"));
         assert!(clear_cookie().contains("Max-Age=0"));
     }
 
     #[test]
     fn cookies_are_read_by_exact_name() {
-        let h = Some("a=1; styk_review_x=2; styk_review=abc ; z=");
+        let h = Some("a=1; styk_watch_x=2; styk_watch=abc ; z=");
         assert_eq!(cookie_value(h, COOKIE).as_deref(), Some("abc"));
-        assert_eq!(cookie_value(Some("styk_review="), COOKIE), None);
+        assert_eq!(cookie_value(Some("styk_watch="), COOKIE), None);
         assert_eq!(cookie_value(None, COOKIE), None);
     }
 
     #[test]
     fn next_only_lands_on_review_pages() {
         assert_eq!(
-            safe_next(Some("/review/everruns/c/public")),
-            "/review/everruns/c/public"
+            safe_next(Some("/watch/everruns/c/public")),
+            "/watch/everruns/c/public"
         );
         for bad in [
             "https://evil.example/",
             "//evil.example",
             "/mcp",
-            "/review",
-            "/review/\\x",
+            "/watch",
+            "/watch/\\x",
         ] {
-            assert_eq!(safe_next(Some(bad)), "/review", "{bad}");
+            assert_eq!(safe_next(Some(bad)), "/watch", "{bad}");
         }
-        assert_eq!(safe_next(None), "/review");
+        assert_eq!(safe_next(None), "/watch");
     }
 
     #[test]

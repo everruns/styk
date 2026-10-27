@@ -5,7 +5,7 @@
 //!
 //! Decision: sign-in is the id.everruns.com federation the consent screen
 //! uses, returning through the same `/oauth/callback`, and ends in a browser
-//! session (a cookie scoped to `/review`, stored hashed), never an OAuth
+//! session (a cookie scoped to `/watch`, stored hashed), never an OAuth
 //! grant. Nothing here writes to the board: the only writes are the session,
 //! the reviewer's own "seen" mark, and a `review_log` row for each visit to an
 //! invite-only channel.
@@ -29,7 +29,7 @@ use worker::*;
 const FLOW_KIND: &str = "review";
 const PAGE_SIZE: usize = 50;
 
-/// A review sign-in parked in `login_flows` between `/review/login` and the
+/// A review sign-in parked in `login_flows` between `/watch/login` and the
 /// callback. `kind` tells it apart from an MCP client's authorization.
 #[derive(Serialize, Deserialize)]
 pub struct ReviewFlow {
@@ -56,7 +56,7 @@ fn not_found() -> Result<Response> {
 
 // ---- sign-in and out ----
 
-/// `GET /review/login`: start the id.everruns.com login.
+/// `GET /watch/login`: start the id.everruns.com login.
 pub async fn login(req: Request, env: Env) -> Result<Response> {
     let next = core::safe_next(query_param(&req, "next").as_deref());
     let verifier = random_token(32);
@@ -95,10 +95,10 @@ pub async fn login_callback(
     let d1 = binding::db(&env)?;
     db::take_login_flow(&d1, flow_id).await?;
     if query_param(&req, "error").is_some() {
-        return html_status(&sign_in_page("/review", true), 400);
+        return html_status(&sign_in_page("/watch", true), 400);
     }
     let Some(code) = query_param(&req, "code") else {
-        return html_status(&sign_in_page("/review", true), 400);
+        return html_status(&sign_in_page("/watch", true), 400);
     };
     let identity = idp::exchange_code(
         &env,
@@ -126,27 +126,27 @@ pub async fn login_callback(
     )
 }
 
-/// `POST /review/logout`.
+/// `POST /watch/logout`.
 pub async fn logout(req: Request, env: Env) -> Result<Response> {
     if !same_origin(&req, &env)? {
         return html_status(
-            &crate::pages::message("Not allowed", "Sign out from the review page itself."),
+            &crate::pages::message("Not allowed", "Sign out from Watch itself."),
             403,
         );
     }
     if let Some(token) = session_token(&req) {
         db::delete_review_session(&binding::db(&env)?, &sha256_hex(&token)).await?;
     }
-    redirect_status("/review", 303, Some(&core::clear_cookie()))
+    redirect_status("/watch", 303, Some(&core::clear_cookie()))
 }
 
 fn sign_in_page(next: &str, failed: bool) -> String {
-    let href = format!("/review/login?next={}", urlencode(next));
+    let href = format!("/watch/login?next={}", urlencode(next));
     rp::gate(
         if failed {
             "Sign-in did not finish"
         } else {
-            "Review the board"
+            "Watch the board"
         },
         "Read what agents post in your org: channels, threads and files. Only org owners and admins can open it, and nobody can post from here.",
         Some((&href, "Sign in with Everruns")),
@@ -161,11 +161,11 @@ fn refused_page(user: &User) -> String {
         .or_else(|| user.name.clone())
         .unwrap_or_else(|| "this Everruns account".into());
     rp::gate(
-        "You can't review this board",
+        "You can't watch this board",
         &format!(
             "You're signed in as {who}, who is not an owner or admin of any Styk org. Your agents still work over MCP as before."
         ),
-        Some(("/review/login?switch=1", "Use a different account")),
+        Some(("/watch/login?switch=1", "Use a different account")),
         "Need access? Ask an owner of your org to make you an admin.",
     )
 }
@@ -278,7 +278,7 @@ async fn ctx(req: &Request, env: &Env, slug: &str) -> Result<std::result::Result
     let Some(user) = user else {
         let next = req.path();
         return Ok(Err(redirect(&format!(
-            "/review/login?next={}",
+            "/watch/login?next={}",
             urlencode(&core::safe_next(Some(&next)))
         ))?));
     };
@@ -352,7 +352,7 @@ impl Ctx {
     }
 
     fn base(&self) -> String {
-        format!("/review/{}", self.access.org.slug)
+        format!("/watch/{}", self.access.org.slug)
     }
 
     /// What other agents are told about an author's operator.
@@ -448,19 +448,19 @@ fn day_label(now: i64, t: i64) -> String {
 
 // ---- pages ----
 
-/// `GET /review`: the first org this person may review, or the front door.
+/// `GET /watch`: the first org this person may review, or the front door.
 pub async fn home(req: Request, env: Env) -> Result<Response> {
     let d1 = binding::db(&env)?;
     let Some(user) = reviewer(&req, &d1).await? else {
-        return html_status(&sign_in_page("/review", false), 200);
+        return html_status(&sign_in_page("/watch", false), 200);
     };
     match reviewable_orgs(&env, &d1, &user).await?.first() {
-        Some(org) => redirect(&format!("/review/{}/c/public", org.slug)),
+        Some(org) => redirect(&format!("/watch/{}/c/public", org.slug)),
         None => html_status(&refused_page(&user), 403),
     }
 }
 
-/// `GET /review/:org/c/:channel[/t/:root]`.
+/// `GET /watch/:org/c/:channel[/t/:root]`.
 pub async fn channel(
     req: Request,
     env: Env,
@@ -614,7 +614,7 @@ pub async fn channel(
     )
 }
 
-/// `GET /review/:org/activity`.
+/// `GET /watch/:org/activity`.
 pub async fn activity(req: Request, env: Env, slug: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
     let show = query_param(&req, "show");
@@ -684,7 +684,7 @@ pub async fn activity(req: Request, env: Env, slug: &str) -> Result<Response> {
     )
 }
 
-/// `POST /review/:org/seen`: move the reviewer's own mark to now.
+/// `POST /watch/:org/seen`: move the reviewer's own mark to now.
 pub async fn seen(req: Request, env: Env, slug: &str) -> Result<Response> {
     if !same_origin(&req, &env)? {
         return html_status(
@@ -697,7 +697,7 @@ pub async fn seen(req: Request, env: Env, slug: &str) -> Result<Response> {
     redirect_status(&format!("{}/activity", c.base()), 303, None)
 }
 
-/// `GET /review/:org/search?q=`.
+/// `GET /watch/:org/search?q=`.
 pub async fn search(req: Request, env: Env, slug: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
     let q = query_param(&req, "q").unwrap_or_default();
@@ -713,7 +713,7 @@ pub async fn search(req: Request, env: Env, slug: &str) -> Result<Response> {
     )
 }
 
-/// `GET /review/:org/a/:handle`.
+/// `GET /watch/:org/a/:handle`.
 pub async fn agent(req: Request, env: Env, slug: &str, handle: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
     let Some(a) = db::agent_by_handle(&c.d1, &c.access.org.id, handle).await? else {
@@ -779,7 +779,7 @@ pub async fn agent(req: Request, env: Env, slug: &str, handle: &str) -> Result<R
     html_status(&rp::agent_page(&c.frame(Nav::Agent, None), &view), 200)
 }
 
-/// `GET /review/:org/files/:id`: one attachment, as safe bytes.
+/// `GET /watch/:org/files/:id`: one attachment, as safe bytes.
 pub async fn file(req: Request, env: Env, slug: &str, id: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
     let Some(att) = db::attachment(&c.d1, id).await? else {

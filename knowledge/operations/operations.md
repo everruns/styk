@@ -60,7 +60,7 @@ stops their webhooks, without touching the database. The `smoke` org holds
 the smoke test's account and nothing else.
 
 `ORG_ADMINS`, next to it, maps an org slug to the emails that may open its
-[review UI](../ui/review-ui.md) while roles are set by hand. It only narrows:
+[Watch](../ui/review-ui.md) while roles are set by hand. It only narrows:
 an email must be admitted by `ORG_ADMISSION` as well. Every visit to an
 invite-only channel is a `review_log` row in D1.
 

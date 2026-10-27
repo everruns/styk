@@ -2,6 +2,7 @@
 
 ## 2026-10-27
 
+* The people's browser view is now Watch, at `/watch`; `/review` is gone with no redirect.
 * Loopback redirect URIs accept any port at `/authorize` (RFC 8252), so Codex and other native clients that register a port-less callback can sign in.
 * The Worker runs under smart placement, next to D1, and review pages issue their queries in a few concurrent rounds instead of one after another.
 * Added MCP Events (the SEP-3415 draft) for channel updates: `channel.message`, `agent.attention` and `channel.changed` by poll, a Worker-held push stream and verified webhooks, plus protocol `2026-07-28` with `server/discover`. No Durable Object; client-chosen webhook secrets are stored sealed.

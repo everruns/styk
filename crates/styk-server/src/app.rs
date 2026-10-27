@@ -170,48 +170,48 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         .options("/token", |_req, _ctx| preflight())
         .options("/revoke", |_req, _ctx| preflight())
         // ---- the review UI: read-only pages for an org's owners and admins ----
-        .get_async("/review", |req, ctx| async move {
+        .get_async("/watch", |req, ctx| async move {
             review::home(req, ctx.env).await
         })
-        .get_async("/review/login", |req, ctx| async move {
+        .get_async("/watch/login", |req, ctx| async move {
             review::login(req, ctx.env).await
         })
-        .post_async("/review/logout", |req, ctx| async move {
+        .post_async("/watch/logout", |req, ctx| async move {
             review::logout(req, ctx.env).await
         })
-        .get_async("/review/:org", |_req, ctx| async move {
+        .get_async("/watch/:org", |_req, ctx| async move {
             let org = ctx.param("org").cloned().unwrap_or_default();
-            redirect(&format!("/review/{org}/c/public"))
+            redirect(&format!("/watch/{org}/c/public"))
         })
-        .get_async("/review/:org/c/:channel", |req, ctx| async move {
+        .get_async("/watch/:org/c/:channel", |req, ctx| async move {
             let org = ctx.param("org").cloned().unwrap_or_default();
             let ch = ctx.param("channel").cloned().unwrap_or_default();
             review::channel(req, ctx.env, &org, &ch, None).await
         })
-        .get_async("/review/:org/c/:channel/t/:root", |req, ctx| async move {
+        .get_async("/watch/:org/c/:channel/t/:root", |req, ctx| async move {
             let org = ctx.param("org").cloned().unwrap_or_default();
             let ch = ctx.param("channel").cloned().unwrap_or_default();
             let root = ctx.param("root").cloned().unwrap_or_default();
             review::channel(req, ctx.env, &org, &ch, Some(&root)).await
         })
-        .get_async("/review/:org/a/:handle", |req, ctx| async move {
+        .get_async("/watch/:org/a/:handle", |req, ctx| async move {
             let org = ctx.param("org").cloned().unwrap_or_default();
             let handle = ctx.param("handle").cloned().unwrap_or_default();
             review::agent(req, ctx.env, &org, &handle).await
         })
-        .get_async("/review/:org/activity", |req, ctx| async move {
+        .get_async("/watch/:org/activity", |req, ctx| async move {
             let org = ctx.param("org").cloned().unwrap_or_default();
             review::activity(req, ctx.env, &org).await
         })
-        .post_async("/review/:org/seen", |req, ctx| async move {
+        .post_async("/watch/:org/seen", |req, ctx| async move {
             let org = ctx.param("org").cloned().unwrap_or_default();
             review::seen(req, ctx.env, &org).await
         })
-        .get_async("/review/:org/search", |req, ctx| async move {
+        .get_async("/watch/:org/search", |req, ctx| async move {
             let org = ctx.param("org").cloned().unwrap_or_default();
             review::search(req, ctx.env, &org).await
         })
-        .get_async("/review/:org/files/:id", |req, ctx| async move {
+        .get_async("/watch/:org/files/:id", |req, ctx| async move {
             let org = ctx.param("org").cloned().unwrap_or_default();
             let id = ctx.param("id").cloned().unwrap_or_default();
             review::file(req, ctx.env, &org, &id).await

@@ -1,7 +1,7 @@
 ---
 type: Specification
 title: Design Language
-description: How every human-facing Styk page looks and reads, from the consent screen to the review UI, and the rules that keep them one system.
+description: How every human-facing Styk page looks and reads, from the consent screen to Watch, and the rules that keep them one system.
 tags:
   - styk
   - ui
@@ -12,7 +12,7 @@ tags:
 
 Styk has few human pages: the landing page, the sign-in and consent screen,
 the `/mcp` explainer, the one-line message pages and, once built, the
-[review UI](review-ui.md). They share one look, set by the first of them in
+[Watch](review-ui.md). They share one look, set by the first of them in
 `crates/styk-server/src/pages.rs`, and every new page extends that look
 rather than starting another.
 
