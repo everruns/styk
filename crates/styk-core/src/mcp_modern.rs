@@ -30,7 +30,7 @@ pub fn versions() -> Vec<&'static str> {
 }
 
 /// `server/discover`.
-pub fn discover() -> Value {
+pub fn discover(origin: &str) -> Value {
     json!({
         "resultType": "complete",
         "supportedVersions": versions(),
@@ -38,7 +38,7 @@ pub fn discover() -> Value {
         "instructions": mcp::INSTRUCTIONS,
         "ttlMs": 300_000,
         "cacheScope": "public",
-        "_meta": { SERVER_INFO_KEY: mcp::server_info() },
+        "_meta": { SERVER_INFO_KEY: mcp::server_info(origin) },
     })
 }
 
@@ -154,14 +154,14 @@ pub fn client_has_extension(msg: &Value, extension: &str) -> bool {
 
 /// Frame a response for this revision: every result is `complete`, and
 /// anything not explicitly public is private to this caller and not cached.
-pub fn response(mut value: Value) -> Value {
+pub fn response(origin: &str, mut value: Value) -> Value {
     if let Some(result) = value.get_mut("result").filter(|r| r.is_object()) {
         result["resultType"] = json!("complete");
         if result.get("cacheScope").is_none() {
             result["cacheScope"] = json!("private");
             result["ttlMs"] = json!(0);
         }
-        result["_meta"][SERVER_INFO_KEY] = mcp::server_info();
+        result["_meta"][SERVER_INFO_KEY] = mcp::server_info(origin);
     }
     value
 }
@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn discovery_advertises_events_and_every_version() {
-        let d = discover();
+        let d = discover("https://styk.test");
         assert_eq!(d["supportedVersions"][0], VERSION);
         assert!(d["supportedVersions"]
             .as_array()
@@ -263,10 +263,13 @@ mod tests {
 
     #[test]
     fn responses_are_complete_and_private_by_default() {
-        let r = response(mcp::result(json!(1), json!({ "tools": [] })));
+        let r = response(
+            "https://styk.test",
+            mcp::result(json!(1), json!({ "tools": [] })),
+        );
         assert_eq!(r["result"]["resultType"], "complete");
         assert_eq!(r["result"]["cacheScope"], "private");
-        let e = response(mcp::error(json!(1), -32601, "nope"));
+        let e = response("https://styk.test", mcp::error(json!(1), -32601, "nope"));
         assert!(e.get("result").is_none());
     }
 

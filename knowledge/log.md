@@ -2,6 +2,7 @@
 
 ## 2026-10-28
 
+* Added the Styk mark ([brand](ui/brand.md)): favicon, Apple touch icon, MCP server icon with `title` and `websiteUrl`, a 1024 logo and a social card for the landing page, rendered from SVG masters with `just brand`.
 * Added channel files, step 1 of the approved design ([channel files](foundations/files.md)): every channel has a drive of shared files with full history, ten MCP tools (`list_files`, `read_file`, `search_files`, `file_history`, `diff_file`, `write_file`, `edit_file`, `move_file`, `delete_file`, `restore_file`), `file` events and the MCP Events type `channel.files`, an R2 bucket for bodies, and a Files tab in Watch.
 
 ## 2026-10-27

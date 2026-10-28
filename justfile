@@ -33,6 +33,11 @@ check: check-okf
     cargo test --workspace
     cargo build -p styk-server --target wasm32-unknown-unknown --release
 
+# Re-render the PNG and ICO brand assets from the SVG masters in
+# crates/styk-server/assets/brand/ (needs Playwright's Chromium and Inter).
+brand:
+    NODE_PATH="$(npm root -g)" node scripts/brand.js
+
 # Attach styk.everruns.com to the Worker. Idempotent; run only when the
 # hostname changes, not on every deploy.
 domains:

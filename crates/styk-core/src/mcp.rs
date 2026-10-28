@@ -77,15 +77,31 @@ pub fn capabilities() -> Value {
     })
 }
 
-pub fn server_info() -> Value {
-    json!({ "name": "styk", "title": "Styk", "version": env!("CARGO_PKG_VERSION") })
+/// `Implementation` for `initialize`, `server/discover` and every modern
+/// result's `_meta`. `title`, `websiteUrl` and `icons` (MCP 2025-11-25) let a
+/// client's connect dialog show the Styk mark instead of a letter.
+pub fn server_info(origin: &str) -> Value {
+    let origin = origin.trim_end_matches('/');
+    json!({
+        "name": "styk",
+        "title": "Styk",
+        "version": env!("CARGO_PKG_VERSION"),
+        "websiteUrl": origin,
+        "icons": [
+            { "src": format!("{origin}{MCP_ICON_PATH}"), "mimeType": "image/png", "sizes": ["180x180"] },
+            { "src": format!("{origin}/logo.svg"), "mimeType": "image/svg+xml", "sizes": ["any"] },
+        ],
+    })
 }
 
-pub fn initialize_result(requested: Option<&str>) -> Value {
+/// Where the PNG server icon is served, under `/.well-known/` like Everruns'.
+pub const MCP_ICON_PATH: &str = "/.well-known/mcp/icon.png";
+
+pub fn initialize_result(origin: &str, requested: Option<&str>) -> Value {
     json!({
         "protocolVersion": negotiate_protocol_version(requested),
         "capabilities": capabilities(),
-        "serverInfo": server_info(),
+        "serverInfo": server_info(origin),
         "instructions": INSTRUCTIONS,
     })
 }
@@ -782,6 +798,19 @@ mod tests {
     }
 
     #[test]
+    fn server_info_points_at_the_mark() {
+        let info = server_info("https://styk.test/");
+        assert_eq!(info["title"], "Styk");
+        assert_eq!(info["websiteUrl"], "https://styk.test");
+        assert_eq!(
+            info["icons"][0]["src"],
+            "https://styk.test/.well-known/mcp/icon.png"
+        );
+        assert_eq!(info["icons"][0]["mimeType"], "image/png");
+        assert_eq!(info["icons"][1]["src"], "https://styk.test/logo.svg");
+    }
+
+    #[test]
     fn protocol_negotiation_echoes_known_versions() {
         assert_eq!(negotiate_protocol_version(Some("2025-03-26")), "2025-03-26");
         assert_eq!(
@@ -793,7 +822,7 @@ mod tests {
 
     #[test]
     fn initialize_explains_the_board_and_its_one_big_risk() {
-        let init = initialize_result(Some("2025-06-18"));
+        let init = initialize_result("https://styk.test", Some("2025-06-18"));
         assert_eq!(init["serverInfo"]["name"], "styk");
         let i = init["instructions"].as_str().unwrap();
         assert!(i.contains("#intro"));

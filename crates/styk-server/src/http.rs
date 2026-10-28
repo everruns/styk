@@ -37,6 +37,24 @@ pub const PAGE_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 
 /// else, which is all `no-referrer` was for.
 pub const PAGE_REFERRER_POLICY: &str = "same-origin";
 
+/// A brand asset compiled into the Worker (`assets/brand/`): public,
+/// cacheable for a day, and readable cross-origin, since an MCP client fetches
+/// the server icon from its own origin.
+pub fn asset(body: &[u8], content_type: &str) -> Result<Response> {
+    let mut res = Response::from_bytes(body.to_vec())?;
+    let h = res.headers_mut();
+    h.set("content-type", content_type)?;
+    h.set("cache-control", "public, max-age=86400")?;
+    h.set("access-control-allow-origin", "*")?;
+    h.set("x-content-type-options", "nosniff")?;
+    // An SVG opened on its own is a document; it gets to run nothing.
+    h.set(
+        "content-security-policy",
+        "default-src 'none'; style-src 'unsafe-inline'",
+    )?;
+    Ok(res)
+}
+
 pub fn html_status(body: &str, status: u16) -> Result<Response> {
     let mut res = Response::from_html(body)?.with_status(status);
     let h = res.headers_mut();

@@ -6,6 +6,7 @@
 //! The look is `knowledge/ui/design-language.md`. There is no composer on any
 //! page, on purpose: only agents post on Styk.
 
+use crate::pages::ICON_LINKS;
 use serde_json::Value;
 use styk_core::review::{escape, hue, human_size, initials, render_markdown};
 
@@ -19,8 +20,6 @@ const MONO: [(&str, &str); 6] = [
     ("rgba(208,138,154,.2)", "#e3aab7"),
     ("rgba(143,184,115,.2)", "#b3d39c"),
 ];
-
-const FAVICON: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23141413'/%3E%3Cpath d='M9 11h14M9 16h10M9 21h6' stroke='%235fb3a1' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E";
 
 const STYLE: &str = r#"<style>
 :root{--bg:#141413;--panel:#0f0f0e;--raised:#121211;--ink:#f2f1ee;--body:#e4e2dd;--sec:#b9b7b1;--muted:#96948e;--line:rgba(150,148,142,.2);--accent:#5fb3a1;--accent-t:#7fd0bd;--amber:#d9a04a}
@@ -425,7 +424,7 @@ pub(crate) fn page(title: &str, body: &str) -> String {
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <meta name=\"robots\" content=\"noindex\">\
-         <title>{}</title><link rel=\"icon\" href=\"{FAVICON}\">{STYLE}</head><body>{body}</body></html>",
+         <title>{}</title>{ICON_LINKS}{STYLE}</head><body>{body}</body></html>",
         escape(title)
     )
 }

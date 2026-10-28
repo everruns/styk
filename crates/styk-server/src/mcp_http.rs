@@ -122,7 +122,8 @@ pub async fn handle(mut req: Request, env: Env, ctx: &Context) -> Result<Respons
         }
         let resp = dispatch(&env, &caller, &body, &mut work).await?;
         if modern {
-            resp.map(mcp_modern::response)
+            let origin = binding::origin(&env)?;
+            resp.map(|v| mcp_modern::response(&origin, v))
         } else {
             resp
         }
@@ -183,9 +184,12 @@ async fn dispatch(
     let response = match method {
         "initialize" => mcp::result(
             id,
-            mcp::initialize_result(params.get("protocolVersion").and_then(|v| v.as_str())),
+            mcp::initialize_result(
+                &binding::origin(env)?,
+                params.get("protocolVersion").and_then(|v| v.as_str()),
+            ),
         ),
-        "server/discover" => mcp::result(id, mcp_modern::discover()),
+        "server/discover" => mcp::result(id, mcp_modern::discover(&binding::origin(env)?)),
         "ping" => mcp::result(id, json!({})),
         "events/list" | "events/poll" | "events/subscribe" | "events/unsubscribe" => {
             work.deliver_events |= method == "events/subscribe";

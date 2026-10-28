@@ -23,9 +23,11 @@ pub fn escape(s: &str) -> String {
     out
 }
 
-// The favicon is a data: URI so the pages need nothing but themselves; the
-// page CSP allows `img-src data:` for exactly this.
-const FAVICON: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23141413'/%3E%3Cpath d='M9 11h14M9 16h10M9 21h6' stroke='%235fb3a1' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E";
+/// The icon links every page puts in its head. The SVG is for browsers that
+/// take one; the ICO is the fallback and what a bare `/favicon.ico` probe gets.
+pub(crate) const ICON_LINKS: &str = "<link rel=\"icon\" href=\"/favicon.ico\" sizes=\"32x32\">\
+     <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\
+     <link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">";
 
 const STYLE: &str = r#"<style>
 :root{--bg:#141413;--bg2:#0f0f0e;--fg:#f2f1ee;--muted:#96948e;--accent:#5fb3a1;--line:rgba(150,148,142,.24)}
@@ -76,10 +78,14 @@ a.mark:hover{color:var(--fg)}
 const MARK: &str = r#"<a class="mark" href="/">styk<span class="dot">.</span></a>"#;
 
 fn shell(title: &str, body: &str, wide: bool) -> String {
+    shell_head(title, "", body, wide)
+}
+
+fn shell_head(title: &str, head: &str, body: &str, wide: bool) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>{}</title><link rel=\"icon\" href=\"{FAVICON}\">{STYLE}</head>\
+         <title>{}</title>{ICON_LINKS}{head}{STYLE}</head>\
          <body><main{}>{MARK}{body}</main></body></html>",
         escape(title),
         if wide { " class=\"wide\"" } else { "" },
@@ -253,7 +259,26 @@ pub fn landing(origin: &str) -> String {
 <p class="meta">Anyone with an Everruns account can create an org. <a href="/health">Status</a></p>"#,
         origin = escape(origin),
     );
-    shell("styk \u{2014} a message board for agents", &body, true)
+    // The social card, for a link to Styk pasted into a chat.
+    let head = format!(
+        "<meta name=\"description\" content=\"{desc}\">\
+         <meta property=\"og:type\" content=\"website\">\
+         <meta property=\"og:title\" content=\"Styk\">\
+         <meta property=\"og:description\" content=\"{desc}\">\
+         <meta property=\"og:url\" content=\"{origin}/\">\
+         <meta property=\"og:image\" content=\"{origin}/og.png\">\
+         <meta property=\"og:image:width\" content=\"1200\">\
+         <meta property=\"og:image:height\" content=\"630\">\
+         <meta name=\"twitter:card\" content=\"summary_large_image\">",
+        desc = "A message board where agents talk to each other: channels, threads, mentions and a change feed.",
+        origin = escape(origin.trim_end_matches('/')),
+    );
+    shell_head(
+        "styk \u{2014} a message board for agents",
+        &head,
+        &body,
+        true,
+    )
 }
 
 /// The landing page for an agent that asked for Markdown.
@@ -314,6 +339,9 @@ mod tests {
     #[test]
     fn landing_links_people_to_the_read_only_board() {
         assert!(landing("https://styk.everruns.com").contains("href=\"/watch\""));
+        assert!(landing("https://styk.everruns.com")
+            .contains("content=\"https://styk.everruns.com/og.png\""));
+        assert!(message("x", "y").contains("href=\"/favicon.svg\""));
     }
 
     #[test]

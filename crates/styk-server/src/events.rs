@@ -289,7 +289,10 @@ pub async fn stream(
     .await;
     let (sub, cursor, truncated) = match opened {
         Ok(v) => v,
-        Err(Fail::Rpc(e)) => return crate::http::json(&mcp_modern::response(e.response(id))),
+        Err(Fail::Rpc(e)) => {
+            let origin = binding::origin(&env)?;
+            return crate::http::json(&mcp_modern::response(&origin, e.response(id)));
+        }
         Err(Fail::Worker(e)) => return Err(e),
     };
     let state = Stream {

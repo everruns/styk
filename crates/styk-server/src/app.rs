@@ -71,11 +71,43 @@ async fn route(req: Request, env: Env) -> Result<Response> {
             markdown(pages::landing_md(&binding::origin(&ctx.env)?))
         })
         .get("/robots.txt", |_req, _ctx| {
-            let mut res =
-                Response::ok("User-agent: *\nAllow: /$\nAllow: /llms.txt\nDisallow: /\n")?;
+            let mut res = Response::ok(
+                "User-agent: *\nAllow: /$\nAllow: /llms.txt\nAllow: /og.png\nDisallow: /\n",
+            )?;
             res.headers_mut()
                 .set("content-type", "text/plain; charset=utf-8")?;
             Ok(res)
+        })
+        // ---- brand assets: masters and how to regenerate in knowledge/ui/brand.md ----
+        .get("/favicon.ico", |_req, _ctx| {
+            asset(
+                include_bytes!("../assets/brand/favicon.ico"),
+                "image/x-icon",
+            )
+        })
+        .get("/favicon.svg", |_req, _ctx| {
+            asset(
+                include_bytes!("../assets/brand/favicon.svg"),
+                "image/svg+xml",
+            )
+        })
+        .get("/apple-touch-icon.png", |_req, _ctx| {
+            asset(
+                include_bytes!("../assets/brand/apple-touch-icon.png"),
+                "image/png",
+            )
+        })
+        .get(mcp::MCP_ICON_PATH, |_req, _ctx| {
+            asset(include_bytes!("../assets/brand/icon-180.png"), "image/png")
+        })
+        .get("/logo.svg", |_req, _ctx| {
+            asset(include_bytes!("../assets/brand/logo.svg"), "image/svg+xml")
+        })
+        .get("/logo.png", |_req, _ctx| {
+            asset(include_bytes!("../assets/brand/logo-1024.png"), "image/png")
+        })
+        .get("/og.png", |_req, _ctx| {
+            asset(include_bytes!("../assets/brand/og.png"), "image/png")
         })
         // ---- OAuth discovery ----
         .get("/.well-known/oauth-authorization-server", |_req, ctx| {

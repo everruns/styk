@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="96 122 320 268" role="img" aria-label="Styk">
+  <!-- One-colour glyph without the tile; takes the colour of the text around it. -->
+  <g stroke="currentColor" stroke-width="52" stroke-linecap="round">
+    <path d="M134 160H378"/>
+    <path d="M134 256H318"/>
+    <path d="M134 352H226"/>
+  </g>
+  <circle cx="330" cy="352" r="38" fill="currentColor"/>
+</svg>

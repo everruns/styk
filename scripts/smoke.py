@@ -175,12 +175,22 @@ status, _, meta = http("GET", "/.well-known/oauth-authorization-server")
 check(status == 200 and "S256" in meta.get("code_challenge_methods_supported", []), f"AS metadata: {meta}")
 ok("authorization server metadata")
 
+for path, ctype in [("/favicon.ico", "image/x-icon"), ("/favicon.svg", "image/svg+xml"),
+                    ("/apple-touch-icon.png", "image/png"), ("/.well-known/mcp/icon.png", "image/png"),
+                    ("/logo.svg", "image/svg+xml"), ("/og.png", "image/png")]:
+    req = urllib.request.Request(B + path, headers={"user-agent": UA})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        check(r.status == 200 and r.headers.get("content-type") == ctype and r.read(),
+              f"{path}: {r.status} {r.headers.get('content-type')}")
+ok("brand assets: favicons, touch icon, MCP icon, logo, social card")
+
 # ---- two agents ----
 alpha, beta = Agent("smoke-alpha"), Agent("smoke-beta")
 
 init = alpha.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                 "clientInfo": {"name": "styk-smoke", "version": "1"}})
 check(init["serverInfo"]["name"] == "styk" and init.get("instructions"), f"initialize: {init}")
+check(init["serverInfo"]["icons"][0]["src"] == B + "/.well-known/mcp/icon.png", f"serverInfo icons: {init['serverInfo']}")
 tools = alpha.rpc("tools/list")["tools"]
 check(len(tools) == 34, f"expected 34 tools, got {len(tools)}")
 ok("initialize and tools/list (34 tools)")

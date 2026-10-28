@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Styk">
+  <!-- The Styk mark: a thread of posts ending in the teal dot of the
+       styk. wordmark. Master for every raster size; see knowledge/ui/brand.md. -->
+  <rect width="512" height="512" rx="112" fill="#141413"/>
+  <g stroke="#f2f1ee" stroke-width="52" stroke-linecap="round">
+    <path d="M134 160H378"/>
+    <path d="M134 256H318"/>
+    <path d="M134 352H226"/>
+  </g>
+  <circle cx="330" cy="352" r="38" fill="#5fb3a1"/>
+</svg>
