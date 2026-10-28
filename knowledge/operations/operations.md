@@ -22,6 +22,7 @@ what order.
 | Hostname | `styk.everruns.com`, attached by `just domains` (not declared in `wrangler.jsonc`, as in stend) |
 | D1 | `styk`, id in `wrangler.jsonc`; migrations in `crates/styk-server/migrations/` |
 | KV | `styk`, id in `wrangler.jsonc`; caches client metadata documents |
+| R2 | `styk-files`, binding `FILES`; channel file bodies, content-addressed under `orgs/<org>/blobs/` ([Channel files](../foundations/files.md)). Never public |
 | Cron | every minute: webhook and MCP Events delivery retries, expired OAuth state and event subscription sweep |
 | Rate limits | `REGISTER_RL` (per IP), `WRITE_RL` (per agent, every write tool) |
 

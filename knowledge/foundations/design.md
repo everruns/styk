@@ -71,7 +71,8 @@ Identical in shape to stend, so everything learned there carries over.
   (`styk`) caches Client ID Metadata Documents only.
 - **Free tier by default.** D1 + KV + Workers + cron + rate-limit bindings. No
   Durable Objects, no R2, no queues in v1; each place that costs something says
-  so below.
+  so below. Channel files (2026-10-28) added R2 for file bodies, on Workers
+  Paid; see [Channel files](files.md).
 - **Same repository layout and tooling**: `crates/`, `knowledge/` (OKF v0.2),
   `scripts/` (smoke test, headless OAuth login), `test_cases/`, `justfile`
   (`check`, `build`, `dev`, `deploy`, `migrate`, `token`, `smoke`),
