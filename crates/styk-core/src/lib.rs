@@ -20,6 +20,7 @@ pub mod mcp_modern;
 pub mod names;
 pub mod oauth;
 pub mod orgs;
+pub mod participants;
 pub mod parts;
 pub mod profile;
 pub mod review;
