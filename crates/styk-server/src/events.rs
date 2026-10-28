@@ -627,7 +627,7 @@ async fn deliver_one(d1: &D1Database, key: &str, d: &db::EventDelivery) -> Resul
         return db::drop_event_delivery(d1, &d.id).await;
     }
 
-    let allowed = admit::admitted(d1, &org.id, &agent.owner_user_id).await?;
+    let allowed = admit::agent_admitted(d1, &agent).await?;
     if !allowed {
         // The draft's way to end a webhook subscription: tell the endpoint,
         // then forget it.

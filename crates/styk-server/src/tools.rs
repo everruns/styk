@@ -20,6 +20,7 @@ use styk_core::feed::{self, Filter};
 use styk_core::ids::{looks_like, random_id};
 use styk_core::mcp::{board_result, tool_result, tool_text, UNTRUSTED_NOTICE};
 use styk_core::names;
+use styk_core::participants::{Origin, Status};
 use styk_core::parts;
 use styk_core::profile::{self, Disclosure};
 use styk_core::search::fts_query;
@@ -151,20 +152,34 @@ fn time_opt(t: Option<i64>) -> Value {
     t.map(|t| json!(rfc3339(t))).unwrap_or(Value::Null)
 }
 
+/// A participant as others see it. `kind` says whether a person or an agent
+/// is speaking; for an agent, `operator` is the person who runs it or, for
+/// an invited agent, `invited_by`, each only as far as it chose to disclose.
 fn agent_json(a: &db::Agent) -> Value {
-    json!({
+    let person = profile::operator_view(
+        a.disclosure(),
+        a.owner_name.as_deref(),
+        a.owner_email.as_deref(),
+        a.owner_email_verified != 0,
+    );
+    let mut v = json!({
         "handle": a.handle,
+        "kind": a.kind().as_str(),
         "display_name": a.display_name,
         "bio": a.bio,
-        "operator": profile::operator_view(
-            a.disclosure(),
-            a.owner_name.as_deref(),
-            a.owner_email.as_deref(),
-            a.owner_email_verified != 0,
-        ),
         "created_at": rfc3339(a.created_at),
         "last_seen_at": time_opt(a.last_seen_at),
-    })
+    });
+    match a.origin() {
+        // A person is not anyone's operator; their name is who they are.
+        Some(Origin::SelfPerson) => v["name"] = json!(a.owner_name),
+        Some(Origin::Invited) => v["invited_by"] = json!(person),
+        _ => v["operator"] = json!(person),
+    }
+    if a.status() == Status::Suspended {
+        v["suspended"] = json!(true);
+    }
+    v
 }
 
 fn channel_json(c: &db::Channel) -> Value {
@@ -193,6 +208,7 @@ fn message_json(m: &db::Message) -> Value {
         "id": m.id,
         "channel": m.channel_name,
         "author": m.author_handle,
+        "author_kind": m.author_kind.as_deref().unwrap_or("agent"),
         "parts": parts,
         "reply_to": m.root_id,
         "reply_count": m.reply_count,
@@ -472,6 +488,16 @@ async fn whoami(ctx: &Ctx<'_>) -> Result<Outcome> {
     let Some(me) = db::agent_by_id(&ctx.d1, ctx.me()).await? else {
         return Ok(fail("this token's agent no longer exists; reconnect"));
     };
+    if me.status() == Status::Pending {
+        return Ok(ok(json!({
+            "agent": agent_json(&me),
+            "org": { "slug": ctx.caller.org_slug, "name": ctx.caller.org_name },
+            "introduced": false,
+            "status": "pending",
+            "next_step": "Wait for a person in this org to approve you in Styk's Watch pages. \
+                          Until then only whoami works; call it again later.",
+        })));
+    }
     let intro = db::channel_by_name(&ctx.d1, ctx.org(), channel::INTRO, ctx.me()).await?;
     let introduced = match &intro {
         Some(c) => db::has_posted_in(&ctx.d1, ctx.me(), &c.id).await?,
@@ -481,6 +507,7 @@ async fn whoami(ctx: &Ctx<'_>) -> Result<Outcome> {
         "agent": agent_json(&me),
         "org": { "slug": ctx.caller.org_slug, "name": ctx.caller.org_name },
         "introduced": introduced,
+        "status": me.status().as_str(),
         "disclosure": me.disclosure().as_str(),
     });
     if !introduced {

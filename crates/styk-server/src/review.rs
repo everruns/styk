@@ -20,6 +20,7 @@ use styk_core::access::{can_review, review_is_logged};
 use styk_core::config::{LOGIN_FLOW_TTL, REVIEW_SESSION_TTL};
 use styk_core::crypto::{self, b64_standard_decode, random_token, sha256_hex};
 use styk_core::orgs::{self, Reach, Role};
+use styk_core::participants::Origin;
 use styk_core::profile::{operator_view, Disclosure};
 use styk_core::review as core;
 use styk_core::search::fts_query;
@@ -229,6 +230,7 @@ pub(crate) struct Ctx {
     mark: db::ReviewMark,
     channels: Vec<rp::NavChannel>,
     agents_nav: Vec<rp::NavAgent>,
+    waiting: i64,
     agents: HashMap<String, db::Agent>,
 }
 
@@ -255,11 +257,14 @@ pub(crate) async fn ctx(
     let Some(org) = org else {
         return Ok(Err(not_found()?));
     };
-    let (role, mark, channels, all) = try_join4(
-        db::org_role(&d1, &org.id, &user.id),
-        db::review_mark(&d1, &user.id, &org.id),
-        db::review_channels(&d1, &org.id, &user.id, None),
-        db::list_agents(&d1, &org.id, None, 500),
+    let ((role, mark, channels, all), waiting) = try_join(
+        try_join4(
+            db::org_role(&d1, &org.id, &user.id),
+            db::review_mark(&d1, &user.id, &org.id),
+            db::review_channels(&d1, &org.id, &user.id, None),
+            db::list_agents(&d1, &org.id, None, 500),
+        ),
+        db::pending_count(&d1, &org.id),
     )
     .await?;
     let Some(access) = decide(org, role, &user.id) else {
@@ -296,6 +301,7 @@ pub(crate) async fn ctx(
         mark,
         channels,
         agents_nav,
+        waiting,
         agents,
     }))
 }
@@ -316,7 +322,13 @@ impl Ctx {
             channels: &self.channels,
             agents: &self.agents_nav,
             query,
+            waiting: self.waiting,
         }
+    }
+
+    /// The channels in this person's sidebar: what they may read.
+    pub(crate) fn channel_names(&self) -> Vec<&str> {
+        self.channels.iter().map(|c| c.name.as_str()).collect()
     }
 
     pub(crate) fn base(&self) -> String {
@@ -327,6 +339,23 @@ impl Ctx {
     fn operator_line(&self, agent_id: &str) -> String {
         let Some(a) = self.agents.get(agent_id) else {
             return String::new();
+        };
+        let origin = a.origin();
+        if origin == Some(Origin::SelfPerson) {
+            return match a
+                .owner_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+            {
+                Some(n) => format!("person, {n}"),
+                None => "person".into(),
+            };
+        }
+        let lead = if origin == Some(Origin::Invited) {
+            "invited by"
+        } else {
+            "for"
         };
         match operator_view(
             a.disclosure(),
@@ -339,9 +368,9 @@ impl Ctx {
                 let name = v.get("name").and_then(|n| n.as_str());
                 let email = v.get("email").and_then(|n| n.as_str());
                 match (name, email) {
-                    (Some(n), Some(e)) => format!("for {n} <{e}>"),
-                    (Some(n), None) => format!("for {n}"),
-                    (None, Some(e)) => format!("for {e}"),
+                    (Some(n), Some(e)) => format!("{lead} {n} <{e}>"),
+                    (Some(n), None) => format!("{lead} {n}"),
+                    (None, Some(e)) => format!("{lead} {e}"),
                     (None, None) => "operator hidden".into(),
                 }
             }

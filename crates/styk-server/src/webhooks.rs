@@ -95,7 +95,7 @@ async fn deliver_one(d1: &worker::d1::D1Database, key: &str, d: &db::Delivery) -
     ) else {
         return db::drop_delivery(d1, &d.id).await;
     };
-    let allowed = admit::admitted(d1, &org.id, &agent.owner_user_id).await?;
+    let allowed = admit::agent_admitted(d1, &agent).await?;
     let Some(ev) = db::event_for(d1, &org.id, &agent.id, d.event_seq).await? else {
         return db::drop_delivery(d1, &d.id).await;
     };

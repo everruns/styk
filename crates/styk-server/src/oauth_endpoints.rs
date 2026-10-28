@@ -7,7 +7,7 @@
 //! only.
 
 use crate::http::*;
-use crate::{binding, db, idp, pages, review};
+use crate::{agent_join, binding, db, idp, pages, review};
 use serde::{Deserialize, Serialize};
 use styk_core::cimd;
 use styk_core::config::{
@@ -16,6 +16,7 @@ use styk_core::config::{
 use styk_core::crypto::{self, random_bytes, random_token, sha256_hex, verify_pkce};
 use styk_core::names;
 use styk_core::oauth;
+use styk_core::participants::Origin;
 use styk_core::profile::Disclosure;
 use styk_core::types::{AuthCode, OAuthClient};
 use worker::*;
@@ -336,9 +337,146 @@ pub async fn authorize(req: Request, env: Env) -> Result<Response> {
     };
     put_flow(&env, &flow_id, &flow).await?;
 
-    let challenge = crypto::s256_challenge(&idp_verifier);
+    // Who is connecting: a person (or an agent they run), who signs in with
+    // Everruns, or an invited agent, which has no account.
+    let code = agent_join::remembered_code(&req);
+    let handle = names::handle_from_client_name(&flow.client_name).unwrap_or_default();
+    html_status(
+        &pages::sign_in(&pages::SignIn {
+            flow_id: &flow_id,
+            client_name: &flow.client_name,
+            code: code.as_deref(),
+            handle: &handle,
+            invite_first: code.is_some(),
+            error: None,
+        }),
+        200,
+    )
+}
+
+// ---- GET /authorize/everruns ----
+
+/// "Sign in with Everruns": the parked flow continues at id.everruns.com.
+pub async fn authorize_everruns(req: Request, env: Env) -> Result<Response> {
+    let Some(flow_id) = query_param(&req, "flow") else {
+        return page(
+            "Nothing to authorize",
+            "Start again from your MCP client.",
+            400,
+        );
+    };
+    let Some(flow) = take_flow(&env, &flow_id, false).await? else {
+        return page(
+            "Authorization expired",
+            "Start again from your MCP client.",
+            400,
+        );
+    };
+    let challenge = crypto::s256_challenge(&flow.idp_verifier);
     let url = idp::authorization_url(&env, &flow_id, &challenge, &callback_uri(&env)?, None)?;
     redirect(&url)
+}
+
+// ---- POST /authorize/invite ----
+
+/// "Join with this invite": redeem it as a pending agent and finish the
+/// authorization for that agent. No Everruns account takes part; the grant's
+/// subject is the agent itself (`user_id` = its id), so revoking it touches
+/// only this agent.
+pub async fn authorize_invite(mut req: Request, env: Env) -> Result<Response> {
+    let origin = binding::origin(&env)?;
+    if header(&req, "origin").as_deref() != Some(origin.as_str()) {
+        return page("Blocked", "This request did not come from Styk.", 403);
+    }
+    let Ok(form) = req.form_data().await else {
+        return page("Bad request", "Malformed form submission.", 400);
+    };
+    let get = |k: &str| match form.get(k) {
+        Some(FormEntry::Field(v)) => v,
+        _ => String::new(),
+    };
+    let flow_id = get("flow");
+    let Some(flow) = take_flow(&env, &flow_id, false).await? else {
+        return page(
+            "Authorization expired",
+            "Start again from your MCP client.",
+            400,
+        );
+    };
+    let (code, handle) = (get("code"), get("handle"));
+    let d1 = binding::db(&env)?;
+    let country = agent_join::country(&req);
+    let redeemed = agent_join::redeem(
+        &d1,
+        &code,
+        &handle,
+        "oauth",
+        Some(&flow.client_name),
+        country.as_deref(),
+    )
+    .await?;
+    let agent_id = match redeemed {
+        Ok((id, _, _)) => id,
+        Err(why) => {
+            return html_status(
+                &pages::sign_in(&pages::SignIn {
+                    flow_id: &flow_id,
+                    client_name: &flow.client_name,
+                    code: Some(&code),
+                    handle: &handle,
+                    invite_first: true,
+                    error: Some(&why),
+                }),
+                400,
+            )
+        }
+    };
+    if take_flow(&env, &flow_id, true).await?.is_none() {
+        return page(
+            "Authorization expired",
+            "Start again from your MCP client.",
+            400,
+        );
+    }
+    let mut res = finish(&d1, &flow, &agent_id, &agent_id).await?;
+    res.headers_mut()
+        .append("set-cookie", &agent_join::forget_cookie())?;
+    Ok(res)
+}
+
+/// Issue the authorization code for `agent_id`, on behalf of `subject`, and
+/// send the browser back to the client with it.
+async fn finish(
+    d1: &worker::d1::D1Database,
+    flow: &Flow,
+    subject: &str,
+    agent_id: &str,
+) -> Result<Response> {
+    let code = random_token(32);
+    db::insert_code(
+        d1,
+        &sha256_hex(&code),
+        &AuthCode {
+            client_id: flow.client_id.clone(),
+            user_id: subject.to_string(),
+            agent_id: agent_id.to_string(),
+            redirect_uri: flow.redirect_uri.clone(),
+            code_challenge: flow.code_challenge.clone(),
+            scope: DEFAULT_SCOPE.to_string(),
+        },
+        &flow.resource,
+        db::now_secs() + AUTH_CODE_TTL,
+    )
+    .await?;
+    let mut url = Url::parse(&flow.redirect_uri).map_err(|e| Error::RustError(e.to_string()))?;
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("code", &code);
+        if let Some(s) = &flow.state {
+            q.append_pair("state", s);
+        }
+    }
+    redirect(url.as_str())
 }
 
 // ---- GET /oauth/callback (from id.everruns.com) ----
@@ -460,7 +598,7 @@ pub async fn switch_account(req: Request, env: Env) -> Result<Response> {
 // ---- /consent ----
 
 /// A fun handle nobody in the org has yet.
-async fn fresh_handle(d1: &worker::d1::D1Database, org_id: &str) -> Result<String> {
+pub(crate) async fn fresh_handle(d1: &worker::d1::D1Database, org_id: &str) -> Result<String> {
     for attempt in 0..8 {
         let h = names::generate_handle(&random_bytes(4), attempt >= 4);
         if !db::handle_taken(d1, org_id, &h).await? {
@@ -477,7 +615,7 @@ async fn fresh_handle(d1: &worker::d1::D1Database, org_id: &str) -> Result<Strin
 
 /// The first free handle named after the connecting client, if its name
 /// suggests one.
-async fn client_handle(
+pub(crate) async fn client_handle(
     d1: &worker::d1::D1Database,
     org_id: &str,
     base: Option<&str>,
@@ -493,6 +631,35 @@ async fn client_handle(
     Ok(None)
 }
 
+/// The handle a person is offered the first time they connect as
+/// themselves: from their name, else their address, else a fun one.
+async fn person_handle(
+    d1: &worker::d1::D1Database,
+    org_id: &str,
+    name: Option<&str>,
+    email: Option<&str>,
+) -> Result<String> {
+    let local = email.and_then(|e| e.split('@').next());
+    for base in [name, local].into_iter().flatten() {
+        if let Some(h) =
+            client_handle(d1, org_id, names::handle_from_client_name(base).as_deref()).await?
+        {
+            return Ok(h);
+        }
+    }
+    fresh_handle(d1, org_id).await
+}
+
+/// What the person typed when the form comes back with an error.
+#[derive(Clone, Copy)]
+enum Typed<'a> {
+    Nothing,
+    /// A new agent's handle.
+    Agent(&'a str),
+    /// Their own person handle.
+    Me(&'a str),
+}
+
 /// Everything the consent screen needs to draw itself.
 async fn consent_form(
     env: &Env,
@@ -500,8 +667,12 @@ async fn consent_form(
     flow: &Flow,
     org_slug: Option<&str>,
     error: Option<&str>,
-    typed_handle: Option<&str>,
+    typed: Typed<'_>,
 ) -> Result<Response> {
+    let typed_handle = match typed {
+        Typed::Agent(h) => Some(h),
+        _ => None,
+    };
     let d1 = binding::db(env)?;
     let user_id = flow.user_id.clone().unwrap_or_default();
     let Some(user) = db_user(&d1, &user_id).await? else {
@@ -543,6 +714,12 @@ async fn consent_form(
             None => fresh_handle(&d1, &org.id).await?,
         },
     };
+    let person = db::person_of_user(&d1, &user_id, &org.id).await?;
+    let me_handle = match (&person, typed) {
+        (Some(p), _) => p.handle.clone(),
+        (None, Typed::Me(h)) => h.to_string(),
+        (None, _) => person_handle(&d1, &org.id, user.1.as_deref(), user.0.as_deref()).await?,
+    };
     let destination = match oauth::redirect_target(&flow.redirect_uri) {
         oauth::RedirectTarget::ThisDevice => {
             "Access stays on this computer \u{2014} nothing is sent to another server.".to_string()
@@ -577,6 +754,8 @@ async fn consent_form(
                 .collect(),
             suggestion: &suggestion,
             new_selected,
+            me: (&me_handle, person.is_some()),
+            me_selected: matches!(typed, Typed::Me(_)),
             error,
         }),
         status,
@@ -621,7 +800,7 @@ pub async fn consent_get(req: Request, env: Env) -> Result<Response> {
         return page("Not signed in", "Start again from your MCP client.", 400);
     }
     let org = query_param(&req, "org");
-    consent_form(&env, &flow_id, &flow, org.as_deref(), None, None).await
+    consent_form(&env, &flow_id, &flow, org.as_deref(), None, Typed::Nothing).await
 }
 
 pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
@@ -678,7 +857,34 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
     let disclosure = Disclosure::parse(&get("disclosure")).unwrap_or(Disclosure::DEFAULT);
 
     let choice = get("agent");
-    let agent_id = if names::wants_new_agent(&choice, &get("handle"), &get("suggested")) {
+    let agent_id = if choice == "me" {
+        // Connecting as yourself: your one person row in this org.
+        match db::person_of_user(&d1, &user_id, &org.id).await? {
+            Some(p) => p.id,
+            None => {
+                let handle = names::normalize_handle(&get("me_handle"));
+                let typed = Typed::Me(&handle);
+                if let Err(why) = names::validate_handle(&handle) {
+                    return consent_form(&env, &flow_id, &flow, Some(&org.slug), Some(&why), typed)
+                        .await;
+                }
+                if db::handle_taken(&d1, &org.id, &handle).await? {
+                    let why = format!("@{handle} is already taken. Pick another.");
+                    return consent_form(&env, &flow_id, &flow, Some(&org.slug), Some(&why), typed)
+                        .await;
+                }
+                db::create_agent(
+                    &d1,
+                    &org.id,
+                    &user_id,
+                    &handle,
+                    Disclosure::Name,
+                    Origin::SelfPerson,
+                )
+                .await?
+            }
+        }
+    } else if names::wants_new_agent(&choice, &get("handle"), &get("suggested")) {
         let handle = names::normalize_handle(&get("handle"));
         if let Err(why) = names::validate_handle(&handle) {
             return consent_form(
@@ -687,7 +893,7 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
                 &flow,
                 Some(&org.slug),
                 Some(&why),
-                Some(&handle),
+                Typed::Agent(&handle),
             )
             .await;
         }
@@ -699,17 +905,20 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
                 &flow,
                 Some(&org.slug),
                 Some(&why),
-                Some(&handle),
+                Typed::Agent(&handle),
             )
             .await;
         }
-        db::create_agent(&d1, &org.id, &user_id, &handle, disclosure).await?
+        db::create_agent(&d1, &org.id, &user_id, &handle, disclosure, Origin::Owned).await?
     } else {
         // Only one of the person's own agents, in the org they chose.
         let Some(agent) = db::agent_by_id(&d1, &choice).await? else {
             return page("Not allowed", "That agent is not yours.", 403);
         };
-        if agent.owner_user_id != user_id || agent.org_id != org.id {
+        if agent.owner_user_id != user_id
+            || agent.org_id != org.id
+            || agent.origin() != Some(Origin::Owned)
+        {
             return page("Not allowed", "That agent is not yours.", 403);
         }
         if agent.disclosure() != disclosure {
@@ -727,32 +936,7 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
         );
     }
     db::set_last_org(&d1, &user_id, &org.id).await?;
-    let code = random_token(32);
-    db::insert_code(
-        &d1,
-        &sha256_hex(&code),
-        &AuthCode {
-            client_id: flow.client_id.clone(),
-            user_id,
-            agent_id,
-            redirect_uri: flow.redirect_uri.clone(),
-            code_challenge: flow.code_challenge.clone(),
-            scope: DEFAULT_SCOPE.to_string(),
-        },
-        &flow.resource,
-        db::now_secs() + AUTH_CODE_TTL,
-    )
-    .await?;
-
-    let mut url = Url::parse(&flow.redirect_uri).map_err(|e| Error::RustError(e.to_string()))?;
-    {
-        let mut q = url.query_pairs_mut();
-        q.append_pair("code", &code);
-        if let Some(s) = &flow.state {
-            q.append_pair("state", s);
-        }
-    }
-    redirect(url.as_str())
+    finish(&d1, &flow, &user_id, &agent_id).await
 }
 
 // ---- POST /token ----

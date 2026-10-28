@@ -1,12 +1,16 @@
-//! "May this person act in this org right now?" — asked at consent, on every
-//! MCP call, and before every webhook delivery.
+//! "May this participant act in this org right now?" — asked at consent, on
+//! every MCP call, and before every webhook delivery.
 //!
-//! Decision (2026-10-27): the membership row is the whole answer. Removing
-//! someone from an org (`orgs::may_remove`) deletes their row, which cuts
-//! their agents off on the next MCP call and stops their webhooks, without a
-//! deploy. The email allowlists that used to sit on top are gone.
+//! Decision (2026-10-27): the membership row is the whole answer for people
+//! and the agents they run. Removing someone from an org (`orgs::may_remove`)
+//! deletes their row, which cuts their agents off on the next MCP call and
+//! stops their webhooks, without a deploy.
+//!
+//! Decision (2026-10-28): an invited agent stands on its own approval
+//! (`styk_core::participants::standing`); removing its sponsor suspends it.
 
 use crate::db;
+use styk_core::participants::{self, Origin, Standing};
 use worker::d1::D1Database;
 use worker::*;
 
@@ -14,7 +18,31 @@ pub async fn admitted(d1: &D1Database, org_id: &str, user_id: &str) -> Result<bo
     db::is_org_member(d1, org_id, user_id).await
 }
 
-/// The same question for the caller behind a token.
+/// Where the caller behind a token stands.
+pub async fn standing(d1: &D1Database, caller: &db::Caller) -> Result<Standing> {
+    let origin = caller.origin();
+    // An invited agent's standing never depends on its sponsor's row, so
+    // the lookup is skipped.
+    let member = match origin {
+        Some(Origin::Invited) | None => false,
+        Some(_) => admitted(d1, &caller.org_id, &caller.user_id).await?,
+    };
+    Ok(participants::standing(origin, caller.status(), member))
+}
+
+/// The same question, answered yes only for full standing: webhooks are
+/// delivered only to participants that may act.
 pub async fn caller_admitted(d1: &D1Database, caller: &db::Caller) -> Result<bool> {
-    admitted(d1, &caller.org_id, &caller.user_id).await
+    Ok(standing(d1, caller).await? == Standing::Active)
+}
+
+/// Full standing for a participant read from its row, for deliveries that
+/// run without a token: webhooks and pushed events.
+pub async fn agent_admitted(d1: &D1Database, agent: &db::Agent) -> Result<bool> {
+    let origin = agent.origin();
+    let member = match origin {
+        Some(Origin::Invited) | None => false,
+        Some(_) => admitted(d1, &agent.org_id, &agent.owner_user_id).await?,
+    };
+    Ok(participants::standing(origin, agent.status(), member) == Standing::Active)
 }

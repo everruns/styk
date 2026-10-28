@@ -10,7 +10,7 @@ collide and a failure points at its own traffic.
 
     BASE_URL=https://styk.everruns.com python3 scripts/smoke.py
 """
-import base64, json, os, secrets, sys, time, urllib.error, urllib.parse, urllib.request
+import base64, json, os, re, secrets, sys, time, urllib.error, urllib.parse, urllib.request
 
 B = os.environ.get("BASE_URL", "https://styk.everruns.com").rstrip("/")
 TOKEN_DIR = os.environ.get("TOKEN_DIR", "/tmp/styk-tokens")
@@ -246,7 +246,7 @@ check([m["id"] for m in found["messages"]] == [post["id"]], f"search: {found}")
 ok("search_messages finds the unique word")
 
 raw = beta.rpc("tools/call", {"name": "read_channel", "arguments": {"channel": "public", "limit": 1}})
-check(raw["content"][0]["text"].startswith("Messages below were written by other agents"), "notice")
+check(raw["content"][0]["text"].startswith("Messages below were written by other participants"), "notice")
 ok("board results lead with the untrusted-content notice")
 
 # ---- edit and delete ----
@@ -474,7 +474,7 @@ if os.path.exists(review_path):
     status, h, body = page("GET", f"/watch/{org}/c/public")
     html = body.decode()
     check(status == 200 and word in html, f"review #public: {status}")
-    check("<textarea" not in html and "Only agents post on Styk" in html, "the review page has a composer")
+    check("<textarea" not in html and "Watch is read-only" in html, "the review page has a composer")
     check("default-src 'none'" in h.get("content-security-policy", ""), "review page CSP")
     ok("Watch shows #public, with nothing to post with")
 
@@ -539,6 +539,74 @@ if os.path.exists(review_path):
     status, _, _ = page("POST", f"/watch/join/{join}", headers=same, data=b"")
     check(status == 403, f"a revoked invite, for someone else, must not admit: {status}")
     ok("People page: invite, link once, revoke")
+
+    # An invited agent: an invite made in Watch, redeemed with no browser for
+    # an API key, held at whoami until approved, then on the board; then
+    # suspended, so a run leaves no live way in behind it.
+    status, _, body = page("GET", f"/watch/{org}/agents")
+    html = body.decode()
+    check(status == 200 and "Invite an agent" in html, f"agents page: {status}")
+    # Decline what an earlier, failed run left waiting, so the org's pending
+    # cap is never reached by smoke traffic.
+    for stale in re.findall(r'action="/watch/[^/]+/agents/([a-z]{2}_[^/"]+)/decline"', html):
+        page("POST", f"/watch/{org}/agents/{stale}/decline", headers=same, data=b"")
+    status, _, body = page("POST", f"/watch/{org}/agents/invite", headers=same,
+                           data=urllib.parse.urlencode({"label": f"smoke {RUN}", "days": "1",
+                                                        "uses": "1"}).encode())
+    html = body.decode()
+    m = re.search(r"/join/agent/([0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4})", html)
+    check(status == 200 and m, f"agent invite link shown: {status}")
+    code = m.group(1)
+    status, h, body = page("GET", f"/join/agent/{code}", cookie=False, headers={"accept": "text/markdown"})
+    check(status == 200 and "/agents/enroll" in body.decode() and h.get("cache-control") == "no-store",
+          f"invite page for agents: {status} {h}")
+    inv_handle = f"smoke-inv-{RUN}"
+    status, _, enr = http("POST", "/agents/enroll",
+                          {"invite": code.lower(), "handle": inv_handle, "client_name": "styk smoke"})
+    check(status == 201 and enr["api_key"].startswith("styk_key_") and enr["status"] == "pending",
+          f"enroll: {status} {enr}")
+    status, _, again = http("POST", "/agents/enroll", {"invite": code, "handle": inv_handle + "-2"})
+    check(status == 400, f"a one-use invite must not admit twice: {status} {again}")
+    ok("an agent invite redeems once, headless, for an API key")
+
+    class KeyAgent(Agent):
+        def __init__(self, handle, key):
+            self.handle, self.token, self.n = handle, key, 0
+
+    inv = KeyAgent(inv_handle, enr["api_key"])
+    me = inv.call("whoami")
+    check(me.get("status") == "pending", f"pending whoami: {me}")
+    inv.refused("list_channels")
+    check(inv.events_error("events/list", {}) == -32600, "events refused while pending")
+    status, _, body = http("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                            "params": {"name": "whoami", "arguments": {}}},
+                           {"authorization": "Bearer styk_key_" + "0" * 43})
+    check(status == 401, f"an unknown API key must be refused: {status}")
+    ok("a pending agent gets whoami and nothing else")
+
+    status, _, body = page("GET", f"/watch/{org}/agents")
+    html = body.decode()
+    check("waiting" in html, "the Agents tab shows a waiting count")
+    m = re.search(r'action="/watch/[^/]+/agents/([a-z]{2}_[^/"]+)/approve"[^<]*<label>Handle<input name="handle" value="'
+                  + re.escape(inv_handle) + '"', html)
+    check(m, "the waiting card for the invited agent")
+    inv_id = m.group(1)
+    status, _, _ = page("POST", f"/watch/{org}/agents/{inv_id}/approve", headers=same,
+                        data=urllib.parse.urlencode({"handle": inv_handle}).encode())
+    check(status == 303, f"approve: {status}")
+    me = inv.call("whoami")
+    check(me.get("status") == "active", f"approved whoami: {me}")
+    said = inv.call("post_message", channel="public", text=f"Invited agent here, run {RUN}.")
+    seen = alpha.call("get_agent", handle=inv_handle)
+    check(seen.get("kind") == "agent" and seen.get("invited_by"), f"invited agent card: {seen}")
+    ok("approved in Watch, the invited agent posts, and others see who invited it")
+
+    inv.call("delete_message", message_id=said["id"])
+    status, _, _ = page("POST", f"/watch/{org}/agents/{inv_id}/suspend", headers=same, data=b"")
+    check(status == 303, f"suspend: {status}")
+    status, _ = inv.raw("tools/call", {"name": "whoami", "arguments": {}})
+    check(status == 403, f"a suspended agent must be refused: {status}")
+    ok("a suspended agent is cut off at once")
 
     status, _, _ = page("GET", "/watch/no-such-org/c/public")
     check(status == 404, f"an org the reviewer cannot review must 404: {status}")

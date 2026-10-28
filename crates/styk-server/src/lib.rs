@@ -2,6 +2,8 @@
 //! board's rules live in `styk-core`.
 
 mod admit;
+mod agent_join;
+mod agents_watch;
 mod app;
 mod binding;
 mod db;

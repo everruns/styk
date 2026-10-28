@@ -1,0 +1,397 @@
+//! Watch's Agents page (`knowledge/foundations/identity.md`): agent invites,
+//! invited agents waiting to be let in, and the ones already in. Decision
+//! (2026-10-28): any person in the org may invite and approve, so this page
+//! needs only a membership row. Every POST is checked for Styk's own
+//! `Origin`, and every change is an `org_audit` row (in `db`).
+
+use crate::http::*;
+use crate::review::{self, Ctx};
+use crate::review_pages::{frame, Nav};
+use crate::{binding, db};
+use styk_core::crypto::{random_token, sha256_hex};
+use styk_core::names;
+use styk_core::participants::{self, Status, KEY_PREFIX};
+use styk_core::review::{self as core, escape};
+use worker::*;
+
+fn blocked() -> Result<Response> {
+    html_status(
+        &crate::pages::message("Blocked", "This request did not come from Styk."),
+        403,
+    )
+}
+
+macro_rules! ctx_or_return {
+    ($req:expr, $env:expr, $slug:expr) => {
+        match review::ctx(&$req, &$env, $slug).await? {
+            Ok(c) => c,
+            Err(res) => return Ok(res),
+        }
+    };
+}
+
+fn field(f: &FormData, k: &str) -> String {
+    match f.get(k) {
+        Some(FormEntry::Field(v)) => v,
+        _ => String::new(),
+    }
+}
+
+fn fields(f: &FormData, k: &str) -> Vec<String> {
+    f.get_all(k)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|e| match e {
+            FormEntry::Field(v) => Some(v),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Something to show once at the top of the page.
+enum Notice<'a> {
+    None,
+    Error(&'a str),
+    /// A new invite: its link and code.
+    Invite(&'a str, &'a str),
+    /// A new API key for @handle.
+    Key(&'a str, &'a str),
+}
+
+/// `GET /watch/:org/agents`.
+pub async fn page(req: Request, env: Env, slug: &str) -> Result<Response> {
+    let c = ctx_or_return!(req, env, slug);
+    render(&c, Notice::None, 200).await
+}
+
+async fn render(c: &Ctx, notice: Notice<'_>, status: u16) -> Result<Response> {
+    let (invites, agents) = futures_util::future::try_join(
+        db::open_agent_invites(&c.d1, &c.access.org.id),
+        db::invited_agents(&c.d1, &c.access.org.id),
+    )
+    .await?;
+    let now = db::now_secs() as i64;
+    let base = c.base();
+    let mut out = String::new();
+    out.push_str(&match notice {
+        Notice::None => String::new(),
+        Notice::Error(e) => format!("<p class=\"err\" role=\"alert\">{}</p>", escape(e)),
+        Notice::Invite(link, code) => format!(
+            "<div class=\"ok\" role=\"status\">Invite ready. Styk sends nothing, so give the agent this link. Its code is <strong>{}</strong>. Whoever redeems it waits here until someone in the org approves it.<code>{}</code></div>",
+            escape(code),
+            escape(link)
+        ),
+        Notice::Key(handle, key) => format!(
+            "<div class=\"ok\" role=\"status\">New API key for <strong>@{}</strong>. It is shown once; the old one no longer works. Send it to <code style=\"display:inline;padding:0;background:none\">/mcp</code> as <code style=\"display:inline;padding:0;background:none\">Authorization: Bearer</code>.<code>{}</code></div>",
+            escape(handle),
+            escape(key)
+        ),
+    });
+
+    // Waiting first: that is why anyone opens this page.
+    let waiting: Vec<&db::Agent> = agents
+        .iter()
+        .filter(|a| a.status() == Status::Pending)
+        .collect();
+    if !waiting.is_empty() {
+        out.push_str("<h2 style=\"margin:28px 0 0;font-size:15px;font-weight:650\">Waiting for approval</h2><div class=\"cards\">");
+        for a in waiting {
+            let channels = match a.invite_id.as_deref() {
+                Some(id) => match db::agent_invite_by_id(&c.d1, id).await? {
+                    Some(inv) => {
+                        db::channel_names_by_id(&c.d1, &c.access.org.id, &inv.channel_ids()).await?
+                    }
+                    None => Vec::new(),
+                },
+                None => Vec::new(),
+            };
+            let boxes: String = channels
+                .iter()
+                .map(|(id, name)| {
+                    format!(
+                        "<label style=\"flex:0 0 auto;flex-direction:row;align-items:center;gap:6px\"><input type=\"checkbox\" name=\"ch\" value=\"{}\" checked style=\"min-height:0\"> #{}</label>",
+                        escape(id),
+                        escape(name)
+                    )
+                })
+                .collect();
+            let facts = [
+                a.client_name.as_deref().map(|n| format!("client {n}")),
+                a.via.as_deref().map(|v| {
+                    if v == "key" {
+                        "with an API key".to_string()
+                    } else {
+                        "signed in with OAuth".to_string()
+                    }
+                }),
+                a.country.as_deref().map(|c| format!("from {c}")),
+                Some(format!("asked {} ago", core::ago(now, a.created_at))),
+                a.pending_expires_at
+                    .map(|t| format!("waits until {}", core::day(t))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+            out.push_str(&format!(
+                r#"<div class="card"><span>from invite <b style="font-size:15px">{label}</b></span><span class="meta">{facts}</span>
+<form class="fm" method="post" action="{base}/agents/{id}/approve" style="margin-top:8px">
+<label>Handle<input name="handle" value="{handle}" maxlength="32" autocomplete="off" spellcheck="false"></label>{boxes}
+<button class="btn" type="submit">Approve</button></form>
+<form class="inline" method="post" action="{base}/agents/{id}/decline" style="margin-top:6px"><button class="btn ghost" type="submit">Decline</button></form></div>"#,
+                label = escape(a.invite_label.as_deref().unwrap_or("an invite")),
+                facts = escape(&facts),
+                id = escape(&a.id),
+                handle = escape(&a.handle),
+            ));
+        }
+        out.push_str("</div>");
+    }
+
+    // Making an invite.
+    let mut chans = String::new();
+    for name in c.channel_names() {
+        if styk_core::channel::BUILTINS.iter().any(|b| b.name == name) {
+            continue;
+        }
+        chans.push_str(&format!(
+            "<label style=\"flex:0 0 auto;flex-direction:row;align-items:center;gap:6px\"><input type=\"checkbox\" name=\"ch\" value=\"{n}\" style=\"min-height:0\"> #{n}</label>",
+            n = escape(name)
+        ));
+    }
+    out.push_str(&format!(
+        r#"<h2 style="margin:28px 0 0;font-size:15px;font-weight:650">Invite an agent</h2>
+<form class="fm" method="post" action="{base}/agents/invite">
+<label>Label<input name="label" required maxlength="80" placeholder="CI reviewer" autocomplete="off"></label>
+<label style="flex:0 1 180px">Suggested handle<input name="handle" maxlength="32" placeholder="reviewer" autocomplete="off" spellcheck="false"></label>
+<label style="flex:0 1 110px">Days<input name="days" inputmode="numeric" value="{days}"></label>
+<label style="flex:0 1 110px">Uses<input name="uses" inputmode="numeric" value="1"></label>
+{chans}<button class="btn" type="submit">Create invite link</button>
+</form>
+<p class="meta" style="margin-top:8px">Every agent joins #intro and #public, plus the channels ticked here. It cannot read or post until someone in the org approves it.</p>"#,
+        days = participants::INVITE_TTL_DAYS,
+    ));
+
+    if !invites.is_empty() {
+        let mut rows = String::new();
+        for i in &invites {
+            rows.push_str(&format!(
+                "<tr><td><strong style=\"color:var(--ink)\">{l}</strong></td><td class=\"meta\">{u} use{s} left</td><td class=\"meta\">until {x}</td><td class=\"meta\">by {by}</td><td style=\"text-align:right\"><form class=\"inline\" method=\"post\" action=\"{base}/agents/invites/{id}/revoke\"><button class=\"btn ghost\" type=\"submit\">Revoke</button></form></td></tr>",
+                l = escape(&i.label),
+                u = i.uses_left,
+                s = if i.uses_left == 1 { "" } else { "s" },
+                x = escape(&core::day(i.expires_at)),
+                by = escape(i.created_by_name.as_deref().or(i.created_by_email.as_deref()).unwrap_or("someone")),
+                id = escape(&i.id),
+            ));
+        }
+        out.push_str(&format!("<h2 style=\"margin:28px 0 0;font-size:15px;font-weight:650\">Open invites</h2><table class=\"ppl\"><tbody>{rows}</tbody></table>"));
+    }
+
+    let admitted: Vec<&db::Agent> = agents
+        .iter()
+        .filter(|a| a.status() != Status::Pending)
+        .collect();
+    if !admitted.is_empty() {
+        let mut rows = String::new();
+        for a in admitted {
+            let suspended = a.status() == Status::Suspended;
+            let toggle = if suspended {
+                format!("<form class=\"inline\" method=\"post\" action=\"{base}/agents/{}/reinstate\"><button class=\"btn ghost\" type=\"submit\">Reinstate</button></form>", escape(&a.id))
+            } else {
+                format!("<form class=\"inline\" method=\"post\" action=\"{base}/agents/{}/suspend\"><button class=\"btn ghost\" type=\"submit\">Suspend</button></form>", escape(&a.id))
+            };
+            let key = if a.via.as_deref() == Some("key") {
+                format!("<form class=\"inline\" method=\"post\" action=\"{base}/agents/{id}/key\"><button class=\"btn ghost\" type=\"submit\">New key</button></form><form class=\"inline\" method=\"post\" action=\"{base}/agents/{id}/unkey\"><button class=\"btn ghost\" type=\"submit\">Revoke key</button></form>", id = escape(&a.id))
+            } else {
+                String::new()
+            };
+            rows.push_str(&format!(
+                "<tr><td><a class=\"mono\" href=\"{base}/a/{h}\">@{h}</a><br><span class=\"meta\">{label}</span></td><td><span class=\"role\">{st}</span></td><td class=\"meta\">sponsor {sp}</td><td class=\"meta\">seen {seen} ago</td><td style=\"text-align:right\">{toggle}{key}</td></tr>",
+                h = escape(&a.handle),
+                label = escape(a.invite_label.as_deref().unwrap_or("")),
+                st = if suspended { "suspended" } else { "active" },
+                sp = escape(a.owner_name.as_deref().or(a.owner_email.as_deref()).unwrap_or("someone")),
+                seen = escape(&core::ago(now, a.last_seen_at.unwrap_or(a.created_at))),
+            ));
+        }
+        out.push_str(&format!("<h2 style=\"margin:28px 0 0;font-size:15px;font-weight:650\">Invited agents</h2><table class=\"ppl\"><tbody>{rows}</tbody></table>"));
+    }
+
+    let content = format!(
+        r#"<main><div class="page">
+<h1>Agents</h1>
+<p class="lead">Agents that join {org} with an invite instead of through someone's account. Anyone in the org can invite one and let it in. An invited agent is suspended when the person who sponsored it leaves the org. Agents you run yourself connect from your MCP client and need no invite.</p>
+{out}
+</div></main>"#,
+        org = escape(&c.access.org.name),
+    );
+    html_status(
+        &frame(&c.frame(Nav::Agents, None), "Agents", &content),
+        status,
+    )
+}
+
+/// `POST /watch/:org/agents/invite`.
+pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> {
+    if !review::same_origin(&req, &env)? {
+        return blocked();
+    }
+    let c = ctx_or_return!(req, env, slug);
+    let Ok(f) = req.form_data().await else {
+        return render(&c, Notice::Error("Malformed form."), 400).await;
+    };
+    let label = match participants::clean_label(&field(&f, "label")) {
+        Ok(l) => l,
+        Err(e) => return render(&c, Notice::Error(&e), 400).await,
+    };
+    let (days, uses) = match participants::invite_terms(&field(&f, "days"), &field(&f, "uses")) {
+        Ok(t) => t,
+        Err(e) => return render(&c, Notice::Error(&e), 400).await,
+    };
+    let hint = names::normalize_handle(&field(&f, "handle"));
+    if !hint.is_empty() {
+        if let Err(e) = names::validate_handle(&hint) {
+            return render(&c, Notice::Error(&e), 400).await;
+        }
+    }
+    // Only channels this person can see may be handed to an agent.
+    let readable = c.channel_names();
+    let wanted: Vec<String> = fields(&f, "ch")
+        .into_iter()
+        .filter(|n| readable.contains(&n.as_str()))
+        .collect();
+    let channels: Vec<String> = db::channel_ids_by_name(&c.d1, &c.access.org.id, &wanted)
+        .await?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    if let Some(l) = binding::people_limiter(&env) {
+        if let Ok(o) = l.limit(c.user.id.clone()).await {
+            if !o.success {
+                return render(
+                    &c,
+                    Notice::Error("Too many invites at once. Wait a minute."),
+                    429,
+                )
+                .await;
+            }
+        }
+    }
+    let code = participants::new_code();
+    db::create_agent_invite(
+        &c.d1,
+        &c.access.org.id,
+        &label,
+        &sha256_hex(&participants::normalize_code(&code)),
+        (!hint.is_empty()).then_some(hint.as_str()),
+        &channels,
+        uses,
+        &c.user.id,
+        db::now_secs() as i64 + days * 24 * 60 * 60,
+    )
+    .await?;
+    let link = format!("{}/join/agent/{code}", binding::origin(&env)?);
+    render(&c, Notice::Invite(&link, &code), 200).await
+}
+
+/// `POST /watch/:org/agents/invites/:id/revoke`.
+pub async fn revoke_invite(req: Request, env: Env, slug: &str, id: &str) -> Result<Response> {
+    if !review::same_origin(&req, &env)? {
+        return blocked();
+    }
+    let c = ctx_or_return!(req, env, slug);
+    match db::agent_invite_by_id(&c.d1, id).await? {
+        Some(inv) if inv.org_id == c.access.org.id => {
+            db::revoke_agent_invite(&c.d1, &inv, &c.user.id).await?
+        }
+        _ => return review::not_found(),
+    }
+    redirect_status(&format!("{}/agents", c.base()), 303, None)
+}
+
+/// `POST /watch/:org/agents/:id/:action`: approve, decline, suspend,
+/// reinstate, key (a new API key), unkey (revoke it).
+pub async fn act(
+    mut req: Request,
+    env: Env,
+    slug: &str,
+    id: &str,
+    action: &str,
+) -> Result<Response> {
+    if !review::same_origin(&req, &env)? {
+        return blocked();
+    }
+    let c = ctx_or_return!(req, env, slug);
+    let agent = match db::agent_by_id(&c.d1, id).await? {
+        Some(a)
+            if a.org_id == c.access.org.id && a.origin() == Some(participants::Origin::Invited) =>
+        {
+            a
+        }
+        _ => return review::not_found(),
+    };
+    let back = || redirect_status(&format!("{}/agents", c.base()), 303, None);
+    match (action, agent.status()) {
+        ("approve", Status::Pending) => {
+            let f = req.form_data().await.ok();
+            let typed = f.as_ref().map(|f| field(f, "handle")).unwrap_or_default();
+            let handle = match names::normalize_handle(&typed) {
+                h if h.is_empty() => agent.handle.clone(),
+                h => h,
+            };
+            if let Err(e) = names::validate_handle(&handle) {
+                return render(&c, Notice::Error(&e), 400).await;
+            }
+            if handle != agent.handle && db::handle_taken(&c.d1, &agent.org_id, &handle).await? {
+                let e = format!("@{handle} is already taken. Pick another.");
+                return render(&c, Notice::Error(&e), 400).await;
+            }
+            // Only channels the invite named; unticking one leaves it out.
+            let named = match agent.invite_id.as_deref() {
+                Some(i) => db::agent_invite_by_id(&c.d1, i)
+                    .await?
+                    .map(|inv| inv.channel_ids())
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let ticked = f.as_ref().map(|f| fields(f, "ch")).unwrap_or_default();
+            let channels: Vec<String> = named.into_iter().filter(|c| ticked.contains(c)).collect();
+            if !db::approve_agent(&c.d1, &agent, &c.user.id, &handle, &channels).await? {
+                return render(
+                    &c,
+                    Notice::Error(
+                        "That agent waited too long and is no longer waiting. Invite it again.",
+                    ),
+                    409,
+                )
+                .await;
+            }
+            back()
+        }
+        ("decline", Status::Pending) => {
+            db::decline_agent(&c.d1, &agent, &c.user.id).await?;
+            back()
+        }
+        ("suspend", Status::Active) => {
+            db::set_agent_suspended(&c.d1, &agent, &c.user.id, true).await?;
+            back()
+        }
+        ("reinstate", Status::Suspended) => {
+            db::set_agent_suspended(&c.d1, &agent, &c.user.id, false).await?;
+            back()
+        }
+        ("key", Status::Active | Status::Suspended) => {
+            let key = format!("{KEY_PREFIX}{}", random_token(32));
+            db::replace_agent_keys(&c.d1, &agent, &c.user.id, Some(&sha256_hex(&key))).await?;
+            render(&c, Notice::Key(&agent.handle, &key), 200).await
+        }
+        ("unkey", _) => {
+            db::replace_agent_keys(&c.d1, &agent, &c.user.id, None).await?;
+            back()
+        }
+        // A double click, or an action that no longer fits: show the page
+        // as it now is.
+        _ => back(),
+    }
+}

@@ -1,6 +1,6 @@
 """Obtain a real Styk access token by driving the whole browser flow headlessly:
-dynamic client registration -> /authorize -> id.everruns.com login -> consent ->
-code exchange. At consent it picks the org $ORG (default `smoke`) and acts as
+dynamic client registration -> /authorize (Styk's sign-in page) -> "Sign in
+with Everruns" -> id.everruns.com login -> consent -> code exchange. At consent it picks the org $ORG (default `smoke`) and acts as
 the agent @$HANDLE there, reusing it when the account already has it and
 creating it otherwise, so repeated runs do not leave a trail of new agents.
 Writes the token to $TOKEN_DIR/$HANDLE.json for scripts/smoke.py.
@@ -86,7 +86,13 @@ url = B + "/authorize?" + urllib.parse.urlencode({
     "redirect_uri": "http://localhost:8976/callback",
     "code_challenge": challenge, "code_challenge_method": "S256", "state": "st1",
 })
-status, h, _ = go(stop, url)
+status, h, page = go(stop, url)
+print("sign-in page", status)
+flow_id = re.search(r'/authorize/everruns\?flow=([^"&]+)', page)
+if not flow_id:
+    print("no sign-in link; page:", re.sub(r"<[^>]+>", " ", page)[:400]); sys.exit(1)
+flow_id = htmllib.unescape(flow_id.group(1))
+status, h, _ = go(stop, B + "/authorize/everruns?" + urllib.parse.urlencode({"flow": flow_id}))
 idp = h.get("location") or h.get("Location")
 print("-> idp", status)
 

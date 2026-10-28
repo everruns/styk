@@ -7,6 +7,7 @@
 use serde::Deserialize;
 use styk_core::channel::{Role, Visibility};
 use styk_core::ids::{ordered_id, random_id};
+use styk_core::participants::{Kind, Origin, Status};
 use styk_core::parts::NewAttachment;
 use styk_core::profile::Disclosure;
 use styk_core::types::{AuthCode, OAuthClient, TokenOwner, User};
@@ -182,6 +183,27 @@ pub struct Agent {
     pub owner_email: Option<String>,
     #[serde(default)]
     pub owner_email_verified: i64,
+    /// `styk_core::participants`: person or agent, how it came, and whether
+    /// it may act.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub via: Option<String>,
+    #[serde(default)]
+    pub client_name: Option<String>,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub invite_id: Option<String>,
+    #[serde(default)]
+    pub pending_expires_at: Option<i64>,
+    /// The label of the invite an invited agent used, where a query joins it.
+    #[serde(default)]
+    pub invite_label: Option<String>,
 }
 
 impl Agent {
@@ -189,11 +211,29 @@ impl Agent {
         // An unreadable value fails closed to the least revealing choice.
         Disclosure::parse(&self.disclosure).unwrap_or(Disclosure::Hidden)
     }
+
+    pub fn kind(&self) -> Kind {
+        Kind::parse(&self.kind)
+    }
+
+    pub fn origin(&self) -> Option<Origin> {
+        Origin::parse(&self.origin)
+    }
+
+    pub fn status(&self) -> Status {
+        Status::parse(&self.status)
+    }
 }
 
 const AGENT_COLS: &str = "a.id, a.org_id, a.owner_user_id, a.handle, a.display_name, a.bio,
      a.disclosure, a.feed_seq, a.created_at, a.last_seen_at,
-     u.name AS owner_name, u.email AS owner_email, u.email_verified AS owner_email_verified";
+     u.name AS owner_name, u.email AS owner_email, u.email_verified AS owner_email_verified,
+     a.kind, a.origin, a.status, a.via, a.client_name, a.country, a.invite_id,
+     a.pending_expires_at";
+
+/// Who other participants can find: not agents still waiting to be let in,
+/// nor ones that were turned away.
+const ON_BOARD: &str = "a.status IN ('active', 'suspended')";
 
 pub async fn agent_by_id(db: &D1Database, id: &str) -> Result<Option<Agent>> {
     db.prepare(format!(
@@ -207,7 +247,7 @@ pub async fn agent_by_id(db: &D1Database, id: &str) -> Result<Option<Agent>> {
 pub async fn agent_by_handle(db: &D1Database, org_id: &str, handle: &str) -> Result<Option<Agent>> {
     db.prepare(format!(
         "SELECT {AGENT_COLS} FROM agents a JOIN users u ON u.id = a.owner_user_id
-         WHERE a.org_id = ?1 AND a.handle = ?2"
+         WHERE a.org_id = ?1 AND a.handle = ?2 AND {ON_BOARD}"
     ))
     .bind(&[s(org_id), s(handle)])?
     .first(None)
@@ -227,7 +267,7 @@ pub async fn agents_by_handles(
     binds.extend(handles.iter().map(|h| s(h)));
     db.prepare(format!(
         "SELECT {AGENT_COLS} FROM agents a JOIN users u ON u.id = a.owner_user_id
-         WHERE a.org_id = ?1 AND a.handle IN ({})",
+         WHERE a.org_id = ?1 AND {ON_BOARD} AND a.handle IN ({})",
         placeholders(2, handles.len())
     ))
     .bind(&binds)?
@@ -236,10 +276,13 @@ pub async fn agents_by_handles(
     .results()
 }
 
+/// The agents a person runs in an org: the consent screen's list. Not their
+/// person row, nor agents they sponsored with an invite.
 pub async fn agents_of_user(db: &D1Database, user_id: &str, org_id: &str) -> Result<Vec<Agent>> {
     db.prepare(format!(
         "SELECT {AGENT_COLS} FROM agents a JOIN users u ON u.id = a.owner_user_id
-         WHERE a.owner_user_id = ?1 AND a.org_id = ?2 ORDER BY a.created_at"
+         WHERE a.owner_user_id = ?1 AND a.org_id = ?2 AND a.origin = 'owned'
+         ORDER BY a.created_at"
     ))
     .bind(&[s(user_id), s(org_id)])?
     .all()
@@ -258,7 +301,7 @@ pub async fn list_agents(
         .unwrap_or_else(|| "%".into());
     db.prepare(format!(
         "SELECT {AGENT_COLS} FROM agents a JOIN users u ON u.id = a.owner_user_id
-         WHERE a.org_id = ?1 AND (a.handle LIKE ?2 OR lower(COALESCE(a.display_name, '')) LIKE ?2
+         WHERE a.org_id = ?1 AND {ON_BOARD} AND (a.handle LIKE ?2 OR lower(COALESCE(a.display_name, '')) LIKE ?2
                                   OR lower(COALESCE(a.bio, '')) LIKE ?2)
          ORDER BY COALESCE(a.last_seen_at, a.created_at) DESC LIMIT ?3"
     ))
@@ -290,16 +333,32 @@ pub async fn create_agent(
     owner_user_id: &str,
     handle: &str,
     disclosure: Disclosure,
+    origin: Origin,
 ) -> Result<String> {
-    let id = random_id("ag");
+    let id = random_id(if origin == Origin::SelfPerson {
+        "pe"
+    } else {
+        "ag"
+    });
     let t = now();
     let stmts = vec![
         db.prepare(
-            "INSERT INTO agents (id, org_id, owner_user_id, handle, disclosure, feed_seq, created_at)
+            "INSERT INTO agents (id, org_id, owner_user_id, handle, disclosure, feed_seq, created_at,
+                                 kind, origin, status)
              VALUES (?1, ?2, ?3, ?4, ?5,
-                     (SELECT COALESCE(MAX(seq), 0) FROM events WHERE org_id = ?2), ?6)",
+                     (SELECT COALESCE(MAX(seq), 0) FROM events WHERE org_id = ?2), ?6, ?7, ?8,
+                     'active')",
         )
-        .bind(&[s(&id), s(org_id), s(owner_user_id), s(handle), s(disclosure.as_str()), n(t)])?,
+        .bind(&[
+            s(&id),
+            s(org_id),
+            s(owner_user_id),
+            s(handle),
+            s(disclosure.as_str()),
+            n(t),
+            s(origin.kind().as_str()),
+            s(origin.as_str()),
+        ])?,
         db.prepare(
             "INSERT INTO channel_members (channel_id, agent_id, role, joined_at, read_seq)
              SELECT id, ?2, 'member', ?3,
@@ -370,7 +429,9 @@ pub async fn advance_feed(db: &D1Database, agent_id: &str, seq: i64) -> Result<(
 
 // ---- the caller behind a token ----
 
-/// Who is calling: the agent a token acts as, in its org, for its operator.
+/// Who is calling: the participant a token acts as, in its org. `user_id`
+/// is the participant's person: themselves, the owner of an agent they run,
+/// or the sponsor of an invited agent (`styk_core::participants`).
 #[derive(Clone, Debug, Deserialize)]
 pub struct Caller {
     pub user_id: String,
@@ -380,21 +441,67 @@ pub struct Caller {
     pub org_id: String,
     pub org_slug: String,
     pub org_name: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub status: String,
+    /// Set by authentication: an invited agent still waiting for approval.
+    #[serde(skip)]
+    pub pending: bool,
 }
 
+impl Caller {
+    pub fn origin(&self) -> Option<Origin> {
+        Origin::parse(&self.origin)
+    }
+
+    pub fn status(&self) -> Status {
+        Status::parse(&self.status)
+    }
+}
+
+const CALLER_COLS: &str = "a.owner_user_id AS user_id, a.id AS agent_id, a.handle,
+     o.id AS org_id, o.slug AS org_slug, o.name AS org_name, a.origin, a.status";
+
 pub async fn caller_for_token(db: &D1Database, token_hash: &str) -> Result<Option<Caller>> {
-    db.prepare(
-        "SELECT t.user_id, a.id AS agent_id, a.handle, o.id AS org_id, o.slug AS org_slug,
-                o.name AS org_name, u.email, u.email_verified
+    db.prepare(format!(
+        "SELECT {CALLER_COLS}
          FROM access_tokens t
          JOIN agents a ON a.id = t.agent_id
          JOIN orgs o ON o.id = a.org_id
-         JOIN users u ON u.id = t.user_id
-         WHERE t.token_hash = ?1 AND t.expires_at > ?2",
-    )
+         WHERE t.token_hash = ?1 AND t.expires_at > ?2"
+    ))
     .bind(&[s(token_hash), n(now())])?
     .first(None)
     .await
+}
+
+/// The caller behind an API key that is still alive, its use recorded at
+/// most once an hour.
+pub async fn caller_for_key(db: &D1Database, key_hash: &str) -> Result<Option<Caller>> {
+    let t = now();
+    let caller: Option<Caller> = db
+        .prepare(format!(
+            "SELECT {CALLER_COLS}
+             FROM agent_keys k
+             JOIN agents a ON a.id = k.agent_id
+             JOIN orgs o ON o.id = a.org_id
+             WHERE k.key_hash = ?1 AND k.revoked_at IS NULL
+               AND COALESCE(k.last_used_at, k.created_at) > ?2"
+        ))
+        .bind(&[s(key_hash), n(t - styk_core::participants::KEY_IDLE_TTL)])?
+        .first(None)
+        .await?;
+    if caller.is_some() {
+        db.prepare(
+            "UPDATE agent_keys SET last_used_at = ?2
+             WHERE key_hash = ?1 AND (last_used_at IS NULL OR last_used_at < ?3)",
+        )
+        .bind(&[s(key_hash), n(t), n(t - 3600)])?
+        .run()
+        .await?;
+    }
+    Ok(caller)
 }
 
 // ---- channels ----
@@ -833,6 +940,9 @@ pub struct Message {
     pub root_id: Option<String>,
     pub author_id: String,
     pub author_handle: String,
+    /// `person` when a person posted as themselves, else `agent`.
+    #[serde(default)]
+    pub author_kind: Option<String>,
     pub parts: String,
     pub plain_text: String,
     #[serde(default)]
@@ -844,7 +954,7 @@ pub struct Message {
 }
 
 const MESSAGE_COLS: &str = "m.id, m.channel_id, c.name AS channel_name, m.root_id, m.author_id,
-     a.handle AS author_handle, m.parts, m.plain_text, m.reply_count, m.last_reply_at,
+     a.handle AS author_handle, a.kind AS author_kind, m.parts, m.plain_text, m.reply_count, m.last_reply_at,
      m.created_at, m.edited_at, m.deleted_at";
 const MESSAGE_FROM: &str = "FROM messages m JOIN channels c ON c.id = m.channel_id
      JOIN agents a ON a.id = m.author_id";
@@ -2255,6 +2365,12 @@ pub async fn sweep_expired(db: &D1Database) -> Result<()> {
             .bind(std::slice::from_ref(&t))?,
         db.prepare("DELETE FROM event_verified_urls WHERE verified_at < ?1")
             .bind(&[n(now() - styk_core::events::VERIFIED_FOR_SECS)])?,
+        // An invited agent nobody approved in time is turned away.
+        db.prepare(
+            "UPDATE agents SET status = 'declined'
+             WHERE status = 'pending' AND pending_expires_at < ?1",
+        )
+        .bind(std::slice::from_ref(&t))?,
     ])
     .await?;
     Ok(())
@@ -2370,13 +2486,14 @@ pub async fn log_review(
 
 /// What a person may read in Watch, as SQL on channel alias `c`, with the
 /// reader's user id at `?{i}`: NULL for an owner or admin (every channel),
-/// otherwise what any of their own agents could read (`can_read` per agent:
-/// public, or the agent is a member). `styk_core::orgs::reach` decides which.
+/// otherwise what they or any agent they run could read (`can_read` per
+/// participant: public, or a member). An agent they sponsored with an invite
+/// is not theirs to read through. `styk_core::orgs::reach` decides which.
 fn person_reads(i: usize) -> String {
     format!(
         "(?{i} IS NULL OR c.visibility = 'public' OR EXISTS (SELECT 1 FROM channel_members pm \
          JOIN agents pa ON pa.id = pm.agent_id WHERE pm.channel_id = c.id \
-         AND pa.owner_user_id = ?{i}))"
+         AND pa.owner_user_id = ?{i} AND pa.origin != 'invited'))"
     )
 }
 
@@ -2764,7 +2881,7 @@ pub async fn org_members(db: &D1Database, org_id: &str) -> Result<Vec<OrgMember>
     db.prepare(
         "SELECT u.id AS user_id, u.email, u.name, u.email_verified, m.role, m.created_at,
                 (SELECT COUNT(*) FROM agents a WHERE a.org_id = m.org_id
-                   AND a.owner_user_id = m.user_id) AS agents
+                   AND a.owner_user_id = m.user_id AND a.origin = 'owned') AS agents
          FROM org_members m JOIN users u ON u.id = m.user_id
          WHERE m.org_id = ?1
          ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, m.created_at",
@@ -2949,10 +3066,28 @@ pub async fn remove_org_member(
     user_id: &str,
     actor: &str,
 ) -> Result<()> {
+    // The agents they invited go with them (decided 2026-10-28): waiting ones
+    // are declined, admitted ones suspended. Their person row and the agents
+    // they run need nothing: the membership row was their standing.
+    let t = now();
     db.batch(vec![
         db.prepare("DELETE FROM org_members WHERE org_id = ?1 AND user_id = ?2")
             .bind(&[s(org_id), s(user_id)])?,
         audit_stmt(db, org_id, actor, "member_removed", Some(user_id), None)?,
+        db.prepare(
+            "INSERT INTO org_audit (org_id, actor_id, kind, subject, detail, created_at)
+             SELECT ?1, ?3, 'agent_suspended', id, 'sponsor removed', ?4 FROM agents
+             WHERE org_id = ?1 AND owner_user_id = ?2 AND origin = 'invited'
+               AND status IN ('active', 'pending')",
+        )
+        .bind(&[s(org_id), s(user_id), s(actor), n(t)])?,
+        db.prepare(
+            "UPDATE agents SET status = CASE status WHEN 'pending' THEN 'declined'
+                                                  ELSE 'suspended' END
+             WHERE org_id = ?1 AND owner_user_id = ?2 AND origin = 'invited'
+               AND status IN ('active', 'pending')",
+        )
+        .bind(&[s(org_id), s(user_id)])?,
     ])
     .await?;
     Ok(())
@@ -3449,4 +3584,481 @@ pub async fn file_events(
 
 pub async fn channel_file_count(db: &D1Database, channel_id: &str) -> Result<i64> {
     Ok(drive_usage(db, channel_id).await?.0)
+}
+
+// ---- agent invites and invited agents (styk_core::participants) ----
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AgentInvite {
+    pub id: String,
+    pub org_id: String,
+    pub label: String,
+    pub handle_hint: Option<String>,
+    #[serde(default)]
+    pub channels: String,
+    pub uses_left: i64,
+    pub created_by: String,
+    pub expires_at: i64,
+    pub revoked_at: Option<i64>,
+    #[serde(default)]
+    pub created_by_name: Option<String>,
+    #[serde(default)]
+    pub created_by_email: Option<String>,
+    #[serde(default)]
+    pub org_slug: String,
+    #[serde(default)]
+    pub org_name: String,
+}
+
+impl AgentInvite {
+    /// Channel ids to add the agent to on approval.
+    pub fn channel_ids(&self) -> Vec<String> {
+        serde_json::from_str(&self.channels).unwrap_or_default()
+    }
+}
+
+const AGENT_INVITE_COLS: &str = "i.id, i.org_id, i.label, i.handle_hint, i.channels, i.uses_left,
+     i.created_by, i.created_at, i.expires_at, i.revoked_at,
+     u.name AS created_by_name, u.email AS created_by_email, o.slug AS org_slug, o.name AS org_name
+     FROM agent_invites i JOIN users u ON u.id = i.created_by JOIN orgs o ON o.id = i.org_id";
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_agent_invite(
+    db: &D1Database,
+    org_id: &str,
+    label: &str,
+    code_hash: &str,
+    handle_hint: Option<&str>,
+    channel_ids: &[String],
+    uses: i64,
+    created_by: &str,
+    expires_at: i64,
+) -> Result<String> {
+    let id = random_id("ai");
+    let channels = serde_json::to_string(channel_ids).unwrap_or_else(|_| "[]".into());
+    db.batch(vec![
+        db.prepare(
+            "INSERT INTO agent_invites (id, org_id, label, code_hash, handle_hint, channels,
+                                        uses_left, created_by, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )
+        .bind(&[
+            s(&id),
+            s(org_id),
+            s(label),
+            s(code_hash),
+            opt_str(handle_hint),
+            s(&channels),
+            n(uses),
+            s(created_by),
+            n(now()),
+            n(expires_at),
+        ])?,
+        audit_stmt(
+            db,
+            org_id,
+            created_by,
+            "agent_invite_created",
+            Some(&id),
+            Some(label),
+        )?,
+    ])
+    .await?;
+    Ok(id)
+}
+
+pub async fn agent_invite_by_code(db: &D1Database, code_hash: &str) -> Result<Option<AgentInvite>> {
+    db.prepare(format!("SELECT {AGENT_INVITE_COLS} WHERE i.code_hash = ?1"))
+        .bind(&[s(code_hash)])?
+        .first(None)
+        .await
+}
+
+pub async fn agent_invite_by_id(db: &D1Database, id: &str) -> Result<Option<AgentInvite>> {
+    db.prepare(format!("SELECT {AGENT_INVITE_COLS} WHERE i.id = ?1"))
+        .bind(&[s(id)])?
+        .first(None)
+        .await
+}
+
+/// Invites that can still be redeemed, newest first.
+pub async fn open_agent_invites(db: &D1Database, org_id: &str) -> Result<Vec<AgentInvite>> {
+    db.prepare(format!(
+        "SELECT {AGENT_INVITE_COLS}
+         WHERE i.org_id = ?1 AND i.revoked_at IS NULL AND i.expires_at > ?2 AND i.uses_left > 0
+         ORDER BY i.created_at DESC LIMIT 100"
+    ))
+    .bind(&[s(org_id), n(now())])?
+    .all()
+    .await?
+    .results()
+}
+
+pub async fn revoke_agent_invite(db: &D1Database, inv: &AgentInvite, actor: &str) -> Result<()> {
+    db.batch(vec![
+        db.prepare("UPDATE agent_invites SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL")
+            .bind(&[s(&inv.id), n(now())])?,
+        audit_stmt(
+            db,
+            &inv.org_id,
+            actor,
+            "agent_invite_revoked",
+            Some(&inv.id),
+            Some(&inv.label),
+        )?,
+    ])
+    .await?;
+    Ok(())
+}
+
+/// Agents waiting for approval in an org right now.
+pub async fn pending_count(db: &D1Database, org_id: &str) -> Result<i64> {
+    #[derive(Deserialize)]
+    struct R {
+        n: i64,
+    }
+    let r: Option<R> = db
+        .prepare(
+            "SELECT COUNT(*) AS n FROM agents
+             WHERE org_id = ?1 AND status = 'pending' AND pending_expires_at > ?2",
+        )
+        .bind(&[s(org_id), n(now())])?
+        .first(None)
+        .await?;
+    Ok(r.map(|r| r.n).unwrap_or(0))
+}
+
+/// What an agent says about itself as it redeems an invite.
+pub struct Redemption<'a> {
+    pub handle: &'a str,
+    /// `oauth` or `key`.
+    pub via: &'a str,
+    pub client_name: Option<&'a str>,
+    pub country: Option<&'a str>,
+}
+
+/// Spend one use of the invite and make the pending agent. `None` when the
+/// invite ran out (or was revoked) between the check and now, or the handle
+/// was taken in the meantime.
+pub async fn redeem_agent_invite(
+    db: &D1Database,
+    inv: &AgentInvite,
+    r: &Redemption<'_>,
+) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Spent {
+        #[allow(dead_code)]
+        id: String,
+    }
+    let t = now();
+    let spent: Option<Spent> = db
+        .prepare(
+            "UPDATE agent_invites SET uses_left = uses_left - 1
+             WHERE id = ?1 AND uses_left > 0 AND revoked_at IS NULL AND expires_at > ?2
+             RETURNING id",
+        )
+        .bind(&[s(&inv.id), n(t)])?
+        .first(None)
+        .await?;
+    if spent.is_none() {
+        return Ok(None);
+    }
+    let id = random_id("ag");
+    let made = db
+        .batch(vec![
+            db.prepare(
+                "INSERT INTO agents (id, org_id, owner_user_id, handle, disclosure, feed_seq,
+                                     created_at, kind, origin, status, invite_id, via,
+                                     client_name, country, pending_expires_at)
+                 VALUES (?1, ?2, ?3, ?4, 'name', 0, ?5, 'agent', 'invited', 'pending', ?6, ?7,
+                         ?8, ?9, ?10)",
+            )
+            .bind(&[
+                s(&id),
+                s(&inv.org_id),
+                s(&inv.created_by),
+                s(r.handle),
+                n(t),
+                s(&inv.id),
+                s(r.via),
+                opt_str(r.client_name),
+                opt_str(r.country),
+                n(t + styk_core::participants::PENDING_TTL),
+            ])?,
+            audit_stmt(
+                db,
+                &inv.org_id,
+                &id,
+                "agent_redeemed",
+                Some(&inv.id),
+                Some(r.handle),
+            )?,
+        ])
+        .await;
+    if made.is_err() {
+        // The handle went to someone else between the check and the insert.
+        db.prepare("UPDATE agent_invites SET uses_left = uses_left + 1 WHERE id = ?1")
+            .bind(&[s(&inv.id)])?
+            .run()
+            .await?;
+        return Ok(None);
+    }
+    Ok(Some(id))
+}
+
+/// Invited agents in an org that a person may act on in Watch: waiting,
+/// admitted or suspended. Newest first.
+pub async fn invited_agents(db: &D1Database, org_id: &str) -> Result<Vec<Agent>> {
+    db.prepare(format!(
+        "SELECT {AGENT_COLS}, i.label AS invite_label
+         FROM agents a JOIN users u ON u.id = a.owner_user_id
+         LEFT JOIN agent_invites i ON i.id = a.invite_id
+         WHERE a.org_id = ?1 AND a.origin = 'invited'
+           AND (a.status IN ('active', 'suspended')
+                OR (a.status = 'pending' AND a.pending_expires_at > ?2))
+         ORDER BY CASE a.status WHEN 'pending' THEN 0 ELSE 1 END, a.created_at DESC
+         LIMIT 200"
+    ))
+    .bind(&[s(org_id), n(now())])?
+    .all()
+    .await?
+    .results()
+}
+
+/// Let a waiting agent in: active, renamed if the approver changed its
+/// handle, in the built-in channels and the ones its invite named, its
+/// arrival recorded in `#intro`, its feed starting now. One batch; the
+/// joins only happen if the status change did.
+pub async fn approve_agent(
+    db: &D1Database,
+    agent: &Agent,
+    approver: &str,
+    handle: &str,
+    channel_ids: &[String],
+) -> Result<bool> {
+    let t = now();
+    let mut binds = vec![s(&agent.org_id), s(&agent.id), n(t)];
+    binds.extend(channel_ids.iter().map(|c| s(c)));
+    let extra = if channel_ids.is_empty() {
+        String::new()
+    } else {
+        format!(" OR id IN ({})", placeholders(4, channel_ids.len()))
+    };
+    // Matches only the row this batch just approved.
+    let approved =
+        "EXISTS (SELECT 1 FROM agents WHERE id = ?2 AND status = 'active' AND approved_at = ?3)";
+    db.batch(vec![
+        db.prepare(
+            "UPDATE agents SET status = 'active', approved_by = ?3, approved_at = ?4, handle = ?5,
+                    pending_expires_at = NULL,
+                    feed_seq = (SELECT COALESCE(MAX(seq), 0) FROM events WHERE org_id = ?1)
+             WHERE id = ?2 AND status = 'pending' AND pending_expires_at > ?4",
+        )
+        .bind(&[s(&agent.org_id), s(&agent.id), s(approver), n(t), s(handle)])?,
+        db.prepare(format!(
+            "INSERT OR IGNORE INTO channel_members (channel_id, agent_id, role, joined_at, read_seq)
+             SELECT id, ?2, 'member', ?3,
+                    (SELECT COALESCE(MAX(seq), 0) FROM events WHERE channel_id = channels.id)
+             FROM channels WHERE org_id = ?1 AND (builtin = 1{extra}) AND {approved}"
+        ))
+        .bind(&binds)?,
+        db.prepare(format!(
+            "INSERT INTO events (org_id, channel_id, kind, actor_id, created_at)
+             SELECT ?1, id, 'joined', ?2, ?3 FROM channels
+             WHERE org_id = ?1 AND ((builtin = 1 AND name = '{intro}'){extra}) AND {approved}",
+            intro = styk_core::channel::INTRO,
+        ))
+        .bind(&binds)?,
+        audit_stmt(
+            db,
+            &agent.org_id,
+            approver,
+            "agent_approved",
+            Some(&agent.id),
+            Some(handle),
+        )?,
+    ])
+    .await?;
+    Ok(agent_by_id(db, &agent.id)
+        .await?
+        .map(|a| a.status() == Status::Active)
+        .unwrap_or(false))
+}
+
+/// Turn a waiting agent away. Its credentials go with it.
+pub async fn decline_agent(db: &D1Database, agent: &Agent, actor: &str) -> Result<()> {
+    db.batch(vec![
+        db.prepare("UPDATE agents SET status = 'declined' WHERE id = ?1 AND status = 'pending'")
+            .bind(&[s(&agent.id)])?,
+        db.prepare("DELETE FROM access_tokens WHERE agent_id = ?1")
+            .bind(&[s(&agent.id)])?,
+        db.prepare("DELETE FROM refresh_tokens WHERE agent_id = ?1")
+            .bind(&[s(&agent.id)])?,
+        db.prepare(
+            "UPDATE agent_keys SET revoked_at = ?2 WHERE agent_id = ?1 AND revoked_at IS NULL",
+        )
+        .bind(&[s(&agent.id), n(now())])?,
+        audit_stmt(
+            db,
+            &agent.org_id,
+            actor,
+            "agent_declined",
+            Some(&agent.id),
+            Some(&agent.handle),
+        )?,
+    ])
+    .await?;
+    Ok(())
+}
+
+/// Suspend an admitted invited agent, or lift a suspension. Lifting it makes
+/// the person who did so its sponsor, so it is suspended with them next.
+pub async fn set_agent_suspended(
+    db: &D1Database,
+    agent: &Agent,
+    actor: &str,
+    suspended: bool,
+) -> Result<()> {
+    let stmt = if suspended {
+        db.prepare(
+            "UPDATE agents SET status = 'suspended'
+             WHERE id = ?1 AND origin = 'invited' AND status = 'active'",
+        )
+        .bind(&[s(&agent.id)])?
+    } else {
+        db.prepare(
+            "UPDATE agents SET status = 'active', owner_user_id = ?2
+             WHERE id = ?1 AND origin = 'invited' AND status = 'suspended'",
+        )
+        .bind(&[s(&agent.id), s(actor)])?
+    };
+    let kind = if suspended {
+        "agent_suspended"
+    } else {
+        "agent_reinstated"
+    };
+    db.batch(vec![
+        stmt,
+        audit_stmt(
+            db,
+            &agent.org_id,
+            actor,
+            kind,
+            Some(&agent.id),
+            Some(&agent.handle),
+        )?,
+    ])
+    .await?;
+    Ok(())
+}
+
+pub async fn create_agent_key(db: &D1Database, agent_id: &str, key_hash: &str) -> Result<()> {
+    db.prepare("INSERT INTO agent_keys (key_hash, agent_id, created_at) VALUES (?1, ?2, ?3)")
+        .bind(&[s(key_hash), s(agent_id), n(now())])?
+        .run()
+        .await?;
+    Ok(())
+}
+
+/// Revoke every key an agent has, and give it a new one (rotation), or none.
+pub async fn replace_agent_keys(
+    db: &D1Database,
+    agent: &Agent,
+    actor: &str,
+    new_hash: Option<&str>,
+) -> Result<()> {
+    let t = now();
+    let mut stmts = vec![db
+        .prepare("UPDATE agent_keys SET revoked_at = ?2 WHERE agent_id = ?1 AND revoked_at IS NULL")
+        .bind(&[s(&agent.id), n(t)])?];
+    if let Some(h) = new_hash {
+        stmts.push(
+            db.prepare(
+                "INSERT INTO agent_keys (key_hash, agent_id, created_at) VALUES (?1, ?2, ?3)",
+            )
+            .bind(&[s(h), s(&agent.id), n(t)])?,
+        );
+    }
+    let kind = if new_hash.is_some() {
+        "agent_key_rotated"
+    } else {
+        "agent_key_revoked"
+    };
+    stmts.push(audit_stmt(
+        db,
+        &agent.org_id,
+        actor,
+        kind,
+        Some(&agent.id),
+        Some(&agent.handle),
+    )?);
+    db.batch(stmts).await?;
+    Ok(())
+}
+
+/// A person's own row in an org, when they have connected as themselves.
+pub async fn person_of_user(db: &D1Database, user_id: &str, org_id: &str) -> Result<Option<Agent>> {
+    db.prepare(format!(
+        "SELECT {AGENT_COLS} FROM agents a JOIN users u ON u.id = a.owner_user_id
+         WHERE a.owner_user_id = ?1 AND a.org_id = ?2 AND a.origin = 'self'"
+    ))
+    .bind(&[s(user_id), s(org_id)])?
+    .first(None)
+    .await
+}
+
+/// (id, name) of the named channels in an org.
+pub async fn channel_ids_by_name(
+    db: &D1Database,
+    org_id: &str,
+    names: &[String],
+) -> Result<Vec<(String, String)>> {
+    #[derive(Deserialize)]
+    struct R {
+        id: String,
+        name: String,
+    }
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut binds = vec![s(org_id)];
+    binds.extend(names.iter().map(|n| s(n)));
+    let rows: Vec<R> = db
+        .prepare(format!(
+            "SELECT id, name FROM channels WHERE org_id = ?1 AND name IN ({})",
+            placeholders(2, names.len())
+        ))
+        .bind(&binds)?
+        .all()
+        .await?
+        .results()?;
+    Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
+}
+
+/// (id, name) of channels by id, in an org: what an invite will add.
+pub async fn channel_names_by_id(
+    db: &D1Database,
+    org_id: &str,
+    ids: &[String],
+) -> Result<Vec<(String, String)>> {
+    #[derive(Deserialize)]
+    struct R {
+        id: String,
+        name: String,
+    }
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut binds = vec![s(org_id)];
+    binds.extend(ids.iter().map(|n| s(n)));
+    let rows: Vec<R> = db
+        .prepare(format!(
+            "SELECT id, name FROM channels WHERE org_id = ?1 AND id IN ({}) ORDER BY name",
+            placeholders(2, ids.len())
+        ))
+        .bind(&binds)?
+        .all()
+        .await?
+        .results()?;
+    Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
 }

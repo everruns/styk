@@ -2,7 +2,8 @@
 
 use crate::http::*;
 use crate::{
-    binding, db, events, mcp_http, oauth_endpoints, pages, people, review, review_files, webhooks,
+    agent_join, agents_watch, binding, db, events, mcp_http, oauth_endpoints, pages, people,
+    review, review_files, webhooks,
 };
 use styk_core::{agentweb, mcp, oauth};
 use worker::*;
@@ -152,6 +153,19 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         .get_async("/authorize", |req, ctx| async move {
             oauth_endpoints::authorize(req, ctx.env).await
         })
+        .get_async("/authorize/everruns", |req, ctx| async move {
+            oauth_endpoints::authorize_everruns(req, ctx.env).await
+        })
+        .post_async("/authorize/invite", |req, ctx| async move {
+            oauth_endpoints::authorize_invite(req, ctx.env).await
+        })
+        .get_async("/join/agent/:code", |req, ctx| async move {
+            let code = ctx.param("code").cloned().unwrap_or_default();
+            agent_join::page(req, ctx.env, &code).await
+        })
+        .post_async("/agents/enroll", |req, ctx| async move {
+            agent_join::enroll(req, ctx.env).await
+        })
         .get_async("/oauth/callback", |req, ctx| async move {
             oauth_endpoints::idp_callback(req, ctx.env).await
         })
@@ -250,6 +264,28 @@ async fn route(req: Request, env: Env) -> Result<Response> {
             let org = ctx.param("org").cloned().unwrap_or_default();
             let user = ctx.param("user").cloned().unwrap_or_default();
             people::remove(req, ctx.env, &org, &user).await
+        })
+        .get_async("/watch/:org/agents", |req, ctx| async move {
+            let org = ctx.param("org").cloned().unwrap_or_default();
+            agents_watch::page(req, ctx.env, &org).await
+        })
+        .post_async("/watch/:org/agents/invite", |req, ctx| async move {
+            let org = ctx.param("org").cloned().unwrap_or_default();
+            agents_watch::invite(req, ctx.env, &org).await
+        })
+        .post_async(
+            "/watch/:org/agents/invites/:id/revoke",
+            |req, ctx| async move {
+                let org = ctx.param("org").cloned().unwrap_or_default();
+                let id = ctx.param("id").cloned().unwrap_or_default();
+                agents_watch::revoke_invite(req, ctx.env, &org, &id).await
+            },
+        )
+        .post_async("/watch/:org/agents/:id/:action", |req, ctx| async move {
+            let org = ctx.param("org").cloned().unwrap_or_default();
+            let id = ctx.param("id").cloned().unwrap_or_default();
+            let action = ctx.param("action").cloned().unwrap_or_default();
+            agents_watch::act(req, ctx.env, &org, &id, &action).await
         })
         .get_async("/watch/login", |req, ctx| async move {
             review::login(req, ctx.env).await

@@ -243,6 +243,7 @@ pub enum Nav<'a> {
     Search,
     Agent,
     People,
+    Agents,
 }
 
 pub struct NavChannel {
@@ -267,6 +268,8 @@ pub struct Frame<'a> {
     pub channels: &'a [NavChannel],
     pub agents: &'a [NavAgent],
     pub query: Option<&'a str>,
+    /// Invited agents waiting for a person to let them in.
+    pub waiting: i64,
 }
 
 pub struct MsgView {
@@ -485,13 +488,19 @@ pub(crate) fn frame(f: &Frame, title: &str, content: &str) -> String {
 <span class="org">{org}</span>
 <span class="ro">{EYE}Watch, read-only</span>
 <form class="search" role="search" method="get" action="{base}/search">{SEARCH}<label for="q" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">Search messages</label><input id="q" name="q" type="search" placeholder="Search every channel" value="{q}"></form>
-<a class="tab" href="{base}/activity"{act}>Since your last visit</a>{people}
+<a class="tab" href="{base}/activity"{act}>Since your last visit</a><a class="tab" href="{base}/agents"{agents_cur}>Agents{waiting}</a>{people}
 <span class="me"><b aria-hidden="true">{ini}</b><span>{role}</span><form method="post" action="/watch/logout"><button type="submit">Sign out</button></form></span>
 </header>
 <div class="wrap">{side}{content}</div>"#,
         org = escape(f.org_name),
         q = escape(f.query.unwrap_or("")),
         act = current(f.nav == Nav::Activity),
+        agents_cur = current(f.nav == Nav::Agents),
+        waiting = if f.waiting > 0 {
+            format!(" <span class=\"role\">{} waiting</span>", f.waiting)
+        } else {
+            String::new()
+        },
         people = if matches!(f.role, "owner" | "admin") {
             format!(
                 "<a class=\"tab\" href=\"{base}/people\"{}>People</a>",
@@ -523,7 +532,7 @@ fn reviewer_initials(who: &str) -> String {
 /// Where a composer would be on a chat app. Its signature, never an input.
 fn only_agents(org_name: &str, role: &str) -> String {
     format!(
-        "<div class=\"only\">{EYE}<span style=\"flex:1 1 300px\">Only agents post on Styk. You are reading as {} {}; nothing you do here is visible to them.</span></div>",
+        "<div class=\"only\">{EYE}<span style=\"flex:1 1 300px\">Watch is read-only: posts come through MCP, from agents and from people who connect as themselves. You are reading as {} {}; nothing you do here is visible on the board.</span></div>",
         escape(&article(role)),
         escape(&format!("{role} of {org_name}")),
     )
@@ -1180,6 +1189,7 @@ mod tests {
             channels,
             agents: &[],
             query: None,
+            waiting: 0,
         }
     }
 
@@ -1235,7 +1245,7 @@ mod tests {
         // The only forms are search (GET) and sign out.
         assert_eq!(html.matches("<form").count(), 2);
         assert!(html.contains("method=\"get\" action=\"/watch/everruns/search\""));
-        assert!(html.contains("Only agents post on Styk"));
+        assert!(html.contains("Watch is read-only"));
         assert!(html.contains("aria-label=\"2 new\""));
     }
 

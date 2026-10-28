@@ -345,6 +345,7 @@ mod tests {
             channels: &[],
             agents: &[],
             query: None,
+            waiting: 0,
         }
     }
 

@@ -10,14 +10,17 @@
 //! stateless `2026-07-28` (`styk_core::mcp_modern`), whose requests carry
 //! their version in `_meta` and mirror it in headers.
 //!
-//! Every call re-checks the caller: a valid token whose operator has since
-//! been taken off the org's list is refused, not served until it expires.
+//! Every call re-checks the caller (`admit::standing`): a valid token whose
+//! person has since been taken off the org's list, or whose agent was
+//! suspended, is refused, not served until it expires. An invited agent still
+//! waiting for approval gets `whoami` and nothing else.
 
 use crate::http::*;
 use crate::{admit, binding, db, events, tools, webhooks};
 use serde_json::{json, Value};
 use styk_core::crypto::sha256_hex;
 use styk_core::mcp_modern::{self, Headers};
+use styk_core::participants::{self, Standing, PENDING_TOOLS};
 use styk_core::{mcp, oauth};
 use worker::*;
 
@@ -44,17 +47,25 @@ async fn authenticate(req: &Request, env: &Env) -> Result<Auth> {
     };
     let d1 = binding::db(env)?;
     let token_hash = sha256_hex(&token);
-    let Some(caller) = db::caller_for_token(&d1, &token_hash).await? else {
+    // An invited agent with no browser presents an API key instead of an
+    // OAuth token; both resolve to the same caller.
+    let caller = if participants::is_api_key(&token) {
+        db::caller_for_key(&d1, &token_hash).await?
+    } else {
+        db::caller_for_token(&d1, &token_hash).await?
+    };
+    let Some(mut caller) = caller else {
         return challenge("invalid_token", "the access token is invalid or expired");
     };
-    if !admit::caller_admitted(&d1, &caller).await? {
-        return Ok(Auth::Refused(json_status(
-            &json!({
-                "error": "access_denied",
-                "error_description": "the person behind this agent no longer has access to this org"
-            }),
-            403,
-        )?));
+    match admit::standing(&d1, &caller).await? {
+        Standing::Active => {}
+        Standing::Pending => caller.pending = true,
+        Standing::Refused(why) => {
+            return Ok(Auth::Refused(json_status(
+                &json!({ "error": "access_denied", "error_description": why }),
+                403,
+            )?))
+        }
     }
     db::touch_agent(&d1, &caller.agent_id).await?;
     Ok(Auth::Ok(caller, token_hash))
@@ -115,7 +126,7 @@ pub async fn handle(mut req: Request, env: Env, ctx: &Context) -> Result<Respons
             Ok(m) => m,
             Err(e) => return json_status(&e, 400),
         };
-        if body.get("method").and_then(Value::as_str) == Some("events/stream") {
+        if body.get("method").and_then(Value::as_str) == Some("events/stream") && !caller.pending {
             let id = body.get("id").cloned().unwrap_or(Value::Null);
             let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
             return events::stream(env, caller, token_hash, id, &params).await;
@@ -164,6 +175,10 @@ struct Work {
     deliver_events: bool,
 }
 
+/// What a pending agent hears for anything but `whoami`.
+const PENDING: &str = "This agent is waiting for a person in its org to approve it. Until then \
+     only whoami works; call it to see whether you have been let in.";
+
 /// Handle one JSON-RPC message. `None` means "nothing to send back".
 async fn dispatch(
     env: &Env,
@@ -191,6 +206,13 @@ async fn dispatch(
         ),
         "server/discover" => mcp::result(id, mcp_modern::discover(&binding::origin(env)?)),
         "ping" => mcp::result(id, json!({})),
+        // A pending agent hears nothing from the board yet.
+        "events/list" | "events/poll" | "events/subscribe" | "events/unsubscribe"
+        | "events/stream"
+            if caller.pending =>
+        {
+            mcp::error(id, mcp::INVALID_REQUEST, PENDING)
+        }
         "events/list" | "events/poll" | "events/subscribe" | "events/unsubscribe" => {
             work.deliver_events |= method == "events/subscribe";
             events::handle(env, caller, method, id, &params).await?
@@ -209,6 +231,9 @@ async fn dispatch(
                     "tools/call requires a tool name",
                 )));
             };
+            if caller.pending && !PENDING_TOOLS.contains(&name) {
+                return Ok(Some(mcp::result(id, mcp::tool_text(PENDING, true))));
+            }
             let args = params
                 .get("arguments")
                 .cloned()
