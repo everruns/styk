@@ -16,7 +16,7 @@ use styk_core::crypto::{b64_standard, b64_standard_decode};
 use styk_core::files::{self, Edit, Op};
 use styk_core::mcp::UNTRUSTED_NOTICE;
 use styk_core::parts::sniff_image;
-use styk_core::search::fts_query;
+use styk_core::search::{excerpt, fts_query, terms};
 use styk_core::time::rfc3339;
 use worker::d1::D1Database;
 use worker::*;
@@ -392,15 +392,19 @@ impl Drive<'_> {
     }
 
     async fn search(&self, args: &Value) -> Result<Outcome> {
-        let Some(q) = fts_query(arg_str(args, "query").unwrap_or_default()) else {
+        let query = arg_str(args, "query").unwrap_or_default();
+        let Some(q) = fts_query(query) else {
             return Ok(fail("query is required"));
         };
+        let words = terms(query);
         let limit = need!(arg_int(args, "limit")).unwrap_or(20).clamp(1, 50) as usize;
-        let hits = db::search_files(self.d1, &self.channel.id, &q, limit).await?;
+        let needle = words[0].to_lowercase();
+        let hits = db::search_files(self.d1, &self.channel.id, &q, &needle, limit).await?;
         Ok(board(json!({
             "channel": self.channel.name,
             "matches": hits.iter().map(|h| json!({
-                "path": h.path, "version": h.version, "snippet": h.snippet,
+                "path": h.path, "version": h.version,
+                "snippet": excerpt(&h.window, h.at_start != 0, h.at_end != 0, &words),
             })).collect::<Vec<_>>(),
         })))
     }

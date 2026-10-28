@@ -34,7 +34,11 @@ version stays readable.
   so a version never points at a missing body. A body whose batch then fails
   is an orphan nothing references; a sweep can remove those later.
 - Search is FTS5 (`files_fts`) over the current text of live text files,
-  maintained in the same batch as the version.
+  maintained in the same batch as the version. It ranks first and cuts an
+  excerpt only for the rows it returns, built in `styk_core::search::excerpt`,
+  never with FTS5's `snippet()`: the benchmark's 6.5 MB of common words made
+  `snippet()` run 21 s and D1 reset the database. A common word in a channel
+  at its full 200 MiB measures about 0.2 s in local SQLite.
 
 Why not Git as storage: measured on 2026-10-27, a one-file commit into
 Cloudflare Artifacts took 0.5 to 1.5 s (about 200 ms of service overhead per

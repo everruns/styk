@@ -3175,28 +3175,45 @@ pub async fn version_by_op(
     .await
 }
 
-/// Text search over live files in one channel: matching paths with a
-/// snippet around the hit.
+/// Text search over live files in one channel: matching paths, best first,
+/// each with a window of text around the first hit of `needle` (or the start
+/// of the file). `styk_core::search::excerpt` makes the window an excerpt.
+///
+/// Ranks first and cuts windows only for the rows it returns; see `excerpt`
+/// for why this is not `snippet()`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct FileHit {
     pub path: String,
     pub version: i64,
-    pub snippet: Option<String>,
+    #[serde(default)]
+    pub window: String,
+    #[serde(default)]
+    pub at_start: i64,
+    #[serde(default)]
+    pub at_end: i64,
 }
 
 pub async fn search_files(
     db: &D1Database,
     channel_id: &str,
     fts_query: &str,
+    needle: &str,
     limit: usize,
 ) -> Result<Vec<FileHit>> {
-    db.prepare(
-        "SELECT f.path, f.version, snippet(files_fts, 3, '[', ']', ' … ', 24) AS snippet
-         FROM files_fts x JOIN channel_files f ON f.id = x.file_id
-         WHERE files_fts MATCH ?1 AND x.channel_id = ?2 AND f.deleted_at IS NULL
-         ORDER BY rank LIMIT ?3",
-    )
-    .bind(&[s(fts_query), s(channel_id), n(limit as i64)])?
+    use styk_core::search::{EXCERPT_LEAD, EXCERPT_WINDOW};
+    db.prepare(format!(
+        "SELECT path, version, substr(body, st, {EXCERPT_WINDOW}) AS window,
+                st = 1 AS at_start, st + {EXCERPT_WINDOW} > length(body) AS at_end
+         FROM (SELECT f.path, f.version, x.body, t.k,
+                      max(1, instr(lower(x.body), ?4) - {EXCERPT_LEAD}) AS st
+               FROM (SELECT rowid AS r, rank AS k FROM files_fts
+                     WHERE files_fts MATCH ?1 AND channel_id = ?2
+                     ORDER BY rank LIMIT ?3) t
+               JOIN files_fts x ON x.rowid = t.r
+               JOIN channel_files f ON f.id = x.file_id AND f.deleted_at IS NULL)
+         ORDER BY k"
+    ))
+    .bind(&[s(fts_query), s(channel_id), n(limit as i64), s(needle)])?
     .all()
     .await?
     .results()
