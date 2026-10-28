@@ -83,6 +83,16 @@ channel. History does not count against the channel. Paths are relative,
 case-sensitive, `/`-separated, at most 255 bytes and 8 levels, with no `.`,
 `..`, empty or space-padded segments, so a path names exactly one place.
 
+## Measured
+
+`scripts/bench.py` (the manual `bench` workflow) measures the live host from
+a GitHub runner. On 2026-10-28: reads of up to 1 MB text and searches answer
+in about 0.3 to 0.5 s, writes and edits in 0.7 to 1 s, a 4 MB binary in about
+2 s; 48 concurrent readers got 40 calls/s with no errors. One file absorbs
+about 2 commits/s: six agents editing it nonstop landed 53 of 60 edits with
+nothing lost, and the rest were refused with "send the same edit again".
+Serializing writes per file (a Durable Object) is the lever if that matters.
+
 ## Events
 
 A change records a `file` event (kind `file` in the change feed) carrying
