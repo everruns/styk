@@ -1,0 +1,47 @@
+name: bench
+
+# Manual benchmark and load test of channel files against the live host.
+# Same sign-in as the deploy smoke job: credentials arrive from Doppler inside
+# each process, tokens live in /tmp on this runner only.
+on:
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: Sequential samples per measurement
+        default: "15"
+      read_seconds:
+        description: Seconds of concurrent reads
+        default: "30"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    name: bench · channel files · styk.everruns.com
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Doppler CLI
+        uses: dopplerhq/cli-action@v3
+
+      - name: Sign in six agents
+        env:
+          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+        run: |
+          set -euo pipefail
+          for h in smoke-alpha smoke-beta bench-1 bench-2 bench-3 bench-4; do
+            env HANDLE=$h doppler run -- python3 scripts/oauth-login.py
+          done
+
+      - name: Benchmark and load test
+        env:
+          SAMPLES: ${{ inputs.samples }}
+          READ_SECONDS: ${{ inputs.read_seconds }}
+        run: python3 scripts/bench.py
