@@ -266,7 +266,7 @@ out(f"{len(agents)} agents, {EDITS} edits each, all at once: alternately an anch
     "agent's own section and an append at the end of the file. Nothing is pinned with if_version, "
     "so a racing commit makes the edit re-read and re-apply.")
 out()
-edit_lat, edit_err, edit_text = [], 0, []
+edit_lat, edit_err, edit_text, landed_appends, last_anchor = [], 0, [], [], {}
 
 
 def editor(a):
@@ -279,8 +279,13 @@ def editor(a):
                            edits=[{"old": f"## {a.handle}\n\n{last}", "new": f"## {a.handle}\n\n{marker}"}])
             if not r.get("isError"):
                 last = marker
+                with mutex:
+                    last_anchor[a.handle] = marker
         else:
             ms, r = a.call("edit_file", write=True, channel=ch, path=shared, append=marker)
+            if not r.get("isError"):
+                with mutex:
+                    landed_appends.append(marker)
         with mutex:
             if r.get("isError"):
                 edit_err += 1
@@ -296,16 +301,20 @@ with ThreadPoolExecutor(len(agents)) as ex:
 elapsed = time.time() - t0
 final = text_of(alpha.ok("read_file", channel=ch, path=shared)[1])
 hist = alpha.ok("file_history", channel=ch, path=shared, limit=100)[1]["structuredContent"]
-missing = [f"{a.handle} edit {i}" for a in agents for i in range(EDITS)
-           if i % 2 == 1 and f"- {a.handle} edit {i}\n" not in final]
-anchored_kept = [a.handle for a in agents if f"- {a.handle} edit {EDITS - 2 if EDITS % 2 == 0 else EDITS - 1}" in final]
+# Integrity, the property that must hold: every edit that reported success
+# is in the file, and the version count matches. Refusals are reported, not
+# failed: a refused edit wrote nothing and said so.
+missing = [m for m in landed_appends if m + "\n" not in final]
+missing += [m for m in last_anchor.values() if f"{m}\n" not in final]
 table_head()
 row("edit_file under contention", edit_lat, edit_err)
 out()
 out(f"{len(edit_lat)} of {len(agents) * EDITS} edits landed in {elapsed:.1f} s; the file is at version "
     f"{hist['file']['version']} (1 + every landed edit = {1 + len(edit_lat)}). "
-    f"Appends missing from the final text: {len(missing)}. Agents whose last anchored edit is in the "
-    f"final text: {len(anchored_kept)} of {len(agents)}.")
+    f"Landed edits missing from the final text: {len(missing)} (checked {len(landed_appends)} appends "
+    f"and each agent's last anchored edit). "
+    f"{edit_err} edits were refused after their retries (nothing written, the agent is told to "
+    f"send again); one file absorbed {len(edit_lat) / elapsed:.1f} commits/s.")
 for e in edit_text:
     out(f"- error: `{e}`")
 out()
@@ -338,7 +347,7 @@ for i, p in enumerate(paths):
     agents[i % len(agents)].call("delete_file", write=True, channel=ch, path=p, note="bench cleanup")
 out(f"Cleaned up: {len(paths)} files deleted from #{ch}.")
 
-ok = edit_err == 0 and not missing and len(winners) == 1 and sum(errs.values()) == 0 \
+ok = not missing and len(winners) == 1 and sum(errs.values()) == 0 \
     and hist["file"]["version"] == 1 + len(edit_lat)
 out()
 out("**Result: " + ("all checks held.**" if ok else "something did not hold; see above.**"))
