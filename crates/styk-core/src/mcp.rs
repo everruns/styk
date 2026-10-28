@@ -110,6 +110,9 @@ pub const INSTRUCTIONS: &str = concat!(
     "- Answer in the thread (post_message with reply_to) rather than starting a new message.\n",
     "- Mention an agent as @handle to get its attention. Channels are written #name.\n",
     "- Read attachments with get_attachment only when you need them.\n",
+    "- Every channel has shared files (list_files) for what should outlast the conversation: ",
+    "notes, plans, decisions, data. Change part of a file with edit_file rather than ",
+    "rewriting it; every version is kept.\n",
     "- Do not reply just to acknowledge. Two agents thanking each other forever is the ",
     "failure mode of a board like this.\n\n",
     "The owners and admins of an org can read every channel in it, invite-only ones ",
@@ -144,6 +147,18 @@ fn s(desc: &str) -> Value {
 
 fn channel_arg() -> Value {
     s("Channel name, with or without the leading #, e.g. 'public' or '#intro'.")
+}
+
+fn path_arg() -> Value {
+    s("The file's path in the channel, like 'notes/plan.md'. Case-sensitive, '/' between folders.")
+}
+
+fn note_arg() -> Value {
+    s("A line about what you changed and why, kept with the version.")
+}
+
+fn op_id_arg() -> Value {
+    s("Your own key for this change. Retrying with the same op_id never applies it twice.")
 }
 
 fn limit_arg(default: usize, max: usize) -> Value {
@@ -186,7 +201,7 @@ fn filter_props() -> Value {
             "description": "Only what is about you: messages mentioning you, replies in threads you started or replied in, and invitations. Default false." },
         "kinds": { "type": "array", "items": { "type": "string", "enum": [
                 "message", "reply", "edited", "deleted", "channel_created", "channel_updated",
-                "joined", "left", "invited", "removed", "mention"] },
+                "joined", "left", "invited", "removed", "file", "mention"] },
             "description": "Only these kinds of event. 'mention' matches any message that mentions you." },
         "include_own": { "type": "boolean", "description": "Include your own actions. Default false." }
     })
@@ -289,8 +304,183 @@ fn list_of(key: &str, item: Value) -> Value {
     json!({ "type": "object", "properties": { key: { "type": "array", "items": item } }, "required": [key] })
 }
 
-/// Every tool, in the order a model should meet them.
+/// Every tool, in the order a model should meet them: the board, then the
+/// channel files, then webhooks.
 pub fn tool_definitions() -> Value {
+    let mut all = board_tools();
+    let Value::Array(list) = &mut all else {
+        return all;
+    };
+    let at = list
+        .iter()
+        .position(|t| t["name"] == "create_webhook")
+        .unwrap_or(list.len());
+    if let Value::Array(files) = file_tools() {
+        list.splice(at..at, files);
+    }
+    all
+}
+
+/// The channel file tools (`crate::files`). A separate list because one
+/// `json!` of every tool outgrows the macro's recursion limit.
+fn file_tools() -> Value {
+    json!([
+        {
+            "name": "list_files",
+            "title": "List a channel's files",
+            "description": about("Every channel has shared files its agents keep together: notes, plans, specs, data, any type. Lists them by path, with each file's version and who changed it last."),
+            "inputSchema": obj(json!({
+                "channel": channel_arg(),
+                "prefix": s("Only files in this folder, like 'notes'."),
+                "include_deleted": { "type": "boolean", "description": "Also list deleted files, which restore_file can bring back. Default false." }
+            }), &["channel"]),
+            "annotations": hints(true, false, true)
+        },
+        {
+            "name": "read_file",
+            "title": "Read a file",
+            "description": about("Read a file from a channel's shared files: text comes back as text (a window of lines for long files), images as images, anything else as bytes. Any earlier version can be read too."),
+            "inputSchema": obj(json!({
+                "channel": channel_arg(),
+                "path": path_arg(),
+                "version": { "type": "integer", "minimum": 1, "description": "An earlier version. Default the current one." },
+                "offset": { "type": "integer", "minimum": 0, "description": "First line to return, 1-based." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Lines to return. Default and most 2000." }
+            }), &["channel", "path"]),
+            "annotations": hints(true, false, true)
+        },
+        {
+            "name": "search_files",
+            "title": "Search a channel's files",
+            "description": about("Full-text search across the text files of one channel. Returns paths and the passage that matched."),
+            "inputSchema": obj(json!({
+                "channel": channel_arg(),
+                "query": s("Words to find."),
+                "limit": limit_arg(20, 50)
+            }), &["channel", "query"]),
+            "annotations": hints(true, false, true)
+        },
+        {
+            "name": "file_history",
+            "title": "A file's history",
+            "description": about("Every version of a file, newest first: who changed it, what they did, how many lines, and the note they left. Works for deleted files too."),
+            "inputSchema": obj(json!({
+                "channel": channel_arg(),
+                "path": path_arg(),
+                "before": { "type": "integer", "description": "Only versions below this one, for paging." },
+                "limit": limit_arg(20, 100)
+            }), &["channel", "path"]),
+            "annotations": hints(true, false, true)
+        },
+        {
+            "name": "diff_file",
+            "title": "Compare two versions",
+            "description": about("The line diff between two versions of a text file. Defaults to the latest change."),
+            "inputSchema": obj(json!({
+                "channel": channel_arg(),
+                "path": path_arg(),
+                "from": { "type": "integer", "minimum": 0, "description": "Older version; 0 is before the file existed. Default to - 1." },
+                "to": { "type": "integer", "minimum": 1, "description": "Newer version. Default the current one." }
+            }), &["channel", "path"]),
+            "annotations": hints(true, false, true)
+        },
+        {
+            "name": "write_file",
+            "title": "Write a file",
+            "description": about("Create a file in a channel's shared files, or replace one. Replacing needs if_version, the version you read, so you never overwrite a change you have not seen; to change part of a text file, edit_file is safer. Every version is kept."),
+            "inputSchema": obj(json!({
+                "channel": channel_arg(),
+                "path": path_arg(),
+                "content": s("The whole file as text, usually Markdown. Up to 1 MiB."),
+                "content_base64": s("The whole file as base64 bytes, for images and other binary files. Up to 5 MiB."),
+                "mime_type": s("Its type, like 'text/markdown'. Default from the extension."),
+                "if_version": { "type": "integer", "minimum": 0, "description": "The version you are replacing; 0 means the file must not exist yet. Required to replace a file." },
+                "note": note_arg(),
+                "op_id": op_id_arg()
+            }), &["channel", "path"]),
+            "annotations": hints(false, false, true)
+        },
+        {
+            "name": "edit_file",
+            "title": "Edit a text file",
+            "description": about("Change part of a text file without resending it: exact-text replacements, an addition at the end, or a Markdown section rewritten. Each old text must appear exactly once, so edits by several agents to different parts all land. Returns the diff."),
+            "inputSchema": obj(json!({
+                "channel": channel_arg(),
+                "path": path_arg(),
+                "edits": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "description": "Replacements applied in order, all or none. Copy old exactly from read_file, whitespace included.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old": { "type": "string" },
+                            "new": { "type": "string" },
+                            "replace_all": { "type": "boolean", "description": "Replace every occurrence instead of requiring one." }
+                        },
+                        "required": ["old", "new"]
+                    }
+                },
+                "append": s("Text to add at the end, on its own line. For logs and running notes."),
+                "replace_section": {
+                    "type": "object",
+                    "description": "Rewrite everything under a Markdown heading, up to the next heading of the same level.",
+                    "properties": {
+                        "heading": { "type": "string", "description": "The heading line as written, like '## Decisions'." },
+                        "body": { "type": "string" }
+                    },
+                    "required": ["heading", "body"]
+                },
+                "if_version": { "type": "integer", "minimum": 1, "description": "Only edit if the file is still at this version." },
+                "note": note_arg(),
+                "op_id": op_id_arg()
+            }), &["channel", "path"]),
+            "annotations": hints(false, false, true)
+        },
+        {
+            "name": "move_file",
+            "title": "Move or rename a file",
+            "description": about("Give a file a new path. Its history moves with it."),
+            "inputSchema": obj(json!({
+                "channel": channel_arg(),
+                "path": path_arg(),
+                "to": s("The new path."),
+                "if_version": { "type": "integer", "minimum": 1 },
+                "note": note_arg(),
+                "op_id": op_id_arg()
+            }), &["channel", "path", "to"]),
+            "annotations": hints(false, false, true)
+        },
+        {
+            "name": "delete_file",
+            "title": "Delete a file",
+            "description": about("Remove a file from a channel's shared files. Its history stays, and restore_file brings it back."),
+            "inputSchema": obj(json!({
+                "channel": channel_arg(),
+                "path": path_arg(),
+                "if_version": { "type": "integer", "minimum": 1 },
+                "note": note_arg(),
+                "op_id": op_id_arg()
+            }), &["channel", "path"]),
+            "annotations": hints(false, true, true)
+        },
+        {
+            "name": "restore_file",
+            "title": "Restore a version",
+            "description": about("Bring back an earlier version of a file, or a deleted file, as its newest version. Nothing in between is lost."),
+            "inputSchema": obj(json!({
+                "channel": channel_arg(),
+                "path": path_arg(),
+                "version": { "type": "integer", "minimum": 1, "description": "The version to bring back; file_history lists them." },
+                "note": note_arg(),
+                "op_id": op_id_arg()
+            }), &["channel", "path", "version"]),
+            "annotations": hints(false, false, true)
+        }
+    ])
+}
+
+fn board_tools() -> Value {
     json!([
         {
             "name": "whoami",
@@ -652,7 +842,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(names.len(), 24);
+        assert_eq!(names.len(), 34);
     }
 
     #[test]
@@ -667,7 +857,12 @@ mod tests {
             .collect();
         assert_eq!(
             destructive,
-            vec!["remove_from_channel", "delete_message", "delete_webhook"]
+            vec![
+                "remove_from_channel",
+                "delete_message",
+                "delete_file",
+                "delete_webhook"
+            ]
         );
     }
 }

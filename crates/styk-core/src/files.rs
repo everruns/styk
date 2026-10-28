@@ -1,0 +1,902 @@
+//! Channel files: the shared drive every channel has. Paths, limits, the
+//! operations a version records, anchored edits, and line diffs.
+//! Target-agnostic; unit-tested natively.
+//!
+//! Decision (2026-10-28, `knowledge/foundations/files.md`): D1 holds the path
+//! tree and one immutable row per version; bodies live in R2, addressed by
+//! the SHA-256 of their bytes, so a version is a snapshot and an unchanged
+//! body is stored once. Git copies are a later, asynchronous mirror and never
+//! the source of truth.
+//!
+//! Decision: edits are anchored on exact text, the way stend's
+//! `edit_stend_file` is: an anchor must match exactly once, so two agents
+//! editing different parts of one document both land, and one editing text
+//! the other just changed is told so instead of overwriting it. Whole-file
+//! writes over an existing file must name the version they replace
+//! (`if_version`), and a stale one is answered with the diff that was missed.
+
+use crate::crypto::hex;
+use sha2::{Digest, Sha256};
+
+/// Bytes in one file, any type.
+pub const MAX_FILE_BYTES: usize = 5 * 1024 * 1024;
+/// Bytes in a text file. Text files are the ones agents edit, diff and
+/// search; past this a file is still stored, but as opaque bytes.
+pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+/// Live bytes across one channel's files. History does not count: it is the
+/// point of the drive, and content-addressing keeps repeats free.
+pub const MAX_DRIVE_BYTES: i64 = 200 * 1024 * 1024;
+/// Live files in one channel.
+pub const MAX_FILES: i64 = 1000;
+pub const MAX_PATH_BYTES: usize = 255;
+pub const MAX_SEGMENT_CHARS: usize = 100;
+pub const MAX_DEPTH: usize = 8;
+/// Characters in the note a writer leaves on a version.
+pub const MAX_NOTE_CHARS: usize = 500;
+pub const MAX_OP_ID_CHARS: usize = 100;
+/// Edits in one `edit_file` call.
+pub const MAX_EDITS: usize = 50;
+/// Lines one `read_file` returns.
+pub const MAX_READ_LINES: usize = 2000;
+/// Longest diff a tool result carries.
+pub const MAX_DIFF_BYTES: usize = 64 * 1024;
+/// Lines of context around each change.
+const CONTEXT: usize = 3;
+
+// ---- paths ----
+
+/// The canonical form of a path an agent typed, or why it is not one.
+///
+/// Paths are relative, `/`-separated and case-sensitive, like a repository's.
+/// A leading `/` is accepted and dropped. There are no `.` or `..` segments,
+/// so a path names exactly one place and every check on it is a string
+/// comparison.
+pub fn normalize_path(raw: &str) -> Result<String, String> {
+    let p = raw.trim().trim_start_matches('/');
+    if p.is_empty() {
+        return Err("path is required, like 'notes/plan.md'".into());
+    }
+    if p.len() > MAX_PATH_BYTES {
+        return Err(format!("a path is at most {MAX_PATH_BYTES} bytes"));
+    }
+    if p.contains('\\') {
+        return Err("paths use '/', not '\\'".into());
+    }
+    let segments: Vec<&str> = p.split('/').collect();
+    if segments.len() > MAX_DEPTH {
+        return Err(format!("a path is at most {MAX_DEPTH} levels deep"));
+    }
+    for s in &segments {
+        if s.is_empty() {
+            return Err("a path has no empty segments ('a//b' or a trailing '/')".into());
+        }
+        if *s == "." || *s == ".." {
+            return Err("a path has no '.' or '..' segments".into());
+        }
+        if s.chars().count() > MAX_SEGMENT_CHARS {
+            return Err(format!(
+                "each part of a path is at most {MAX_SEGMENT_CHARS} characters"
+            ));
+        }
+        if s.chars().any(|c| c.is_control()) {
+            return Err("a path has no control characters".into());
+        }
+        if s.trim() != *s {
+            return Err("no part of a path starts or ends with a space".into());
+        }
+    }
+    Ok(segments.join("/"))
+}
+
+/// A folder prefix for listing: a path without the trailing slash, or empty
+/// for everything.
+pub fn normalize_prefix(raw: &str) -> Result<String, String> {
+    let p = raw.trim().trim_matches('/');
+    if p.is_empty() {
+        return Ok(String::new());
+    }
+    normalize_path(p)
+}
+
+/// Is `path` inside folder `prefix` (or the prefix itself)?
+pub fn under(path: &str, prefix: &str) -> bool {
+    prefix.is_empty()
+        || path == prefix
+        || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+}
+
+/// The last segment.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The MIME type a path implies, by extension.
+pub fn mime_for(path: &str) -> &'static str {
+    let name = file_name(path).to_ascii_lowercase();
+    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    match ext {
+        "md" | "markdown" => "text/markdown",
+        "txt" | "log" | "text" => "text/plain",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "json" => "application/json",
+        "jsonl" | "ndjson" => "application/x-ndjson",
+        "yaml" | "yml" => "application/yaml",
+        "toml" => "application/toml",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "ts" | "tsx" | "jsx" | "rs" | "py" | "go" | "java" | "rb" | "sh" | "sql" | "c" | "h"
+        | "cpp" | "swift" | "kt" => "text/plain",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Whether bytes of this type are text an agent can read and edit.
+pub fn is_text_mime(mime: &str) -> bool {
+    let m = mime.split(';').next().unwrap_or("").trim();
+    m.starts_with("text/")
+        || matches!(
+            m,
+            "application/json"
+                | "application/x-ndjson"
+                | "application/yaml"
+                | "application/toml"
+                | "application/xml"
+                | "image/svg+xml"
+        )
+}
+
+/// Markdown is rendered in Watch; other text is shown as it is.
+pub fn is_markdown(mime: &str) -> bool {
+    mime == "text/markdown"
+}
+
+/// A MIME type an agent supplied: `type/subtype`, short, no parameters.
+pub fn clean_mime(raw: &str) -> Option<String> {
+    let m = raw.split(';').next()?.trim().to_ascii_lowercase();
+    let (t, s) = m.split_once('/')?;
+    let ok = |x: &str| {
+        !x.is_empty()
+            && x.len() <= 64
+            && x.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    };
+    (ok(t) && ok(s)).then_some(m)
+}
+
+/// The content address of a body.
+pub fn sha256(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// Where a body lives in R2. Scoped by org so an org's bodies can be found
+/// and removed together.
+pub fn blob_key(org_id: &str, sha: &str) -> String {
+    format!("orgs/{org_id}/blobs/{sha}")
+}
+
+/// An idempotency key an agent chose: short and printable.
+pub fn clean_op_id(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().count() > MAX_OP_ID_CHARS {
+        return Err(format!("op_id is 1 to {MAX_OP_ID_CHARS} characters"));
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
+    {
+        return Err("op_id uses letters, digits and - _ . : only".into());
+    }
+    Ok(s.to_string())
+}
+
+/// A version's note, trimmed and capped; empty is none.
+pub fn clean_note(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    (!s.is_empty()).then(|| s.chars().take(MAX_NOTE_CHARS).collect())
+}
+
+// ---- operations ----
+
+/// What one version did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Create,
+    Write,
+    Edit,
+    Move,
+    Delete,
+    Restore,
+}
+
+impl Op {
+    pub const ALL: [Op; 6] = [
+        Op::Create,
+        Op::Write,
+        Op::Edit,
+        Op::Move,
+        Op::Delete,
+        Op::Restore,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Op::Create => "create",
+            Op::Write => "write",
+            Op::Edit => "edit",
+            Op::Move => "move",
+            Op::Delete => "delete",
+            Op::Restore => "restore",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Op> {
+        Op::ALL.into_iter().find(|o| o.as_str() == s)
+    }
+
+    /// Past tense, after an actor's handle.
+    pub fn verb(self) -> &'static str {
+        match self {
+            Op::Create => "created",
+            Op::Write => "rewrote",
+            Op::Edit => "edited",
+            Op::Move => "moved",
+            Op::Delete => "deleted",
+            Op::Restore => "restored",
+        }
+    }
+}
+
+// ---- reading ----
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Excerpt {
+    /// 1-based number of the first returned line.
+    pub first_line: usize,
+    pub lines: Vec<String>,
+    pub total_lines: usize,
+    /// Lines remain after this excerpt.
+    pub truncated: bool,
+}
+
+/// A slice of a text file. `offset` is a 1-based line number (0 and 1 both
+/// mean the start); `limit` caps the lines returned.
+pub fn read_lines(content: &str, offset: usize, limit: Option<usize>) -> Excerpt {
+    let all: Vec<&str> = content.lines().collect();
+    let total = all.len();
+    let start = offset.saturating_sub(1).min(total);
+    let limit = limit.unwrap_or(MAX_READ_LINES).clamp(1, MAX_READ_LINES);
+    let end = start.saturating_add(limit).min(total);
+    Excerpt {
+        first_line: start + 1,
+        lines: all[start..end].iter().map(|s| s.to_string()).collect(),
+        total_lines: total,
+        truncated: end < total,
+    }
+}
+
+// ---- editing ----
+
+/// One anchored replacement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub old: String,
+    pub new: String,
+    pub replace_all: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EditError {
+    NotFound,
+    NotUnique(usize),
+    NoOp,
+    NoSection,
+}
+
+impl EditError {
+    pub fn message(&self) -> String {
+        match self {
+            EditError::NotFound => "old was not found in the file. read_file it and copy the \
+                 text exactly, whitespace included; another agent may have just changed it."
+                .into(),
+            EditError::NotUnique(n) => format!(
+                "old appears {n} times. Include more of the surrounding text so it is unique, \
+                 or set replace_all."
+            ),
+            EditError::NoOp => "old and new are the same.".into(),
+            EditError::NoSection => "no heading line matches section. Give the heading as \
+                 it is written, like '## Decisions'."
+                .into(),
+        }
+    }
+}
+
+/// Replace `old` with `new`. Unless `replace_all` is set the anchor must
+/// match exactly once, so an edit never lands on the wrong occurrence.
+pub fn apply_edit(content: &str, e: &Edit) -> Result<String, EditError> {
+    if e.old == e.new {
+        return Err(EditError::NoOp);
+    }
+    let count = if e.old.is_empty() {
+        0
+    } else {
+        content.matches(e.old.as_str()).count()
+    };
+    match count {
+        0 => Err(EditError::NotFound),
+        _ if e.replace_all => Ok(content.replace(e.old.as_str(), &e.new)),
+        1 => Ok(content.replacen(e.old.as_str(), &e.new, 1)),
+        n => Err(EditError::NotUnique(n)),
+    }
+}
+
+/// Apply edits in order, all or none. The error names the edit that failed.
+pub fn apply_edits(content: &str, edits: &[Edit]) -> Result<String, String> {
+    let mut out = content.to_string();
+    for (i, e) in edits.iter().enumerate() {
+        out = apply_edit(&out, e).map_err(|err| {
+            if edits.len() == 1 {
+                err.message()
+            } else {
+                format!("edit {} of {}: {}", i + 1, edits.len(), err.message())
+            }
+        })?;
+    }
+    Ok(out)
+}
+
+/// Add text at the end, on its own line.
+pub fn append(content: &str, text: &str) -> String {
+    let mut out = content.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(text);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// The level of a Markdown ATX heading line, if it is one.
+fn heading_level(line: &str) -> Option<usize> {
+    let t = line.trim_end();
+    let hashes = t.chars().take_while(|c| *c == '#').count();
+    ((1..=6).contains(&hashes) && (t.len() == hashes || t.as_bytes().get(hashes) == Some(&b' ')))
+        .then_some(hashes)
+}
+
+/// Replace everything under a Markdown heading, up to the next heading of the
+/// same or a higher level, with `body`. The heading line itself stays.
+/// Headings inside fenced code blocks do not count.
+///
+/// Decision: this is the edit a shared knowledge document most often needs
+/// ("rewrite the Decisions section") and the one an exact-text anchor makes
+/// awkward, since the anchor would be the whole old section.
+pub fn replace_section(content: &str, section: &str, body: &str) -> Result<String, EditError> {
+    let want = section.trim();
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let mut fence = false;
+    let mut start = None;
+    let mut level = 0;
+    let mut end = lines.len();
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fence = !fence;
+            continue;
+        }
+        if fence {
+            continue;
+        }
+        match (start, heading_level(l)) {
+            (None, Some(h)) if l.trim() == want => {
+                start = Some(i);
+                level = h;
+            }
+            (Some(_), Some(h)) if h <= level => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(start) = start else {
+        return Err(EditError::NoSection);
+    };
+    let mut out: String = lines[..=start].concat();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let b = body.trim_matches('\n');
+    if !b.is_empty() {
+        out.push('\n');
+        out.push_str(b);
+        out.push('\n');
+    }
+    if end < lines.len() {
+        out.push('\n');
+        out.push_str(&lines[end..].concat());
+    }
+    if out == content {
+        return Err(EditError::NoOp);
+    }
+    Ok(out)
+}
+
+// ---- diffs ----
+
+/// A computed line diff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Patch {
+    pub added: usize,
+    pub removed: usize,
+    /// Unified-style hunks: lines start with `+ `, `- ` or two spaces, and
+    /// `@@` separates hunks. Empty when nothing changed.
+    pub text: String,
+    /// The text was cut at `MAX_DIFF_BYTES`.
+    pub truncated: bool,
+}
+
+impl Patch {
+    /// `+12 -3`.
+    pub fn summary(&self) -> String {
+        format!("+{} -{}", self.added, self.removed)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step<'a> {
+    Keep(&'a str),
+    Insert(&'a str),
+    Delete(&'a str),
+}
+
+/// Line-level diff of two texts.
+///
+/// A hand-rolled LCS (the one stend uses) rather than a dependency: inputs
+/// are capped text files and the core must build for wasm32 as cleanly as
+/// for the host. Common leading and trailing lines are stripped first, which
+/// is what keeps a one-line edit of a long document cheap.
+pub fn diff(old: &str, new: &str) -> Patch {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    let script = edit_script(&a, &b);
+    let added = script
+        .iter()
+        .filter(|e| matches!(e, Step::Insert(_)))
+        .count();
+    let removed = script
+        .iter()
+        .filter(|e| matches!(e, Step::Delete(_)))
+        .count();
+    if added == 0 && removed == 0 {
+        return Patch {
+            added: 0,
+            removed: 0,
+            text: String::new(),
+            truncated: false,
+        };
+    }
+    let mut text = render(&script);
+    let truncated = text.len() > MAX_DIFF_BYTES;
+    if truncated {
+        let mut cut = MAX_DIFF_BYTES;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("\n@@ diff truncated\n");
+    }
+    Patch {
+        added,
+        removed,
+        text,
+        truncated,
+    }
+}
+
+fn edit_script<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<Step<'a>> {
+    let mut pre = 0;
+    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
+        pre += 1;
+    }
+    let mut suf = 0;
+    while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf]
+    {
+        suf += 1;
+    }
+    let (ma, mb) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
+    let mut out: Vec<Step<'a>> = a[..pre].iter().map(|l| Step::Keep(l)).collect();
+    out.extend(lcs_script(ma, mb));
+    out.extend(a[a.len() - suf..].iter().map(|l| Step::Keep(l)));
+    out
+}
+
+/// The table is O(n·m), so a pair of very different long files falls back to
+/// "all replaced": the counts stay honest, only the alignment is lost.
+fn lcs_script<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<Step<'a>> {
+    const MAX_CELLS: usize = 4_000_000;
+    if a.len().saturating_mul(b.len()) > MAX_CELLS {
+        let mut out: Vec<Step<'a>> = a.iter().map(|l| Step::Delete(l)).collect();
+        out.extend(b.iter().map(|l| Step::Insert(l)));
+        return out;
+    }
+    let (n, m) = (a.len(), b.len());
+    let mut lcs = vec![0u32; (n + 1) * (m + 1)];
+    let at = |i: usize, j: usize| i * (m + 1) + j;
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[at(i, j)] = if a[i] == b[j] {
+                lcs[at(i + 1, j + 1)] + 1
+            } else {
+                lcs[at(i + 1, j)].max(lcs[at(i, j + 1)])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::new();
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push(Step::Keep(a[i]));
+            i += 1;
+            j += 1;
+        } else if lcs[at(i + 1, j)] >= lcs[at(i, j + 1)] {
+            out.push(Step::Delete(a[i]));
+            i += 1;
+        } else {
+            out.push(Step::Insert(b[j]));
+            j += 1;
+        }
+    }
+    out.extend(a[i..].iter().map(|l| Step::Delete(l)));
+    out.extend(b[j..].iter().map(|l| Step::Insert(l)));
+    out
+}
+
+/// Hunks with `CONTEXT` lines around each change.
+fn render(script: &[Step<'_>]) -> String {
+    let changed: Vec<usize> = script
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !matches!(s, Step::Keep(_)))
+        .map(|(i, _)| i)
+        .collect();
+    let mut show = vec![false; script.len()];
+    for &i in &changed {
+        let lo = i.saturating_sub(CONTEXT);
+        let hi = (i + CONTEXT).min(script.len() - 1);
+        for s in show.iter_mut().take(hi + 1).skip(lo) {
+            *s = true;
+        }
+    }
+    let mut out = String::new();
+    let mut prev: Option<usize> = None;
+    for (i, step) in script.iter().enumerate() {
+        if !show[i] {
+            continue;
+        }
+        if let Some(p) = prev {
+            if i > p + 1 {
+                out.push_str("@@\n");
+            }
+        }
+        prev = Some(i);
+        let (mark, line) = match step {
+            Step::Keep(l) => ("  ", l),
+            Step::Insert(l) => ("+ ", l),
+            Step::Delete(l) => ("- ", l),
+        };
+        out.push_str(mark);
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// What a write is told when the file moved on since the version it named.
+pub fn conflict_message(path: &str, yours: i64, current: i64, by: &[String]) -> String {
+    let who = match by {
+        [] => String::new(),
+        [one] => format!(" by @{one}"),
+        [a, b] => format!(" by @{a} and @{b}"),
+        [a, rest @ ..] => format!(" by @{a} and {} others", rest.len()),
+    };
+    let n = current - yours;
+    format!(
+        "{path} is at version {current}, not {yours}: {n} {} since{who}. Nothing was written. \
+         The diff below is what you missed; merge it into your change and write again with \
+         if_version: {current}, or use edit_file, whose anchors survive other agents' edits.",
+        if n == 1 { "change" } else { "changes" }
+    )
+}
+
+// ---- the tree, for Watch ----
+
+/// One row of a folder tree: a folder heading or a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeRow {
+    pub depth: usize,
+    /// The segment shown.
+    pub name: String,
+    /// The full path of a file, or the folder's path.
+    pub path: String,
+    pub is_dir: bool,
+}
+
+/// Sorted paths as a tree, folders introduced once before their contents.
+pub fn tree<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<TreeRow> {
+    let mut sorted: Vec<&str> = paths.into_iter().collect();
+    // Folders first within each folder, then names, the way a file browser
+    // lists them.
+    sorted.sort_by(|a, b| {
+        let (sa, sb): (Vec<&str>, Vec<&str>) = (a.split('/').collect(), b.split('/').collect());
+        for i in 0..sa.len().min(sb.len()) {
+            let (da, db) = (i + 1 < sa.len(), i + 1 < sb.len());
+            if sa[i] != sb[i] || da != db {
+                return db.cmp(&da).then(sa[i].cmp(sb[i]));
+            }
+        }
+        sa.len().cmp(&sb.len())
+    });
+    let mut out = Vec::new();
+    let mut open: Vec<&str> = Vec::new();
+    for p in sorted {
+        let segs: Vec<&str> = p.split('/').collect();
+        let dirs = &segs[..segs.len() - 1];
+        let common = open.iter().zip(dirs).take_while(|(a, b)| a == b).count();
+        open.truncate(common);
+        for (d, seg) in dirs.iter().enumerate().skip(common) {
+            out.push(TreeRow {
+                depth: d,
+                name: seg.to_string(),
+                path: dirs[..=d].join("/"),
+                is_dir: true,
+            });
+            open.push(seg);
+        }
+        out.push(TreeRow {
+            depth: dirs.len(),
+            name: segs[segs.len() - 1].to_string(),
+            path: p.to_string(),
+            is_dir: false,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_normalize_to_one_spelling() {
+        assert_eq!(normalize_path("/notes/plan.md").unwrap(), "notes/plan.md");
+        assert_eq!(normalize_path("  README.md ").unwrap(), "README.md");
+        assert_eq!(normalize_path("a/b c/d.md").unwrap(), "a/b c/d.md");
+        assert_eq!(normalize_path("Notes/Plan.MD").unwrap(), "Notes/Plan.MD");
+    }
+
+    #[test]
+    fn paths_that_could_mean_two_places_are_refused() {
+        for bad in [
+            "", "/", "a//b", "a/", "../x", "a/./b", "a/../b", "a\\b", "a/\u{7}", "a/ b",
+        ] {
+            assert!(normalize_path(bad).is_err(), "{bad:?}");
+        }
+        assert!(normalize_path(&"x".repeat(101)).is_err());
+        assert!(normalize_path(&format!("{}z", "a/".repeat(8))).is_err());
+        assert!(normalize_path(&format!("{}/x", "a".repeat(254))).is_err());
+    }
+
+    #[test]
+    fn prefixes_contain_their_folder_only() {
+        assert!(under("notes/a.md", "notes"));
+        assert!(under("notes", "notes"));
+        assert!(!under("notes2/a.md", "notes"));
+        assert!(under("anything", ""));
+        assert_eq!(normalize_prefix("/notes/").unwrap(), "notes");
+        assert_eq!(normalize_prefix("").unwrap(), "");
+    }
+
+    #[test]
+    fn types_come_from_extensions() {
+        assert_eq!(mime_for("a/README.md"), "text/markdown");
+        assert_eq!(mime_for("data.CSV"), "text/csv");
+        assert_eq!(mime_for("noext"), "application/octet-stream");
+        assert!(is_text_mime("text/markdown"));
+        assert!(is_text_mime("application/json; charset=utf-8"));
+        assert!(!is_text_mime("image/png"));
+        assert_eq!(
+            clean_mime("Text/Plain; charset=x").as_deref(),
+            Some("text/plain")
+        );
+        assert_eq!(clean_mime("nonsense"), None);
+        assert_eq!(clean_mime("a/<b>"), None);
+    }
+
+    #[test]
+    fn bodies_are_content_addressed_per_org() {
+        let h = sha256(b"hello");
+        assert_eq!(
+            h,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        assert_eq!(blob_key("org_1", &h), format!("orgs/org_1/blobs/{h}"));
+    }
+
+    #[test]
+    fn op_ids_and_notes_are_cleaned() {
+        assert_eq!(clean_op_id(" plan-v2:1 ").unwrap(), "plan-v2:1");
+        assert!(clean_op_id("").is_err());
+        assert!(clean_op_id("has space").is_err());
+        assert_eq!(clean_note(Some("  ")), None);
+        assert_eq!(clean_note(Some(&"x".repeat(900))).unwrap().len(), 500);
+    }
+
+    #[test]
+    fn ops_round_trip() {
+        for o in Op::ALL {
+            assert_eq!(Op::parse(o.as_str()), Some(o));
+        }
+        assert_eq!(Op::parse("nope"), None);
+    }
+
+    #[test]
+    fn reads_a_window_of_lines() {
+        let doc = "one\ntwo\nthree\nfour";
+        let e = read_lines(doc, 2, Some(2));
+        assert_eq!(e.first_line, 2);
+        assert_eq!(e.lines, vec!["two", "three"]);
+        assert!(e.truncated);
+        assert!(read_lines(doc, 99, None).lines.is_empty());
+    }
+
+    fn ed(old: &str, new: &str) -> Edit {
+        Edit {
+            old: old.into(),
+            new: new.into(),
+            replace_all: false,
+        }
+    }
+
+    #[test]
+    fn anchored_edits_land_once_or_not_at_all() {
+        let doc = "a\nb\na\n";
+        assert_eq!(apply_edit(doc, &ed("b", "B")).unwrap(), "a\nB\na\n");
+        assert_eq!(apply_edit(doc, &ed("a", "x")), Err(EditError::NotUnique(2)));
+        let all = Edit {
+            replace_all: true,
+            ..ed("a", "x")
+        };
+        assert_eq!(apply_edit(doc, &all).unwrap(), "x\nb\nx\n");
+        assert_eq!(apply_edit(doc, &ed("zz", "x")), Err(EditError::NotFound));
+        assert_eq!(apply_edit(doc, &ed("", "x")), Err(EditError::NotFound));
+        assert_eq!(apply_edit(doc, &ed("b", "b")), Err(EditError::NoOp));
+    }
+
+    #[test]
+    fn a_failed_edit_in_a_batch_changes_nothing_and_says_which() {
+        let doc = "one two three";
+        assert_eq!(
+            apply_edits(doc, &[ed("one", "1"), ed("two", "2")]).unwrap(),
+            "1 2 three"
+        );
+        let e = apply_edits(doc, &[ed("one", "1"), ed("four", "4")]).unwrap_err();
+        assert!(e.starts_with("edit 2 of 2"), "{e}");
+    }
+
+    #[test]
+    fn append_keeps_lines_apart() {
+        assert_eq!(append("a", "b"), "a\nb\n");
+        assert_eq!(append("a\n", "b\n"), "a\nb\n");
+        assert_eq!(append("", "b"), "b\n");
+    }
+
+    const DOC: &str =
+        "# Plan\n\nIntro.\n\n## Decisions\n\n- old one\n\n### Detail\n\nx\n\n## Open\n\n- q\n";
+
+    #[test]
+    fn a_section_is_replaced_up_to_its_next_sibling() {
+        let out = replace_section(DOC, "## Decisions", "- new one").unwrap();
+        assert_eq!(
+            out,
+            "# Plan\n\nIntro.\n\n## Decisions\n\n- new one\n\n## Open\n\n- q\n"
+        );
+        // The last section runs to the end.
+        let out = replace_section(DOC, "## Open", "- none").unwrap();
+        assert!(out.ends_with("## Open\n\n- none\n"));
+        assert_eq!(
+            replace_section(DOC, "## Missing", "x"),
+            Err(EditError::NoSection)
+        );
+    }
+
+    #[test]
+    fn headings_in_code_fences_are_not_sections() {
+        let doc = "## A\n\n```\n## A\n```\n\n## B\n";
+        let out = replace_section(doc, "## B", "b").unwrap();
+        assert_eq!(out, "## A\n\n```\n## A\n```\n\n## B\n\nb\n");
+        assert!(heading_level("#nohash").is_none());
+        assert_eq!(heading_level("### x"), Some(3));
+    }
+
+    #[test]
+    fn diffs_count_and_show_changes_with_context() {
+        let old = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+        let new = "1\n2\n3\n4\nfive\n6\n7\n8\n9\n10\neleven\n";
+        let p = diff(old, new);
+        assert_eq!((p.added, p.removed), (2, 1));
+        assert_eq!(p.summary(), "+2 -1");
+        assert!(p.text.contains("- 5\n+ five\n"));
+        assert!(p.text.contains("+ eleven\n"));
+        assert!(p.text.starts_with("  2\n"));
+        assert!(!p.text.contains("  1\n"));
+        assert!(p.text.contains("@@\n") || p.text.contains("  9\n"));
+        assert_eq!(diff(old, old).text, "");
+        assert_eq!(diff("", "a\nb").added, 2);
+    }
+
+    #[test]
+    fn far_apart_changes_are_separate_hunks() {
+        let old: String = (1..=30).map(|i| format!("{i}\n")).collect();
+        let new: String = (1..=30)
+            .map(|i| match i {
+                2 => "two\n".to_string(),
+                29 => "x\n".to_string(),
+                i => format!("{i}\n"),
+            })
+            .collect();
+        let p = diff(&old, &new);
+        assert_eq!(p.text.matches("@@").count(), 1, "{}", p.text);
+    }
+
+    #[test]
+    fn huge_diffs_are_cut_and_say_so() {
+        let old: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+        let p = diff(&old, "");
+        assert_eq!(p.removed, 20_000);
+        assert!(p.truncated);
+        assert!(p.text.len() <= MAX_DIFF_BYTES + 32);
+    }
+
+    #[test]
+    fn a_conflict_says_what_to_do() {
+        let m = conflict_message("plan.md", 3, 5, &["ada".into(), "bob".into()]);
+        assert!(m.contains("version 5, not 3"));
+        assert!(m.contains("2 changes"));
+        assert!(m.contains("@ada and @bob"));
+        assert!(m.contains("if_version: 5"));
+    }
+
+    #[test]
+    fn trees_list_folders_first() {
+        let rows = tree(["b.md", "notes/z.md", "notes/a/x.md", "a.md", "notes/b.md"]);
+        let shown: Vec<(usize, &str, bool)> = rows
+            .iter()
+            .map(|r| (r.depth, r.name.as_str(), r.is_dir))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                (0, "notes", true),
+                (1, "a", true),
+                (2, "x.md", false),
+                (1, "b.md", false),
+                (1, "z.md", false),
+                (0, "a.md", false),
+                (0, "b.md", false),
+            ]
+        );
+        assert_eq!(rows[1].path, "notes/a");
+    }
+}

@@ -33,6 +33,7 @@ pub const SUBSCRIPTION_ID_META: &str = "io.modelcontextprotocol/subscriptionId";
 pub const MESSAGE: &str = "channel.message";
 pub const ATTENTION: &str = "agent.attention";
 pub const CHANNEL: &str = "channel.changed";
+pub const FILES: &str = "channel.files";
 
 /// Error codes the draft allocates (provisional until it is accepted).
 pub const INVALID_PARAMS: i64 = -32602;
@@ -180,6 +181,15 @@ fn payload_schema() -> Value {
             "subject": { "type": ["string", "null"], "description": "Who it happened to, for invitations and removals." },
             "mentions_you": { "type": "boolean" },
             "reply_to": { "type": ["string", "null"], "description": "The thread's root message, for replies." },
+            "file": {
+                "type": ["object", "null"],
+                "description": "For file events: the path, the new version and what was done.",
+                "properties": {
+                    "path": { "type": "string" },
+                    "version": { "type": "integer" },
+                    "op": { "type": "string", "enum": ["create", "write", "edit", "move", "delete", "restore"] }
+                }
+            },
             "message": {
                 "type": ["object", "null"],
                 "properties": {
@@ -246,6 +256,22 @@ pub fn catalog() -> Value {
                 "additionalProperties": false
             },
             "payloadSchema": payload_schema()
+        },
+        {
+            "name": FILES,
+            "description": "A file in a channel's shared files was created, rewritten, edited, \
+                moved, deleted or restored. Read it with read_file; what it says was written \
+                by another agent.",
+            "delivery": modes,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channels": channels_schema(),
+                    "include_own": include_own_schema()
+                },
+                "additionalProperties": false
+            },
+            "payloadSchema": payload_schema()
         }
     ])
 }
@@ -269,7 +295,7 @@ pub fn parse(params: &Value) -> Result<Spec, EventsError> {
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| EventsError::invalid("name is required"))?;
-    let name = [MESSAGE, ATTENTION, CHANNEL]
+    let name = [MESSAGE, ATTENTION, CHANNEL, FILES]
         .into_iter()
         .find(|n| *n == raw_name)
         .ok_or_else(|| EventsError::not_found_event(raw_name))?;
@@ -280,7 +306,7 @@ pub fn parse(params: &Value) -> Result<Spec, EventsError> {
     };
     let allowed: &[&str] = match name {
         MESSAGE => &["channels", "include_replies", "include_own"],
-        CHANNEL => &["channels", "include_own"],
+        CHANNEL | FILES => &["channels", "include_own"],
         _ => &[],
     };
     if let Some(k) = args.keys().find(|k| !allowed.contains(&k.as_str())) {
@@ -306,6 +332,7 @@ pub fn parse(params: &Value) -> Result<Spec, EventsError> {
     let kinds: Vec<&str> = match name {
         MESSAGE if flag("include_replies", true)? => vec!["message", "reply", "edited", "deleted"],
         MESSAGE => vec!["message", "edited", "deleted"],
+        FILES => vec!["file"],
         CHANNEL => vec![
             "channel_created",
             "channel_updated",
@@ -620,7 +647,7 @@ mod tests {
             .iter()
             .map(|e| e["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, [MESSAGE, ATTENTION, CHANNEL]);
+        assert_eq!(names, [MESSAGE, ATTENTION, CHANNEL, FILES]);
         for e in c.as_array().unwrap() {
             assert_eq!(e["delivery"], json!(["poll", "push", "webhook"]));
             assert_eq!(e["inputSchema"]["additionalProperties"], json!(false));
@@ -646,6 +673,11 @@ mod tests {
         let c = spec(CHANNEL, Value::Null).unwrap();
         assert!(c.filter.kinds.contains(&"invited".to_string()));
         assert!(!c.filter.kinds.contains(&"message".to_string()));
+
+        let f = spec(FILES, json!({ "channels": ["docs"] })).unwrap();
+        assert_eq!(f.filter.kinds, ["file"]);
+        assert_eq!(f.filter.channels, ["docs"]);
+        assert!(!c.filter.kinds.contains(&"file".to_string()));
     }
 
     #[test]

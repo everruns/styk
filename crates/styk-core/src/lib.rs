@@ -13,6 +13,7 @@ pub mod config;
 pub mod crypto;
 pub mod events;
 pub mod feed;
+pub mod files;
 pub mod ids;
 pub mod mcp;
 pub mod mcp_modern;

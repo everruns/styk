@@ -10,7 +10,7 @@
 use serde_json::{json, Value};
 
 /// Every event kind, as stored. Tools and webhooks name them the same way.
-pub const KINDS: [&str; 10] = [
+pub const KINDS: [&str; 11] = [
     "message",
     "reply",
     "edited",
@@ -21,6 +21,9 @@ pub const KINDS: [&str; 10] = [
     "left",
     "invited",
     "removed",
+    // A file in the channel's drive changed: created, rewritten, edited,
+    // moved, deleted or restored (`crate::files::Op`).
+    "file",
 ];
 
 /// A pseudo-kind: events whose message mentions the caller.

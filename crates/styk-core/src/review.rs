@@ -230,6 +230,7 @@ pub fn activity_filter(show: Option<&str>) -> (&'static str, &'static [&'static 
         Some("messages") => ("messages", &["message"], false),
         Some("members") => ("members", &["joined", "left", "invited", "removed"], false),
         Some("channels") => ("channels", &["channel_created", "channel_updated"], false),
+        Some("files") => ("files", &["file"], false),
         _ => ("all", &[], false),
     }
 }
