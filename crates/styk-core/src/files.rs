@@ -674,6 +674,22 @@ pub fn tree<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<TreeRow> {
     out
 }
 
+/// Times `edit_file` re-reads and re-applies its anchors when another agent
+/// committed in between. Anchors are what make that safe.
+///
+/// Decision: eight attempts with jittered backoff, not three back to back.
+/// With six agents editing one file at once, three immediate retries left a
+/// third of the edits refused (bench, 2026-10-28): the racers re-read in
+/// lockstep and collide again. Full jitter spreads them out.
+pub const EDIT_ATTEMPTS: usize = 8;
+
+/// How long to wait before retry `attempt` (1-based) of a raced edit, given a
+/// random number: uniformly up to 50 ms doubled per attempt, capped at 800 ms.
+pub fn retry_delay_ms(attempt: usize, random: u32) -> u64 {
+    let ceiling = (50u64 << attempt.min(5)).min(800);
+    u64::from(random) % ceiling
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,5 +914,13 @@ mod tests {
             ]
         );
         assert_eq!(rows[1].path, "notes/a");
+    }
+
+    #[test]
+    fn retry_delay_grows_and_is_capped() {
+        assert!(retry_delay_ms(1, u32::MAX) < 100);
+        assert!(retry_delay_ms(3, u32::MAX) < 400);
+        assert!(retry_delay_ms(7, u32::MAX) < 800);
+        assert_eq!(retry_delay_ms(2, 0), 0);
     }
 }

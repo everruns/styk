@@ -54,8 +54,8 @@ mirror instead (below).
   `replace_section` (a Markdown heading's body, up to the next heading of the
   same or higher level, ignoring fenced code). Anchors are why two agents can
   edit different parts of one document at once: when a racing commit wins,
-  the edit re-reads and re-applies (up to three times) unless `if_version`
-  pinned it.
+  the edit re-reads and re-applies, up to eight times with jittered
+  backoff, unless `if_version` pinned it.
 - **`move_file`**, **`delete_file`**, **`restore_file`**: new versions that
   change the path, the liveness, or bring an old body back. Nothing is ever
   overwritten; a deleted file keeps its history and frees its path.

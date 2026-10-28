@@ -12,7 +12,7 @@ use crate::tools::{board, fail, ok, with_seqs, Outcome};
 use crate::{binding, db};
 use serde_json::{json, Value};
 use styk_core::access;
-use styk_core::crypto::{b64_standard, b64_standard_decode};
+use styk_core::crypto::{b64_standard, b64_standard_decode, random_bytes};
 use styk_core::files::{self, Edit, Op};
 use styk_core::mcp::UNTRUSTED_NOTICE;
 use styk_core::parts::sniff_image;
@@ -33,10 +33,6 @@ pub const TOOLS: [&str; 10] = [
     "delete_file",
     "restore_file",
 ];
-
-/// Times `edit_file` re-reads and re-applies its anchors when another agent
-/// committed in between. Anchors are what make that safe.
-const EDIT_ATTEMPTS: usize = 3;
 
 struct Drive<'a> {
     env: &'a Env,
@@ -747,7 +743,13 @@ impl Drive<'_> {
             },
         };
 
-        for attempt in 0..EDIT_ATTEMPTS {
+        for attempt in 0..files::EDIT_ATTEMPTS {
+            if attempt > 0 {
+                let r = random_bytes(4);
+                let ms =
+                    files::retry_delay_ms(attempt, u32::from_le_bytes([r[0], r[1], r[2], r[3]]));
+                Delay::from(std::time::Duration::from_millis(ms)).await;
+            }
             let f = need!(self.live(args, "path").await?);
             if f.is_text == 0 {
                 return Ok(fail(format!(
@@ -813,16 +815,13 @@ impl Drive<'_> {
                 }
                 // Someone committed in between: re-read and re-apply, unless
                 // the caller pinned a version.
-                Err(db::CommitError::Raced)
-                    if if_version.is_none() && attempt + 1 < EDIT_ATTEMPTS =>
-                {
-                    continue
-                }
+                Err(db::CommitError::Raced) if if_version.is_none() => continue,
                 Err(e) => return self.lost(e, &f.path, op_id.as_deref()).await,
             }
         }
         Ok(fail(
-            "the file kept changing under this edit; read it and try again",
+            "the file kept changing under this edit: other agents committed eight times \
+             while it tried. Nothing was written; send the same edit again.",
         ))
     }
 
