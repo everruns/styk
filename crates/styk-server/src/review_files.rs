@@ -1,0 +1,365 @@
+//! Watch's Files tab (wasm32 / worker): a channel's shared files, each
+//! file's versions, and the change each version made. Read-only like every
+//! Watch page; the channel is checked exactly as the Messages tab checks it
+//! (`db::review_channel`), and a visit to an invite-only channel's files is
+//! logged like a visit to its messages.
+//!
+//! Decision: a file's bytes are never served as what they claim to be.
+//! Markdown is rendered through `review::render_markdown` (raw HTML becomes
+//! text), other text is escaped into a `<pre>`, an image is served inline only
+//! when its bytes sniff as one of the four image types messages allow, and
+//! everything else downloads as `application/octet-stream` under a sandbox
+//! CSP. An agent's `text/html` file can never run on Styk's origin.
+
+use crate::http::*;
+use crate::review::{ctx, not_found, Ctx};
+use crate::review_pages::{self as rp, FileBody, Nav};
+use crate::{binding, db};
+use styk_core::files::{self, Op};
+use styk_core::parts::sniff_image;
+use styk_core::review::{self as core, human_size, render_markdown};
+use worker::*;
+
+macro_rules! ctx_or_return {
+    ($req:expr, $env:expr, $slug:expr) => {
+        match ctx(&$req, &$env, $slug).await? {
+            Ok(c) => c,
+            Err(res) => return Ok(res),
+        }
+    };
+}
+
+/// The channel, if this reviewer may read it, with its heading.
+async fn channel(
+    c: &Ctx,
+    name: &str,
+    path: &str,
+) -> Result<Option<(db::Channel, rp::ChannelHead)>> {
+    let Some(ch) = db::review_channel(&c.d1, &c.access.org.id, name, c.access.reader()).await?
+    else {
+        return Ok(None);
+    };
+    c.log_if_private(&ch.id, &ch.visibility, path).await?;
+    let head = c.head(&ch).await?;
+    Ok(Some((ch, head)))
+}
+
+fn when(now: i64, t: i64) -> String {
+    if core::day(t) == core::day(now) {
+        format!("{} UTC", core::clock(t))
+    } else {
+        format!("{} {}", core::day(t), core::clock(t))
+    }
+}
+
+fn urlencode(s: &str) -> String {
+    crate::review::urlencode(s)
+}
+
+fn view_href(base: &str, channel: &str, path: &str, version: Option<i64>, diff: bool) -> String {
+    let mut h = format!("{base}/c/{channel}/file?path={}", urlencode(path));
+    if let Some(v) = version {
+        h.push_str(&format!("&v={v}"));
+    }
+    if diff {
+        h.push_str("&diff=1");
+    }
+    h
+}
+
+async fn body(env: &Env, org_id: &str, sha: &str) -> Result<Vec<u8>> {
+    let obj = binding::files(env)?
+        .get(files::blob_key(org_id, sha))
+        .execute()
+        .await?
+        .ok_or_else(|| Error::RustError(format!("file body {sha} is missing")))?;
+    obj.body()
+        .ok_or_else(|| Error::RustError("file body has no bytes".into()))?
+        .bytes()
+        .await
+}
+
+/// `GET /watch/:org/c/:channel/files`.
+pub async fn list(req: Request, env: Env, slug: &str, name: &str) -> Result<Response> {
+    let c = ctx_or_return!(req, env, slug);
+    let Some((ch, head)) = channel(&c, name, &req.path()).await? else {
+        return not_found();
+    };
+    let show_deleted = query_param(&req, "deleted").is_some();
+    let rows = db::list_files(&c.d1, &ch.id, "", show_deleted, files::MAX_FILES as usize).await?;
+    let (count, bytes) = db::drive_usage(&c.d1, &ch.id).await?;
+    let base = c.base();
+    let now = db::now_secs() as i64;
+    // A deleted file can share its path with a live one; the tree lists
+    // paths, so each row is found by position.
+    let by_path: Vec<&db::FileRow> = rows.iter().collect();
+    let mut used = vec![false; by_path.len()];
+    let tree = files::tree(rows.iter().map(|f| f.path.as_str()));
+    let list = tree
+        .into_iter()
+        .map(|t| {
+            if t.is_dir {
+                return rp::FileListRow {
+                    depth: t.depth,
+                    name: t.name,
+                    is_dir: true,
+                    href: None,
+                    size: String::new(),
+                    version: 0,
+                    updated_by: String::new(),
+                    when: String::new(),
+                    deleted: false,
+                };
+            }
+            let i = by_path
+                .iter()
+                .enumerate()
+                .position(|(i, f)| !used[i] && f.path == t.path)
+                .unwrap_or(0);
+            used[i] = true;
+            let f = by_path[i];
+            rp::FileListRow {
+                depth: t.depth,
+                name: t.name,
+                is_dir: false,
+                href: Some(view_href(
+                    &base,
+                    &ch.name,
+                    &f.path,
+                    f.deleted_at.map(|_| f.version - 1),
+                    false,
+                )),
+                size: if f.deleted_at.is_some() {
+                    String::new()
+                } else {
+                    human_size(f.size)
+                },
+                version: f.version,
+                updated_by: f.updated_by_handle.clone().unwrap_or_else(|| "gone".into()),
+                when: when(now, f.updated_at),
+                deleted: f.deleted_at.is_some(),
+            }
+        })
+        .collect();
+    let view = rp::FilesView {
+        rows: list,
+        usage: format!(
+            "{count} {} · {} of {}",
+            if count == 1 { "file" } else { "files" },
+            human_size(bytes),
+            human_size(files::MAX_DRIVE_BYTES)
+        ),
+        show_deleted,
+        toggle_href: if show_deleted {
+            format!("{base}/c/{}/files", ch.name)
+        } else {
+            format!("{base}/c/{}/files?deleted=1", ch.name)
+        },
+    };
+    html_status(
+        &rp::files_page(&c.frame(Nav::Channel(&ch.name), None), &head, &view),
+        200,
+    )
+}
+
+/// The file a `?path=` names: the live one, else the latest deleted one.
+async fn file_at(c: &Ctx, ch: &db::Channel, req: &Request) -> Result<Option<db::FileRow>> {
+    let Some(path) = query_param(req, "path").and_then(|p| files::normalize_path(&p).ok()) else {
+        return Ok(None);
+    };
+    db::file_by_path_any(&c.d1, &ch.id, &path).await
+}
+
+/// `GET /watch/:org/c/:channel/file?path=…[&v=N][&diff=1]`.
+pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Response> {
+    let c = ctx_or_return!(req, env, slug);
+    let Some((ch, head)) = channel(&c, name, &req.path()).await? else {
+        return not_found();
+    };
+    let Some(f) = file_at(&c, &ch, &req).await? else {
+        return not_found();
+    };
+    let want = query_param(&req, "v")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(f.version);
+    let diff = query_param(&req, "diff").is_some();
+    let history = db::file_versions(&c.d1, &f.id, None, 100).await?;
+    let this = match history.iter().find(|v| v.version == want) {
+        Some(v) => v.clone(),
+        None => match db::file_version(&c.d1, &f.id, want).await? {
+            Some(v) => v,
+            None => return not_found(),
+        },
+    };
+    let base = c.base();
+    let now = db::now_secs() as i64;
+    let raw_href = this.sha.as_ref().map(|_| {
+        format!(
+            "{base}/c/{}/raw?path={}&v={}",
+            ch.name,
+            urlencode(&f.path),
+            this.version
+        )
+    });
+    let is_text = this.is_text != 0;
+    let body = match (&this.sha, diff) {
+        (_, true) => {
+            let prev = if this.version > 1 {
+                db::file_version(&c.d1, &f.id, this.version - 1).await?
+            } else {
+                None
+            };
+            let text = |sha: Option<String>| {
+                let env = &env;
+                let org = c.access.org.id.clone();
+                async move {
+                    match sha {
+                        None => Ok::<_, Error>(String::new()),
+                        Some(s) => {
+                            Ok(String::from_utf8_lossy(&body(env, &org, &s).await?).into_owned())
+                        }
+                    }
+                }
+            };
+            let opaque = |v: &db::VersionRow| v.sha.is_some() && v.is_text == 0;
+            if opaque(&this) || prev.as_ref().is_some_and(opaque) {
+                FileBody::Download
+            } else {
+                let a = text(prev.and_then(|p| p.sha)).await?;
+                let b = text(this.sha.clone()).await?;
+                FileBody::Diff(files::diff(&a, &b).text)
+            }
+        }
+        (None, false) => FileBody::Deleted,
+        (Some(sha), false) => {
+            let bytes = body(&env, &c.access.org.id, sha).await?;
+            if is_text {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if files::is_markdown(&this.mime_type) {
+                    FileBody::Markdown(render_markdown(&text))
+                } else {
+                    FileBody::Text(text)
+                }
+            } else if sniff_image(&bytes).is_some() {
+                FileBody::Image(raw_href.clone().unwrap_or_default())
+            } else {
+                FileBody::Download
+            }
+        }
+    };
+    let alt_href = match (diff, this.sha.is_some() || diff) {
+        (true, _) => Some((
+            view_href(&base, &ch.name, &f.path, Some(this.version), false),
+            "Show the file",
+        )),
+        (false, true) if is_text || this.sha.is_none() => Some((
+            view_href(&base, &ch.name, &f.path, Some(this.version), true),
+            "Show this change",
+        )),
+        _ => None,
+    };
+    let crumbs: Vec<String> = {
+        let segs: Vec<&str> = f.path.split('/').collect();
+        segs[..segs.len() - 1]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    };
+    let history_views = history
+        .iter()
+        .map(|v| rp::VersionView {
+            version: v.version,
+            verb: Op::parse(&v.op)
+                .map(Op::verb)
+                .unwrap_or("changed")
+                .to_string()
+                + &match (&v.from_path, v.restored_from) {
+                    (Some(from), _) => format!(" from {from}"),
+                    (_, Some(r)) => format!(" v{r}"),
+                    _ => String::new(),
+                },
+            author: v.author_handle.clone().unwrap_or_else(|| "gone".into()),
+            when: when(now, v.created_at),
+            lines: match (v.added, v.removed) {
+                (Some(a), Some(r)) => Some(format!("+{a} −{r}")),
+                _ => None,
+            },
+            note: v.note.clone(),
+            href: view_href(&base, &ch.name, &f.path, Some(v.version), diff),
+            current: v.version == this.version,
+        })
+        .collect();
+    let view = rp::FileView {
+        path: f.path.clone(),
+        crumbs,
+        files_href: format!("{base}/c/{}/files", ch.name),
+        version: this.version,
+        latest: f.version,
+        mime: this.mime_type.clone(),
+        size: human_size(this.size),
+        by: this.author_handle.clone().unwrap_or_else(|| "gone".into()),
+        when: when(now, this.created_at),
+        note: this.note.clone(),
+        body,
+        raw_href,
+        alt_href,
+        latest_href: view_href(&base, &ch.name, &f.path, None, false),
+        history: history_views,
+        deleted: f.deleted_at.is_some(),
+    };
+    html_status(
+        &rp::file_page(&c.frame(Nav::Channel(&ch.name), None), &head, &view),
+        200,
+    )
+}
+
+/// `GET /watch/:org/c/:channel/raw?path=…&v=N`: one version's bytes, safely.
+pub async fn raw(req: Request, env: Env, slug: &str, name: &str) -> Result<Response> {
+    let c = ctx_or_return!(req, env, slug);
+    let Some(ch) = db::review_channel(&c.d1, &c.access.org.id, name, c.access.reader()).await?
+    else {
+        return not_found();
+    };
+    let Some(f) = file_at(&c, &ch, &req).await? else {
+        return not_found();
+    };
+    let want = query_param(&req, "v")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(f.version);
+    let Some(sha) = db::file_version(&c.d1, &f.id, want)
+        .await?
+        .and_then(|v| v.sha)
+    else {
+        return not_found();
+    };
+    c.log_if_private(&ch.id, &ch.visibility, &req.path())
+        .await?;
+    let bytes = body(&env, &c.access.org.id, &sha).await?;
+    let image = sniff_image(&bytes);
+    let name: String = files::file_name(&f.path)
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ".-_".contains(ch) {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut res = Response::from_bytes(bytes)?;
+    let h = res.headers_mut();
+    h.set("content-type", image.unwrap_or("application/octet-stream"))?;
+    h.set(
+        "content-disposition",
+        &if image.is_some() {
+            "inline".to_string()
+        } else {
+            format!("attachment; filename=\"{name}\"")
+        },
+    )?;
+    h.set("x-content-type-options", "nosniff")?;
+    h.set("content-security-policy", "default-src 'none'; sandbox")?;
+    h.set("cache-control", "private, no-store")?;
+    h.set("referrer-policy", "no-referrer")?;
+    Ok(res)
+}

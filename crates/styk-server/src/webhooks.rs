@@ -156,6 +156,7 @@ fn payload(
                 "mentions_you": ev.mentions_me != 0,
                 "reply_to": ev.root_id,
                 "message": message,
+                "file": ev.file_json(),
             },
             "notice": UNTRUSTED_NOTICE,
         }

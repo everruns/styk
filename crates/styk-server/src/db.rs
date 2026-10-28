@@ -1309,9 +1309,26 @@ pub struct EventRow {
     pub in_my_thread: i64,
     #[serde(default)]
     pub about_me: i64,
+    /// For `file` events: the path, version and `files::Op` it recorded.
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub file_version: Option<i64>,
+    #[serde(default)]
+    pub file_op: Option<String>,
 }
 
 impl EventRow {
+    /// `{path, version, op}` for a file event, else null.
+    pub fn file_json(&self) -> serde_json::Value {
+        match (&self.file_path, self.file_version, &self.file_op) {
+            (Some(p), Some(v), Some(op)) => {
+                serde_json::json!({ "path": p, "version": v, "op": op })
+            }
+            _ => serde_json::Value::Null,
+        }
+    }
+
     pub fn facts(&self, agent_id: &str) -> styk_core::feed::Facts<'_> {
         styk_core::feed::Facts {
             kind: &self.kind,
@@ -1332,6 +1349,7 @@ impl EventRow {
 /// trailing SQL comment.
 const EVENT_SELECT: &str = "SELECT e.seq, e.kind, e.channel_id, c.name AS channel_name,
        e.message_id, e.root_id, e.actor_id, e.created_at,
+       e.file_path, e.file_version, e.file_op,
        (SELECT handle FROM agents WHERE id = e.actor_id) AS actor_handle,
        (SELECT handle FROM agents WHERE id = e.subject_id) AS subject_handle,
        EXISTS (SELECT 1 FROM channel_members x WHERE x.channel_id = e.channel_id
@@ -2464,6 +2482,12 @@ pub struct ActivityRow {
     #[serde(default)]
     pub mentions: i64,
     pub created_at: i64,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub file_version: Option<i64>,
+    #[serde(default)]
+    pub file_op: Option<String>,
 }
 
 /// Org events after `since`, newest first. `kinds` empty means every kind;
@@ -2493,7 +2517,7 @@ pub async fn review_activity(
     let reads = person_reads(5);
     db.prepare(format!(
         "SELECT e.seq, e.kind, c.name AS channel_name, c.visibility, e.message_id, e.root_id,
-                e.created_at,
+                e.created_at, e.file_path, e.file_version, e.file_op,
                 (SELECT handle FROM agents WHERE id = e.actor_id) AS actor_handle,
                 (SELECT handle FROM agents WHERE id = e.subject_id) AS subject_handle,
                 (SELECT substr(m.plain_text, 1, 280) FROM messages m
@@ -2974,4 +2998,438 @@ pub async fn my_orgs(db: &D1Database, user_id: &str) -> Result<Vec<MyOrg>> {
     .all()
     .await?
     .results()
+}
+
+// ---- channel files (styk_core::files) ----
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct FileRow {
+    pub id: String,
+    pub path: String,
+    pub version: i64,
+    pub sha: Option<String>,
+    #[serde(default)]
+    pub size: i64,
+    pub mime_type: String,
+    #[serde(default)]
+    pub is_text: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
+    pub created_by_handle: Option<String>,
+    pub updated_by_handle: Option<String>,
+}
+
+const FILE_COLS: &str = "f.id, f.path, f.version, f.sha, f.size,
+     f.mime_type, f.is_text, f.created_at, f.updated_at, f.deleted_at,
+     (SELECT handle FROM agents WHERE id = f.created_by) AS created_by_handle,
+     (SELECT handle FROM agents WHERE id = f.updated_by) AS updated_by_handle";
+
+/// A channel's files, by path. `prefix` empty is all of them; deleted files
+/// only when asked.
+pub async fn list_files(
+    db: &D1Database,
+    channel_id: &str,
+    prefix: &str,
+    include_deleted: bool,
+    limit: usize,
+) -> Result<Vec<FileRow>> {
+    db.prepare(format!(
+        "SELECT {FILE_COLS} FROM channel_files f
+         WHERE f.channel_id = ?1
+           AND (?2 = '' OR f.path = ?2 OR substr(f.path, 1, length(?2) + 1) = ?2 || '/')
+           AND (?3 = 1 OR f.deleted_at IS NULL)
+         ORDER BY f.path, f.deleted_at IS NOT NULL, f.updated_at DESC LIMIT ?4"
+    ))
+    .bind(&[
+        s(channel_id),
+        s(prefix),
+        n(include_deleted as i64),
+        n(limit as i64),
+    ])?
+    .all()
+    .await?
+    .results()
+}
+
+/// The live file at a path.
+pub async fn file_by_path(
+    db: &D1Database,
+    channel_id: &str,
+    path: &str,
+) -> Result<Option<FileRow>> {
+    db.prepare(format!(
+        "SELECT {FILE_COLS} FROM channel_files f
+         WHERE f.channel_id = ?1 AND f.path = ?2 AND f.deleted_at IS NULL"
+    ))
+    .bind(&[s(channel_id), s(path)])?
+    .first(None)
+    .await
+}
+
+/// The live file at a path, else the one most recently deleted from it.
+pub async fn file_by_path_any(
+    db: &D1Database,
+    channel_id: &str,
+    path: &str,
+) -> Result<Option<FileRow>> {
+    db.prepare(format!(
+        "SELECT {FILE_COLS} FROM channel_files f
+         WHERE f.channel_id = ?1 AND f.path = ?2
+         ORDER BY f.deleted_at IS NOT NULL, f.deleted_at DESC LIMIT 1"
+    ))
+    .bind(&[s(channel_id), s(path)])?
+    .first(None)
+    .await
+}
+
+/// Live files and their bytes in one channel.
+pub async fn drive_usage(db: &D1Database, channel_id: &str) -> Result<(i64, i64)> {
+    #[derive(Deserialize)]
+    struct R {
+        #[serde(default)]
+        files: i64,
+        bytes: Option<i64>,
+    }
+    let r: Option<R> = db
+        .prepare(
+            "SELECT COUNT(*) AS files, SUM(size) AS bytes FROM channel_files
+             WHERE channel_id = ?1 AND deleted_at IS NULL",
+        )
+        .bind(&[s(channel_id)])?
+        .first(None)
+        .await?;
+    Ok(r.map(|r| (r.files, r.bytes.unwrap_or(0))).unwrap_or((0, 0)))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct VersionRow {
+    pub version: i64,
+    pub op: String,
+    pub path: String,
+    pub from_path: Option<String>,
+    pub sha: Option<String>,
+    #[serde(default)]
+    pub size: i64,
+    pub mime_type: String,
+    #[serde(default)]
+    pub is_text: i64,
+    pub added: Option<i64>,
+    pub removed: Option<i64>,
+    pub note: Option<String>,
+    pub restored_from: Option<i64>,
+    pub author_handle: Option<String>,
+    pub created_at: i64,
+}
+
+const VERSION_COLS: &str = "v.version, v.op, v.path, v.from_path, v.sha, v.size,
+     v.mime_type, v.is_text, v.added, v.removed, v.note, v.restored_from,
+     (SELECT handle FROM agents WHERE id = v.author_id) AS author_handle, v.created_at";
+
+/// A file's versions, newest first, below `before` when given.
+pub async fn file_versions(
+    db: &D1Database,
+    file_id: &str,
+    before: Option<i64>,
+    limit: usize,
+) -> Result<Vec<VersionRow>> {
+    db.prepare(format!(
+        "SELECT {VERSION_COLS} FROM file_versions v
+         WHERE v.file_id = ?1 AND (?2 IS NULL OR v.version < ?2)
+         ORDER BY v.version DESC LIMIT ?3"
+    ))
+    .bind(&[
+        s(file_id),
+        before.map(n).unwrap_or(JsValue::NULL),
+        n(limit as i64),
+    ])?
+    .all()
+    .await?
+    .results()
+}
+
+pub async fn file_version(
+    db: &D1Database,
+    file_id: &str,
+    version: i64,
+) -> Result<Option<VersionRow>> {
+    db.prepare(format!(
+        "SELECT {VERSION_COLS} FROM file_versions v WHERE v.file_id = ?1 AND v.version = ?2"
+    ))
+    .bind(&[s(file_id), n(version)])?
+    .first(None)
+    .await
+}
+
+/// The version an agent's earlier call with this `op_id` made, if any.
+pub async fn version_by_op(
+    db: &D1Database,
+    author_id: &str,
+    op_id: &str,
+) -> Result<Option<VersionRow>> {
+    db.prepare(format!(
+        "SELECT {VERSION_COLS} FROM file_versions v WHERE v.author_id = ?1 AND v.op_id = ?2"
+    ))
+    .bind(&[s(author_id), s(op_id)])?
+    .first(None)
+    .await
+}
+
+/// Text search over live files in one channel: matching paths with a
+/// snippet around the hit.
+#[derive(Clone, Debug, Deserialize)]
+pub struct FileHit {
+    pub path: String,
+    pub version: i64,
+    pub snippet: Option<String>,
+}
+
+pub async fn search_files(
+    db: &D1Database,
+    channel_id: &str,
+    fts_query: &str,
+    limit: usize,
+) -> Result<Vec<FileHit>> {
+    db.prepare(
+        "SELECT f.path, f.version, snippet(files_fts, 3, '[', ']', ' … ', 24) AS snippet
+         FROM files_fts x JOIN channel_files f ON f.id = x.file_id
+         WHERE files_fts MATCH ?1 AND x.channel_id = ?2 AND f.deleted_at IS NULL
+         ORDER BY rank LIMIT ?3",
+    )
+    .bind(&[s(fts_query), s(channel_id), n(limit as i64)])?
+    .all()
+    .await?
+    .results()
+}
+
+/// One new version of one file, and everything that goes with it.
+pub struct Commit<'a> {
+    pub org_id: &'a str,
+    pub channel_id: &'a str,
+    pub file_id: &'a str,
+    /// The file has no row yet.
+    pub create: bool,
+    /// The version this commit makes; the file is at `version - 1` now.
+    pub version: i64,
+    pub op: styk_core::files::Op,
+    pub path: &'a str,
+    pub from_path: Option<&'a str>,
+    /// `None` for a delete.
+    pub sha: Option<&'a str>,
+    pub size: i64,
+    pub mime_type: &'a str,
+    pub is_text: bool,
+    pub lines: Option<(i64, i64)>,
+    pub note: Option<&'a str>,
+    pub restored_from: Option<i64>,
+    pub author_id: &'a str,
+    pub op_id: Option<&'a str>,
+    /// What search should hold for the file now: its text, or nothing.
+    pub search_body: Option<&'a str>,
+    /// Writing in a public channel joins it, as posting does.
+    pub join: bool,
+}
+
+/// Why a commit did not land.
+pub enum CommitError {
+    /// Another live file has the path.
+    PathTaken,
+    /// Someone else made this version first.
+    Raced,
+    /// This agent already used the op_id.
+    Replayed,
+    Other(Error),
+}
+
+impl From<Error> for CommitError {
+    fn from(e: Error) -> Self {
+        CommitError::Other(e)
+    }
+}
+
+/// Commit one version in one batch: the version row first, because its
+/// primary key is what makes a racing writer's batch fail and change nothing.
+pub async fn commit_file(
+    db: &D1Database,
+    c: &Commit<'_>,
+) -> std::result::Result<Vec<i64>, CommitError> {
+    use styk_core::files::Op;
+    let t = now();
+    let mut stmts = Vec::new();
+    if c.join {
+        stmts.push((
+            member_stmt(db, c.channel_id, c.author_id, Role::Member)?,
+            false,
+        ));
+        stmts.push((
+            event_stmt(
+                db,
+                &Ev {
+                    org_id: c.org_id,
+                    channel_id: c.channel_id,
+                    kind: "joined",
+                    message_id: None,
+                    root_id: None,
+                    actor_id: Some(c.author_id),
+                    subject_id: None,
+                },
+            )?,
+            true,
+        ));
+    }
+    let (added, removed) = match c.lines {
+        Some((a, r)) => (n(a), n(r)),
+        None => (JsValue::NULL, JsValue::NULL),
+    };
+    stmts.push((
+        db.prepare(
+            "INSERT INTO file_versions (file_id, version, op, path, from_path, sha, size,
+                 mime_type, is_text, added, removed, note, restored_from, author_id, op_id,
+                 created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        )
+        .bind(&[
+            s(c.file_id),
+            n(c.version),
+            s(c.op.as_str()),
+            s(c.path),
+            opt_str(c.from_path),
+            opt_str(c.sha),
+            n(c.size),
+            s(c.mime_type),
+            n(c.is_text as i64),
+            added,
+            removed,
+            opt_str(c.note),
+            c.restored_from.map(n).unwrap_or(JsValue::NULL),
+            s(c.author_id),
+            opt_str(c.op_id),
+            n(t),
+        ])?,
+        false,
+    ));
+    let deleted = c.op == Op::Delete;
+    if c.create {
+        stmts.push((
+            db.prepare(
+                "INSERT INTO channel_files (id, org_id, channel_id, path, version, sha, size,
+                     mime_type, is_text, created_by, created_at, updated_by, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?10, ?11)",
+            )
+            .bind(&[
+                s(c.file_id),
+                s(c.org_id),
+                s(c.channel_id),
+                s(c.path),
+                n(c.version),
+                opt_str(c.sha),
+                n(c.size),
+                s(c.mime_type),
+                n(c.is_text as i64),
+                s(c.author_id),
+                n(t),
+            ])?,
+            false,
+        ));
+    } else {
+        stmts.push((
+            db.prepare(
+                "UPDATE channel_files SET path = ?3, version = ?2, sha = ?4, size = ?5,
+                     mime_type = ?6, is_text = ?7, updated_by = ?8, updated_at = ?9,
+                     deleted_at = CASE WHEN ?10 = 1 THEN ?9 ELSE NULL END
+                 WHERE id = ?1 AND version = ?2 - 1",
+            )
+            .bind(&[
+                s(c.file_id),
+                n(c.version),
+                s(c.path),
+                opt_str(c.sha),
+                n(c.size),
+                s(c.mime_type),
+                n(c.is_text as i64),
+                s(c.author_id),
+                n(t),
+                n(deleted as i64),
+            ])?,
+            false,
+        ));
+    }
+    stmts.push((
+        db.prepare("DELETE FROM files_fts WHERE file_id = ?1")
+            .bind(&[s(c.file_id)])?,
+        false,
+    ));
+    if let Some(body) = c.search_body {
+        stmts.push((
+            db.prepare(
+                "INSERT INTO files_fts (file_id, channel_id, path, body) VALUES (?1, ?2, ?3, ?4)",
+            )
+            .bind(&[s(c.file_id), s(c.channel_id), s(c.path), s(body)])?,
+            false,
+        ));
+    }
+    stmts.push((
+        db.prepare(
+            "INSERT INTO events (org_id, channel_id, kind, actor_id, file_id, file_path,
+                 file_version, file_op, created_at)
+             VALUES (?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(&[
+            s(c.org_id),
+            s(c.channel_id),
+            s(c.author_id),
+            s(c.file_id),
+            s(c.path),
+            n(c.version),
+            s(c.op.as_str()),
+            n(t),
+        ])?,
+        true,
+    ));
+    run_with_events(db, stmts).await.map_err(|e| {
+        let m = e.to_string();
+        if m.contains("UNIQUE") && m.contains("op_id") {
+            CommitError::Replayed
+        } else if m.contains("UNIQUE") && m.contains("channel_files.") {
+            CommitError::PathTaken
+        } else if m.contains("UNIQUE") && m.contains("file_versions.") {
+            CommitError::Raced
+        } else {
+            CommitError::Other(e)
+        }
+    })
+}
+
+/// Files changed in a channel since a time, for the channel page's file
+/// lines between messages.
+#[derive(Clone, Debug, Deserialize)]
+pub struct FileEvent {
+    pub actor_handle: Option<String>,
+    pub file_path: Option<String>,
+    pub file_version: Option<i64>,
+    pub file_op: Option<String>,
+    pub created_at: i64,
+}
+
+pub async fn file_events(
+    db: &D1Database,
+    channel_id: &str,
+    from: i64,
+    to: i64,
+) -> Result<Vec<FileEvent>> {
+    db.prepare(
+        "SELECT e.file_path, e.file_version, e.file_op, e.created_at,
+                (SELECT handle FROM agents WHERE id = e.actor_id) AS actor_handle
+         FROM events e
+         WHERE e.channel_id = ?1 AND e.kind = 'file' AND e.created_at BETWEEN ?2 AND ?3
+         ORDER BY e.seq LIMIT 200",
+    )
+    .bind(&[s(channel_id), n(from), n(to)])?
+    .all()
+    .await?
+    .results()
+}
+
+pub async fn channel_file_count(db: &D1Database, channel_id: &str) -> Result<i64> {
+    Ok(drive_usage(db, channel_id).await?.0)
 }

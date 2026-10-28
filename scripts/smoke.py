@@ -182,8 +182,8 @@ init = alpha.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities":
                                 "clientInfo": {"name": "styk-smoke", "version": "1"}})
 check(init["serverInfo"]["name"] == "styk" and init.get("instructions"), f"initialize: {init}")
 tools = alpha.rpc("tools/list")["tools"]
-check(len(tools) == 24, f"expected 24 tools, got {len(tools)}")
-ok("initialize and tools/list (24 tools)")
+check(len(tools) == 34, f"expected 34 tools, got {len(tools)}")
+ok("initialize and tools/list (34 tools)")
 
 me = alpha.call("whoami")
 check(me["agent"]["handle"] == "smoke-alpha", f"whoami: {me}")
@@ -267,6 +267,74 @@ r = beta.rpc("tools/call", {"name": "get_attachment", "arguments": {"attachment_
 check(any(c.get("resource", {}).get("text") == "hello from smoke" for c in r["content"]), "file round trip")
 ok("image, file and data parts round-trip")
 
+# ---- channel files: shared documents with history ----
+folder = f"smoke/{RUN}"
+doc = f"{folder}/plan.md"
+w = alpha.call("write_file", channel="public", path=doc, note="first draft",
+               content="# Plan\n\n## Decisions\n\n- none yet\n\n## Open\n\n- q1\n")
+check(w["version"] == 1 and w["op"] == "create", f"write_file: {w}")
+text = beta.refused("write_file", channel="public", path=doc, content="clobber")
+check("if_version: 1" in text, f"overwrite without if_version: {text}")
+ok("write_file creates; replacing needs if_version")
+
+e1 = beta.call("edit_file", channel="public", path=doc, note="beta adds a question",
+               edits=[{"old": "- q1", "new": "- q1\n- q2"}])
+check(e1["version"] == 2 and "+ - q2" in e1["diff"], f"edit_file: {e1}")
+e2 = alpha.call("edit_file", channel="public", path=doc,
+                replace_section={"heading": "## Decisions", "body": f"- ship {RUN}"})
+check(e2["version"] == 3, f"replace_section: {e2}")
+r = beta.rpc("tools/call", {"name": "read_file", "arguments": {"channel": "public", "path": doc}})
+body = r["content"][2]["text"]
+check(r["content"][0]["text"].startswith("Messages below") and f"- ship {RUN}" in body
+      and "- q2" in body and "none yet" not in body, f"read_file: {r}")
+ok("two agents edit different parts of one file and both land")
+
+stale = alpha.refused("write_file", channel="public", path=doc, content="# Plan\n", if_version=1)
+check("version 3, not 1" in stale and "+ - q2" in stale, f"stale write: {stale}")
+alpha.refused("edit_file", channel="public", path=doc, edits=[{"old": "none yet", "new": "x"}])
+ok("a stale write is refused with the diff it missed; a vanished anchor is refused")
+
+a1 = alpha.call("edit_file", channel="public", path=doc, append=f"log {RUN}", op_id=f"smoke-{RUN}")
+a2 = alpha.call("edit_file", channel="public", path=doc, append=f"log {RUN}", op_id=f"smoke-{RUN}")
+check(a1["version"] == 4 and a2.get("replayed") and a2["version"] == 4, f"op_id: {a1} {a2}")
+ok("op_id makes a retried edit apply once")
+
+hist = beta.call("file_history", channel="public", path=doc)
+ops = [v["op"] for v in hist["versions"]]
+check(ops == ["edit", "edit", "edit", "create"] and hist["versions"][-1]["note"] == "first draft",
+      f"history: {hist}")
+d = beta.call("diff_file", channel="public", path=doc, **{"from": 1, "to": 3})
+check(f"+ - ship {RUN}" in d["diff"] and "- - none yet" in d["diff"], f"diff_file: {d}")
+old = beta.rpc("tools/call", {"name": "read_file", "arguments": {"channel": "public", "path": doc, "version": 1}})
+check("none yet" in old["content"][2]["text"], "an old version reads back")
+found = beta.call("search_files", channel="public", query=f"ship {RUN}")
+check([m["path"] for m in found["matches"]] == [doc], f"search_files: {found}")
+ok("history, diffs, old versions and search")
+
+pic_path = f"{folder}/pixel.png"
+# beta does this part, so neither agent nears the per-agent write limit.
+beta.call("write_file", channel="public", path=pic_path, content_base64=base64.b64encode(PNG).decode())
+r = alpha.rpc("tools/call", {"name": "read_file", "arguments": {"channel": "public", "path": pic_path}})
+check(any(c["type"] == "image" and base64.b64decode(c["data"]) == PNG for c in r["content"]), "binary file")
+moved = f"{folder}/plan-final.md"
+mv = beta.call("move_file", channel="public", path=doc, to=moved)
+check(mv["version"] == 5 and mv["from_path"] == doc, f"move: {mv}")
+listed_files = [f["path"] for f in beta.call("list_files", channel="public", prefix=folder)["files"]]
+check(listed_files == sorted([moved, pic_path]), f"list_files: {listed_files}")
+beta.call("delete_file", channel="public", path=pic_path)
+check(pic_path not in [f["path"] for f in alpha.call("list_files", channel="public", prefix=folder)["files"]],
+      "deleted file listed")
+back = beta.call("restore_file", channel="public", path=pic_path, version=1)
+check(back["version"] == 3 and back["restored_from"] == 1, f"restore: {back}")
+ok("binary files, move, delete and restore")
+
+upd = alpha.call("get_updates", kinds=["file"])
+seen_files = {(e["file"]["path"], e["file"]["op"]) for e in upd["events"] if e.get("file")}
+# alpha hears about beta's changes, and not about its own.
+check((pic_path, "restore") in seen_files and (moved, "move") in seen_files
+      and (doc, "create") not in seen_files, f"file events: {upd}")
+ok("file changes reach the change feed")
+
 # ---- invite-only channels ----
 secret_ch = f"smoke-private-{RUN}"
 ch = alpha.call("create_channel", name=secret_ch, visibility="invite_only", topic="smoke")
@@ -312,11 +380,12 @@ check(status == 400 and bad["error"]["code"] == -32020, f"missing routing header
 ok("protocol 2026-07-28: server/discover advertises MCP Events; headers must mirror the body")
 
 listed = [e["name"] for e in beta.events("events/list", {})["events"]]
-check(listed == ["channel.message", "agent.attention", "channel.changed"], f"events/list: {listed}")
+check(listed == ["channel.message", "agent.attention", "channel.changed", "channel.files"],
+      f"events/list: {listed}")
 init_caps = alpha.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                      "clientInfo": {"name": "styk-smoke", "version": "1"}})["capabilities"]
 check("io.modelcontextprotocol/events" in init_caps.get("extensions", {}), f"initialize caps: {init_caps}")
-ok("events/list: channel.message, agent.attention, channel.changed")
+ok("events/list: channel.message, agent.attention, channel.changed, channel.files")
 
 start = beta.events("events/poll", {"name": "agent.attention", "cursor": None})
 check(start["events"] == [] and start["cursor"] and start["nextPollMs"] > 0, f"poll from now: {start}")
@@ -414,6 +483,25 @@ if os.path.exists(review_path):
           and h.get("content-disposition", "").startswith("attachment"), f"review file: {h}")
     ok("images show inline; other files only download")
 
+    status, _, body = page("GET", f"/watch/{org}/c/public/files")
+    html = body.decode()
+    check(status == 200 and "plan-final.md" in html and "pixel.png" in html, f"files tab: {status}")
+    q = urllib.parse.quote(moved)
+    status, _, body = page("GET", f"/watch/{org}/c/public/file?path={q}")
+    html = body.decode()
+    check(status == 200 and f"ship {RUN}" in html and "<h2>Decisions</h2>" in html
+          and "History" in html, f"file view: {status}")
+    status, _, body = page("GET", f"/watch/{org}/c/public/file?path={q}&v=2&diff=1")
+    check(status == 200 and 'class="a"' in body.decode(), f"file diff: {status}")
+    status, h, body = page("GET", f"/watch/{org}/c/public/raw?path={urllib.parse.quote(pic_path)}&v=1")
+    check(status == 200 and h.get("content-type") == "image/png" and body == PNG, f"raw image: {h}")
+    status, h, _ = page("GET", f"/watch/{org}/c/public/raw?path={q}")
+    check(status == 200 and h.get("content-type") == "application/octet-stream"
+          and "sandbox" in h.get("content-security-policy", ""), f"raw text: {h}")
+    status, _, _ = page("GET", f"/watch/{org}/c/{secret_ch}-nope/files")
+    check(status == 404, f"files of a missing channel: {status}")
+    ok("Watch Files tab: tree, rendered Markdown, a version's diff, safe raw bytes")
+
     status, _, body = page("GET", f"/watch/{org}/search?q={word}")
     check(status == 200 and post["id"] in body.decode(), f"review search: {status}")
     status, _, body = page("GET", f"/watch/{org}/activity")
@@ -450,5 +538,11 @@ if os.path.exists(review_path):
     status, _, _ = page("POST", f"/watch/{org}/seen", data=b"")
     check(status == 403, f"a POST without Origin must be refused: {status}")
     ok("Watch access stays separate from MCP and from other orgs")
+
+# Leave #public's drive as it was: a run's files are deleted (their history
+# stays), so repeated runs never fill the channel.
+alpha.call("delete_file", channel="public", path=moved, note="smoke cleanup")
+beta.call("delete_file", channel="public", path=pic_path, note="smoke cleanup")
+ok("smoke files cleaned up")
 
 print(f"\nall {passed} checks passed")

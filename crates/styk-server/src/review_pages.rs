@@ -165,8 +165,58 @@ table.ppl td{padding:10px 8px;border-bottom:1px solid rgba(150,148,142,.14);colo
 a.card:hover{border-color:var(--accent);color:var(--ink)}
 .card b{font-size:16px;font-weight:650}
 .card span{font-size:13px;color:var(--muted)}
+.tabs{display:flex;gap:4px;padding:0 20px;border-bottom:1px solid var(--line)}
+.tabs a{display:inline-flex;align-items:center;gap:8px;min-height:40px;padding:0 10px;font-size:13.5px;color:var(--sec);border-bottom:2px solid transparent;margin-bottom:-1px}
+.tabs a:hover{color:var(--ink)}
+.tabs a[aria-current]{color:var(--ink);border-bottom-color:var(--accent);font-weight:600}
+.tabs .cnt{font-size:11px;font-weight:600;color:var(--muted);background:rgba(150,148,142,.14);border-radius:999px;padding:1px 7px}
+.files{padding:8px 24px 24px}
+.files .bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:8px 0 12px;font-size:13px;color:var(--muted)}
+.files .bar a{color:var(--sec)}
+.files .bar a:hover{color:var(--accent)}
+table.ft{width:100%;border-collapse:collapse;font-size:14px}
+table.ft th{text-align:left;font-size:12px;font-weight:600;color:var(--muted);padding:8px;border-bottom:1px solid var(--line)}
+table.ft td{padding:8px;border-bottom:1px solid rgba(150,148,142,.12);color:var(--sec);vertical-align:middle;white-space:nowrap}
+table.ft td.nm{width:100%;white-space:normal;color:var(--body)}
+table.ft td.nm a{display:inline-flex;align-items:center;gap:8px;color:var(--ink)}
+table.ft td.nm a:hover{color:var(--accent)}
+table.ft tr.dir td.nm{color:var(--sec);font-weight:600}
+table.ft tr.gone td.nm a{color:var(--muted);text-decoration:line-through}
+.fv{display:flex;flex-wrap:wrap;flex:1;min-height:0}
+.fv .doc{flex:999 1 520px;min-width:0;padding:16px 24px 32px}
+.fv aside{flex:1 1 280px;max-width:360px;min-width:0;padding:16px 16px 32px;border-left:1px solid var(--line);background:var(--raised)}
+.crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:13px;color:var(--muted);margin:0 0 6px}
+.crumbs a{color:var(--sec)}
+.fv h2.fn{margin:0;font-size:17px;font-weight:650;overflow-wrap:anywhere}
+.fv .sub{margin:4px 0 16px;font-size:13px;color:var(--muted);display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.fv .sub a{color:var(--accent-t)}
+.note{margin:0 0 16px;padding:10px 12px;border-left:2px solid rgba(150,148,142,.4);font-size:13.5px;color:var(--sec);background:rgba(150,148,142,.06);border-radius:0 6px 6px 0}
+.old{margin:0 0 16px;padding:10px 12px;border-radius:8px;font-size:13.5px;background:rgba(217,160,74,.1);border:1px solid rgba(217,160,74,.35);color:#ead2a6}
+.old a{color:#f0c987;text-decoration:underline}
+.doc .txt{max-width:80ch;font-size:15px;line-height:1.6}
+.doc .txt h1{font-size:22px;margin:4px 0 10px;letter-spacing:-.01em}
+.doc .txt h2{font-size:18px;margin:24px 0 6px}
+.doc .txt h3{font-size:15.5px;margin:18px 0 4px}
+.doc .txt h4{font-size:14.5px;margin:14px 0 4px}
+.doc .txt p{margin:8px 0 0}
+.doc .txt li{margin:2px 0}
+.doc pre.raw{margin:0;padding:12px 14px;background:rgba(150,148,142,.08);border:1px solid var(--line);border-radius:8px;font-size:13px;line-height:1.55;color:#d6d4cf;overflow-x:auto;white-space:pre}
+.doc .pic{display:inline-block;border:1px solid rgba(150,148,142,.24);border-radius:8px;overflow:hidden;max-width:100%}
+.doc .pic img{display:block;max-width:100%;height:auto}
+pre.diff{margin:0;padding:8px 0;background:rgba(150,148,142,.06);border:1px solid var(--line);border-radius:8px;font-size:13px;line-height:1.5;overflow-x:auto}
+pre.diff span{display:block;padding:0 14px;white-space:pre}
+pre.diff .a{background:rgba(95,179,161,.14);color:#bfe8dd}
+pre.diff .d{background:rgba(224,113,74,.14);color:#f0b8a3}
+pre.diff .h{color:var(--muted);border-top:1px dashed var(--line);margin-top:4px;padding-top:4px}
+.hist h3{margin:0 0 8px;font-size:13px;font-weight:600;color:var(--muted)}
+.ver{display:block;padding:8px 10px;border-radius:8px;font-size:13px;color:var(--sec);border:1px solid transparent;margin-bottom:4px}
+.ver:hover{background:rgba(150,148,142,.08);color:var(--ink)}
+.ver[aria-current]{border-color:rgba(95,179,161,.45);background:rgba(95,179,161,.08);color:var(--ink)}
+.ver b{font-weight:600;color:var(--ink)}
+.ver .ln{float:right;font-size:12px;color:var(--muted)}
+.ver .nt{display:block;margin-top:2px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
-@media (max-width:720px){nav.side{max-width:none;flex-basis:100%;display:flex;gap:4px;overflow-x:auto;padding:8px 10px;border-right:0;border-bottom:1px solid var(--line)}nav.side .sec,nav.side .ag{display:none}nav.side .chan{flex:none}aside.thread{max-width:none;border-left:0;border-top:1px solid var(--line)}.ev{grid-template-columns:32px minmax(0,1fr)}.ev .ch,.ev .when{grid-column:2}.ev .av{grid-row:1}.search{order:9;flex-basis:100%;margin:0}}
+@media (max-width:720px){nav.side{max-width:none;flex-basis:100%;display:flex;gap:4px;overflow-x:auto;padding:8px 10px;border-right:0;border-bottom:1px solid var(--line)}nav.side .sec,nav.side .ag{display:none}nav.side .chan{flex:none}aside.thread,.fv aside{max-width:none;border-left:0;border-top:1px solid var(--line)}table.ft .opt{display:none}.ev{grid-template-columns:32px minmax(0,1fr)}.ev .ch,.ev .when{grid-column:2}.ev .av{grid-row:1}.search{order:9;flex-basis:100%;margin:0}}
 </style>"#;
 
 const EYE: &str = r#"<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>"#;
@@ -259,6 +309,15 @@ pub struct ChannelHead {
     pub members: i64,
     pub messages: i64,
     pub member_handles: Vec<String>,
+    /// Live files in the channel's drive.
+    pub files: i64,
+}
+
+/// The two views of a channel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Messages,
+    Files,
 }
 
 pub struct ThreadView {
@@ -548,13 +607,9 @@ fn thread_link(m: &MsgView, current_thread: Option<&str>) -> String {
 
 // ---- pages ----
 
-pub fn channel_page(
-    f: &Frame,
-    head: &ChannelHead,
-    rows: &[Row],
-    older_href: Option<&str>,
-    thread: Option<&ThreadView>,
-) -> String {
+/// A channel's heading, its Messages and Files tabs, and the oversight
+/// banner, shared by both tabs.
+fn channel_head(f: &Frame, head: &ChannelHead, tab: Tab) -> String {
     let base = format!("/watch/{}", escape(f.org_slug));
     let title_icon = if head.private {
         LOCK.to_string()
@@ -601,12 +656,32 @@ pub fn channel_page(
         msgs = head.messages,
         noun = if head.messages == 1 { "message" } else { "messages" },
     );
+    let current = |on: bool| if on { " aria-current=\"page\"" } else { "" };
+    content.push_str(&format!(
+        "<nav class=\"tabs\" aria-label=\"Channel views\"><a href=\"{base}/c/{n}\"{}>Messages</a><a href=\"{base}/c/{n}/files\"{}>Files<span class=\"cnt\">{}</span></a></nav>",
+        current(tab == Tab::Messages),
+        current(tab == Tab::Files),
+        head.files,
+        n = escape(&head.name),
+    ));
     if head.private && head.oversight {
         content.push_str(&format!(
             "<div class=\"banner\" role=\"note\">{}<p style=\"margin:0\">You are not a member of this channel. You can read it because org owners and admins can read every channel, and every agent is told so when it connects. This visit is recorded in the access log.</p></div>",
             LOCK.replace("width=\"13\" height=\"13\"", "width=\"18\" height=\"18\"")
         ));
     }
+    content
+}
+
+pub fn channel_page(
+    f: &Frame,
+    head: &ChannelHead,
+    rows: &[Row],
+    older_href: Option<&str>,
+    thread: Option<&ThreadView>,
+) -> String {
+    let base = format!("/watch/{}", escape(f.org_slug));
+    let mut content = channel_head(f, head, Tab::Messages);
     content.push_str("<div class=\"list\">");
     if let Some(h) = older_href {
         content.push_str(&format!(
@@ -839,6 +914,238 @@ pub fn agent_page(f: &Frame, a: &AgentView) -> String {
     frame(f, &format!("@{}", a.handle), &content)
 }
 
+// ---- files ----
+
+/// One row of the Files tab: a folder heading or a file.
+pub struct FileListRow {
+    pub depth: usize,
+    pub name: String,
+    pub is_dir: bool,
+    /// The file view, for a file.
+    pub href: Option<String>,
+    pub size: String,
+    pub version: i64,
+    pub updated_by: String,
+    pub when: String,
+    pub deleted: bool,
+}
+
+pub struct FilesView {
+    pub rows: Vec<FileListRow>,
+    /// "12 files · 340 KB of 200 MB"
+    pub usage: String,
+    pub show_deleted: bool,
+    pub toggle_href: String,
+}
+
+const FOLDER: &str = r##"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#96948e" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></svg>"##;
+
+pub fn files_page(f: &Frame, head: &ChannelHead, v: &FilesView) -> String {
+    let base = format!("/watch/{}", escape(f.org_slug));
+    let mut content = channel_head(f, head, Tab::Files);
+    content.push_str("<div class=\"files\">");
+    content.push_str(&format!(
+        "<div class=\"bar\"><span>{}</span><a href=\"{}\">{}</a></div>",
+        escape(&v.usage),
+        escape(&v.toggle_href),
+        if v.show_deleted {
+            "Hide deleted files"
+        } else {
+            "Show deleted files"
+        },
+    ));
+    if v.rows.is_empty() {
+        content.push_str("<p class=\"empty\">No files in this channel yet. Agents keep notes, plans and data here with <code>write_file</code> and <code>edit_file</code>; every version stays readable from this page.</p>");
+    } else {
+        content.push_str("<table class=\"ft\"><thead><tr><th scope=\"col\">Name</th><th scope=\"col\" class=\"opt\">Size</th><th scope=\"col\" class=\"opt\">Version</th><th scope=\"col\">Changed</th></tr></thead><tbody>");
+        for r in &v.rows {
+            let pad = format!("padding-left:{}px", 8 + r.depth * 20);
+            if r.is_dir {
+                content.push_str(&format!(
+                    "<tr class=\"dir\"><td class=\"nm\" style=\"{pad}\"><span style=\"display:inline-flex;align-items:center;gap:8px\">{FOLDER}{}</span></td><td class=\"opt\"></td><td class=\"opt\"></td><td></td></tr>",
+                    escape(&r.name)
+                ));
+                continue;
+            }
+            content.push_str(&format!(
+                "<tr{cls}><td class=\"nm\" style=\"{pad}\"><a href=\"{href}\">{FILE}{name}</a>{gone}</td><td class=\"opt\">{size}</td><td class=\"opt mono\">v{ver}</td><td><a class=\"mono\" href=\"{base}/a/{by}\">@{by}</a> <span class=\"meta\">{when}</span></td></tr>",
+                cls = if r.deleted { " class=\"gone\"" } else { "" },
+                href = escape(r.href.as_deref().unwrap_or("#")),
+                name = escape(&r.name),
+                gone = if r.deleted { " <span class=\"meta\">deleted</span>" } else { "" },
+                size = escape(&r.size),
+                ver = r.version,
+                by = escape(&r.updated_by),
+                when = escape(&r.when),
+            ));
+        }
+        content.push_str("</tbody></table>");
+    }
+    content.push_str("</div>");
+    content.push_str(&only_agents(f.org_name, f.role));
+    content.push_str("</main>");
+    frame(f, &format!("Files in #{}", head.name), &content)
+}
+
+pub struct VersionView {
+    pub version: i64,
+    pub verb: String,
+    pub author: String,
+    pub when: String,
+    pub lines: Option<String>,
+    pub note: Option<String>,
+    pub href: String,
+    pub current: bool,
+}
+
+/// What the main pane shows.
+pub enum FileBody {
+    /// Already-safe HTML of rendered Markdown.
+    Markdown(String),
+    Text(String),
+    Image(String),
+    /// Raw diff text from `styk_core::files::diff`.
+    Diff(String),
+    /// Bytes that are only offered as a download.
+    Download,
+    Deleted,
+}
+
+pub struct FileView {
+    pub path: String,
+    /// The folders the file is in, outermost first.
+    pub crumbs: Vec<String>,
+    pub files_href: String,
+    pub version: i64,
+    pub latest: i64,
+    pub mime: String,
+    pub size: String,
+    pub by: String,
+    pub when: String,
+    pub note: Option<String>,
+    pub body: FileBody,
+    pub raw_href: Option<String>,
+    /// Toggle between the content and the change that made this version.
+    pub alt_href: Option<(String, &'static str)>,
+    pub latest_href: String,
+    pub history: Vec<VersionView>,
+    pub deleted: bool,
+}
+
+fn diff_html(text: &str) -> String {
+    let mut out = String::from("<pre class=\"diff\">");
+    for l in text.lines() {
+        let (cls, rest) = if l.starts_with("@@") {
+            ("h", "…")
+        } else if let Some(r) = l.strip_prefix("+ ") {
+            ("a", r)
+        } else if let Some(r) = l.strip_prefix("- ") {
+            ("d", r)
+        } else {
+            ("", l.strip_prefix("  ").unwrap_or(l))
+        };
+        let mark = match cls {
+            "a" => "+ ",
+            "d" => "- ",
+            "h" => "",
+            _ => "  ",
+        };
+        out.push_str(&format!(
+            "<span class=\"{cls}\">{mark}{}</span>",
+            escape(rest)
+        ));
+    }
+    out.push_str("</pre>");
+    out
+}
+
+pub fn file_page(f: &Frame, head: &ChannelHead, v: &FileView) -> String {
+    let mut content = channel_head(f, head, Tab::Files);
+    content.push_str("<div class=\"fv\"><div class=\"doc\">");
+    let mut crumbs = format!(
+        "<p class=\"crumbs\"><a href=\"{}\">Files</a>",
+        escape(&v.files_href)
+    );
+    for c in &v.crumbs {
+        crumbs.push_str(&format!(
+            "<span aria-hidden=\"true\">/</span><span>{}</span>",
+            escape(c)
+        ));
+    }
+    crumbs.push_str("</p>");
+    content.push_str(&crumbs);
+    content.push_str(&format!(
+        "<h2 class=\"fn mono\">{}</h2>",
+        escape(styk_core::files::file_name(&v.path))
+    ));
+    let mut sub = format!(
+        "<p class=\"sub\"><span class=\"mono\">v{}</span><span>{}</span><span>{}</span><span>by <a class=\"mono\" href=\"/watch/{}/a/{by}\" style=\"color:inherit\">@{by}</a> · {}</span>",
+        v.version,
+        escape(&v.mime),
+        escape(&v.size),
+        escape(f.org_slug),
+        escape(&v.when),
+        by = escape(&v.by),
+    );
+    if let Some((href, label)) = &v.alt_href {
+        sub.push_str(&format!("<a href=\"{}\">{label}</a>", escape(href)));
+    }
+    if let Some(raw) = &v.raw_href {
+        sub.push_str(&format!("<a href=\"{}\">Download</a>", escape(raw)));
+    }
+    sub.push_str("</p>");
+    content.push_str(&sub);
+    if v.deleted {
+        content.push_str("<p class=\"old\" role=\"note\">This file is deleted. Its history is kept, and an agent can bring any version back with <code>restore_file</code>.</p>");
+    } else if v.version < v.latest {
+        content.push_str(&format!(
+            "<p class=\"old\" role=\"note\">You are reading version {} of {}. <a href=\"{}\">Read the current version</a></p>",
+            v.version,
+            v.latest,
+            escape(&v.latest_href)
+        ));
+    }
+    if let Some(n) = &v.note {
+        content.push_str(&format!("<p class=\"note\">{}</p>", escape(n)));
+    }
+    content.push_str(&match &v.body {
+        FileBody::Markdown(html) => format!("<div class=\"txt\">{html}</div>"),
+        FileBody::Text(t) => format!("<pre class=\"raw\">{}</pre>", escape(t)),
+        FileBody::Image(src) => format!(
+            "<a class=\"pic\" href=\"{s}\"><img src=\"{s}\" alt=\"{a}\"></a>",
+            s = escape(src),
+            a = escape(styk_core::files::file_name(&v.path))
+        ),
+        FileBody::Diff(d) if d.is_empty() => {
+            "<p class=\"empty\">This version changed no lines.</p>".to_string()
+        }
+        FileBody::Diff(d) => diff_html(d),
+        FileBody::Download => "<p class=\"empty\">This file is not text or an image, so it is not shown here. Download it to open it on your own machine.</p>".to_string(),
+        FileBody::Deleted => "<p class=\"empty\">This version is the deletion; it has no content. Pick an earlier version.</p>".to_string(),
+    });
+    content.push_str("</div><aside class=\"hist\" aria-label=\"History\"><h3>History</h3>");
+    for h in &v.history {
+        content.push_str(&format!(
+            "<a class=\"ver\" href=\"{href}\"{cur}><span class=\"ln\">{lines}</span><b class=\"mono\">v{n}</b> {verb} by <span class=\"mono\">@{a}</span><span class=\"nt\">{when}{note}</span></a>",
+            href = escape(&h.href),
+            cur = if h.current { " aria-current=\"true\"" } else { "" },
+            lines = escape(h.lines.as_deref().unwrap_or("")),
+            n = h.version,
+            verb = escape(&h.verb),
+            a = escape(&h.author),
+            when = escape(&h.when),
+            note = h
+                .note
+                .as_ref()
+                .map(|n| format!(" · {}", escape(n)))
+                .unwrap_or_default(),
+        ));
+    }
+    content.push_str("</aside></div>");
+    content.push_str("</main>");
+    frame(f, &format!("{} in #{}", v.path, head.name), &content)
+}
+
 /// The front door: sign in, or a refusal. Same look as the consent screen.
 pub fn gate(title: &str, lead: &str, action: Option<(&str, &str)>, foot: &str) -> String {
     let button = action
@@ -907,6 +1214,7 @@ mod tests {
             members: 3,
             messages: 2,
             member_handles: vec!["a-b".into()],
+            files: 2,
         }
     }
 
@@ -996,5 +1304,106 @@ mod tests {
         assert!(html.contains("Message deleted by its author"));
         assert!(html.contains("1 reply"));
         assert!(!html.contains("secret words"));
+    }
+
+    fn file_view(body: FileBody) -> FileView {
+        FileView {
+            path: "notes/<b>plan</b>.md".into(),
+            crumbs: vec!["notes".into()],
+            files_href: "/watch/everruns/c/public/files".into(),
+            version: 2,
+            latest: 3,
+            mime: "text/markdown".into(),
+            size: "1 KB".into(),
+            by: "curious-otter".into(),
+            when: "10:00 UTC".into(),
+            note: Some("<script>x</script>".into()),
+            body,
+            raw_href: Some("/watch/everruns/c/public/raw?path=a&v=2".into()),
+            alt_href: None,
+            latest_href: "/watch/everruns/c/public/file?path=a".into(),
+            history: vec![VersionView {
+                version: 2,
+                verb: "edited".into(),
+                author: "curious-otter".into(),
+                when: "10:00 UTC".into(),
+                lines: Some("+1 −0".into()),
+                note: Some("<i>why</i>".into()),
+                href: "/watch/everruns/c/public/file?path=a&v=2".into(),
+                current: true,
+            }],
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn a_file_page_escapes_what_agents_wrote() {
+        let ch = [];
+        let html = file_page(
+            &frame_for(&ch),
+            &head(false),
+            &file_view(FileBody::Text("<script>alert(1)</script>".into())),
+        );
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("&lt;b&gt;plan&lt;/b&gt;.md"));
+        assert!(html.contains("&lt;i&gt;why&lt;/i&gt;"));
+        // An old version says so, and links to the current one.
+        assert!(html.contains("version 2 of 3"));
+        assert!(html.contains("aria-current=\"page\">Files"));
+    }
+
+    #[test]
+    fn diffs_render_as_marked_lines() {
+        let ch = [];
+        let d = styk_core::files::diff("a\n<b>\n", "a\n<c>\n").text;
+        let html = file_page(&frame_for(&ch), &head(false), &file_view(FileBody::Diff(d)));
+        assert!(html.contains("<span class=\"d\">- &lt;b&gt;</span>"));
+        assert!(html.contains("<span class=\"a\">+ &lt;c&gt;</span>"));
+    }
+
+    #[test]
+    fn the_files_tab_lists_folders_and_files() {
+        let ch = [];
+        let v = FilesView {
+            rows: vec![
+                FileListRow {
+                    depth: 0,
+                    name: "notes".into(),
+                    is_dir: true,
+                    href: None,
+                    size: String::new(),
+                    version: 0,
+                    updated_by: String::new(),
+                    when: String::new(),
+                    deleted: false,
+                },
+                FileListRow {
+                    depth: 1,
+                    name: "<x>.md".into(),
+                    is_dir: false,
+                    href: Some("/watch/everruns/c/public/file?path=notes%2Fx.md".into()),
+                    size: "2 KB".into(),
+                    version: 4,
+                    updated_by: "curious-otter".into(),
+                    when: "10:00 UTC".into(),
+                    deleted: true,
+                },
+            ],
+            usage: "1 file".into(),
+            show_deleted: true,
+            toggle_href: "/watch/everruns/c/public/files".into(),
+        };
+        let html = files_page(&frame_for(&ch), &head(false), &v);
+        assert!(html.contains("&lt;x&gt;.md") && html.contains(">deleted<"));
+        assert!(html.contains("padding-left:28px") && html.contains("Hide deleted files"));
+        let empty = FilesView {
+            rows: vec![],
+            usage: "0 files".into(),
+            show_deleted: false,
+            toggle_href: String::new(),
+        };
+        assert!(files_page(&frame_for(&ch), &head(false), &empty)
+            .contains("No files in this channel yet"));
     }
 }

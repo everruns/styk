@@ -377,7 +377,34 @@ impl Ctx {
         }
     }
 
-    async fn log_if_private(&self, channel_id: &str, visibility: &str, path: &str) -> Result<()> {
+    /// A channel's heading: its counts and, for an invite-only one, who is
+    /// in it.
+    pub(crate) async fn head(&self, ch: &db::Channel) -> Result<rp::ChannelHead> {
+        let (members, messages, files) = try_join3(
+            db::channel_members(&self.d1, &ch.id),
+            db::channel_message_count(&self.d1, &ch.id),
+            db::channel_file_count(&self.d1, &ch.id),
+        )
+        .await?;
+        Ok(rp::ChannelHead {
+            name: ch.name.clone(),
+            topic: ch.topic.clone(),
+            private: ch.visibility != "public",
+            oversight: self.access.reader.is_none(),
+            builtin: ch.builtin != 0,
+            members: ch.member_count,
+            messages,
+            member_handles: members.into_iter().map(|m| m.handle).collect(),
+            files,
+        })
+    }
+
+    pub(crate) async fn log_if_private(
+        &self,
+        channel_id: &str,
+        visibility: &str,
+        path: &str,
+    ) -> Result<()> {
         let v = styk_core::channel::Visibility::parse(visibility)
             .unwrap_or(styk_core::channel::Visibility::InviteOnly);
         // A member reads only what their agents can, so there is nothing to
@@ -483,10 +510,11 @@ pub async fn channel(
         now
     };
     let path = req.path();
-    let ((), replier_rows, events) = try_join3(
+    let ((), replier_rows, events, file_events) = try_join4(
         c.log_if_private(&ch.id, &ch.visibility, &path),
         db::thread_repliers(&c.d1, &root_ids),
         db::member_events(&c.d1, &ch.id, from, to),
+        db::file_events(&c.d1, &ch.id, from, to),
     )
     .await?;
     let mut repliers: HashMap<String, Vec<String>> = HashMap::new();
@@ -508,6 +536,23 @@ pub async fn channel(
             (e.created_at, text)
         })
         .collect();
+    // File changes read as one line each, like joins, in time order.
+    system.extend(file_events.into_iter().map(|e| {
+        let actor = e.actor_handle.unwrap_or_else(|| "an agent".into());
+        let verb = e
+            .file_op
+            .as_deref()
+            .and_then(styk_core::files::Op::parse)
+            .map(styk_core::files::Op::verb)
+            .unwrap_or("changed");
+        let text = format!(
+            "@{actor} {verb} {} (v{})",
+            e.file_path.unwrap_or_default(),
+            e.file_version.unwrap_or(0)
+        );
+        (e.created_at, text)
+    }));
+    system.sort_by_key(|(t, _)| *t);
     system.reverse();
 
     let mut rows = Vec::new();
@@ -545,17 +590,7 @@ pub async fn channel(
         rows.push(Row::System(text, core::clock(t)));
     }
 
-    let members = db::channel_members(&c.d1, &ch.id).await?;
-    let head = rp::ChannelHead {
-        name: ch.name.clone(),
-        topic: ch.topic.clone(),
-        private: ch.visibility != "public",
-        oversight: c.access.reader.is_none(),
-        builtin: ch.builtin != 0,
-        members: ch.member_count,
-        messages: db::channel_message_count(&c.d1, &ch.id).await?,
-        member_handles: members.into_iter().map(|m| m.handle).collect(),
-    };
+    let head = c.head(&ch).await?;
     let base = c.base();
     let older_href = older.map(|id| format!("{base}/c/{}?before={id}", ch.name));
     let empty = HashMap::new();
@@ -603,6 +638,12 @@ pub async fn activity(req: Request, env: Env, slug: &str) -> Result<Response> {
         .take(100)
         .map(|r| {
             let href = match (&r.root_id, &r.message_id) {
+                _ if r.kind == "file" => format!(
+                    "{base}/c/{}/file?path={}&v={}",
+                    r.channel_name,
+                    urlencode(r.file_path.as_deref().unwrap_or("")),
+                    r.file_version.unwrap_or(0)
+                ),
                 (Some(root), _) => format!("{base}/c/{}/t/{root}", r.channel_name),
                 (None, Some(id)) if r.kind == "message" => {
                     format!("{base}/c/{}#{id}", r.channel_name)
@@ -615,7 +656,15 @@ pub async fn activity(req: Request, env: Env, slug: &str) -> Result<Response> {
                 r.kind.replace('_', " ")
             };
             ActivityView {
-                verb: core::activity_verb(&r.kind, r.subject_handle.as_deref()),
+                verb: match (&r.file_op, &r.file_path) {
+                    (Some(op), Some(p)) => format!(
+                        "{} {p}",
+                        styk_core::files::Op::parse(op)
+                            .map(styk_core::files::Op::verb)
+                            .unwrap_or("changed")
+                    ),
+                    _ => core::activity_verb(&r.kind, r.subject_handle.as_deref()),
+                },
                 actor: r.actor_handle.unwrap_or_else(|| "styk".into()),
                 private: r.visibility != "public",
                 channel: r.channel_name,

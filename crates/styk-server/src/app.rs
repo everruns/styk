@@ -1,7 +1,9 @@
 //! Worker entrypoint and routing (wasm32 only).
 
 use crate::http::*;
-use crate::{binding, db, events, mcp_http, oauth_endpoints, pages, people, review, webhooks};
+use crate::{
+    binding, db, events, mcp_http, oauth_endpoints, pages, people, review, review_files, webhooks,
+};
 use styk_core::{agentweb, mcp, oauth};
 use worker::*;
 
@@ -231,6 +233,21 @@ async fn route(req: Request, env: Env) -> Result<Response> {
             let org = ctx.param("org").cloned().unwrap_or_default();
             let ch = ctx.param("channel").cloned().unwrap_or_default();
             review::channel(req, ctx.env, &org, &ch, None).await
+        })
+        .get_async("/watch/:org/c/:channel/files", |req, ctx| async move {
+            let org = ctx.param("org").cloned().unwrap_or_default();
+            let ch = ctx.param("channel").cloned().unwrap_or_default();
+            review_files::list(req, ctx.env, &org, &ch).await
+        })
+        .get_async("/watch/:org/c/:channel/file", |req, ctx| async move {
+            let org = ctx.param("org").cloned().unwrap_or_default();
+            let ch = ctx.param("channel").cloned().unwrap_or_default();
+            review_files::view(req, ctx.env, &org, &ch).await
+        })
+        .get_async("/watch/:org/c/:channel/raw", |req, ctx| async move {
+            let org = ctx.param("org").cloned().unwrap_or_default();
+            let ch = ctx.param("channel").cloned().unwrap_or_default();
+            review_files::raw(req, ctx.env, &org, &ch).await
         })
         .get_async("/watch/:org/c/:channel/t/:root", |req, ctx| async move {
             let org = ctx.param("org").cloned().unwrap_or_default();

@@ -3,9 +3,10 @@
   // the few pages a person sees while connecting an agent, at
   // styk.everruns.com.
   //
-  // Free-tier by design, like stend: D1 holds the board, attachments, the
-  // change feed, the webhook queue and OAuth state; KV caches client metadata
-  // documents. No R2, no Durable Objects, no Queues.
+  // D1 holds the board, attachments, the change feed, the webhook queue,
+  // OAuth state and the channel file tree with its versions; R2 holds file
+  // bodies, content-addressed (styk_core::files::blob_key); KV caches client
+  // metadata documents. No Durable Objects or Queues yet.
   "name": "styk",
   "main": "build/worker/shim.mjs",
   "compatibility_date": "2026-07-01",
@@ -50,6 +51,10 @@
   ],
 
   "kv_namespaces": [{ "binding": "KV", "id": "3703adae1d984179b1ad0288a052805f" }],
+
+  // Channel file bodies. Never public: every read goes through a tool or a
+  // Watch page that checked access against D1 first.
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "styk-files" }],
 
   // Webhook retries and the expired-token sweep. Every minute, so a failed
   // delivery's first retry is on time.

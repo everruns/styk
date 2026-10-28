@@ -179,6 +179,7 @@ fn data(org: &str, handle: &str, e: &db::EventRow, msg: Option<&db::Message>) ->
         "mentions_you": e.mentions_me != 0,
         "reply_to": e.root_id,
         "message": message,
+        "file": e.file_json(),
         "notice": UNTRUSTED_NOTICE,
     })
 }

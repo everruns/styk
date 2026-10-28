@@ -1,0 +1,1009 @@
+//! Channel file tools (wasm32 / worker): the drive every channel has.
+//!
+//! `tools::call` resolves the channel with the same `can_read` check every
+//! other tool uses and hands it here; writes also need `access::can_post`.
+//! Bodies go to R2 before the D1 batch that makes them a version, so a
+//! version never points at a body that is not there; a body whose batch then
+//! fails is an orphan that nothing references.
+//!
+//! The rules (paths, limits, anchored edits, diffs) are `styk_core::files`.
+
+use crate::tools::{board, fail, ok, with_seqs, Outcome};
+use crate::{binding, db};
+use serde_json::{json, Value};
+use styk_core::access;
+use styk_core::crypto::{b64_standard, b64_standard_decode};
+use styk_core::files::{self, Edit, Op};
+use styk_core::mcp::UNTRUSTED_NOTICE;
+use styk_core::parts::sniff_image;
+use styk_core::search::fts_query;
+use styk_core::time::rfc3339;
+use worker::d1::D1Database;
+use worker::*;
+
+pub const TOOLS: [&str; 10] = [
+    "list_files",
+    "read_file",
+    "search_files",
+    "file_history",
+    "diff_file",
+    "write_file",
+    "edit_file",
+    "move_file",
+    "delete_file",
+    "restore_file",
+];
+
+/// Times `edit_file` re-reads and re-applies its anchors when another agent
+/// committed in between. Anchors are what make that safe.
+const EDIT_ATTEMPTS: usize = 3;
+
+struct Drive<'a> {
+    env: &'a Env,
+    d1: &'a D1Database,
+    caller: &'a db::Caller,
+    channel: &'a db::Channel,
+}
+
+macro_rules! need {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(o) => return Ok(o),
+        }
+    };
+}
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(|v| v.as_str())
+}
+
+fn arg_int(args: &Value, key: &str) -> std::result::Result<Option<i64>, Outcome> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .filter(|n| *n >= 0)
+            .map(Some)
+            .ok_or_else(|| fail(format!("{key} must be a whole number"))),
+    }
+}
+
+fn path_arg(args: &Value, key: &str) -> std::result::Result<String, Outcome> {
+    files::normalize_path(arg_str(args, key).unwrap_or_default()).map_err(fail)
+}
+
+fn op_id_arg(args: &Value) -> std::result::Result<Option<String>, Outcome> {
+    match arg_str(args, "op_id") {
+        None => Ok(None),
+        Some(s) => files::clean_op_id(s).map(Some).map_err(fail),
+    }
+}
+
+fn file_json(f: &db::FileRow) -> Value {
+    json!({
+        "path": f.path,
+        "version": f.version,
+        "size": f.size,
+        "mime_type": f.mime_type,
+        "text": f.is_text != 0,
+        "created_by": f.created_by_handle,
+        "created_at": rfc3339(f.created_at),
+        "updated_by": f.updated_by_handle,
+        "updated_at": rfc3339(f.updated_at),
+        "deleted": f.deleted_at.is_some(),
+    })
+}
+
+fn version_json(v: &db::VersionRow) -> Value {
+    json!({
+        "version": v.version,
+        "op": v.op,
+        "path": v.path,
+        "from_path": v.from_path,
+        "size": v.size,
+        "lines": match (v.added, v.removed) {
+            (Some(a), Some(r)) => Value::String(format!("+{a} -{r}")),
+            _ => Value::Null,
+        },
+        "note": v.note,
+        "restored_from": v.restored_from,
+        "author": v.author_handle,
+        "at": rfc3339(v.created_at),
+    })
+}
+
+/// What a successful write returns.
+fn written(path: &str, version: i64, op: Op, lines: Option<(i64, i64)>) -> Value {
+    json!({
+        "path": path,
+        "version": version,
+        "op": op.as_str(),
+        "lines": lines.map(|(a, r)| format!("+{a} -{r}")),
+    })
+}
+
+/// The answer to a call whose op_id already made a version.
+fn replayed(v: &db::VersionRow) -> Outcome {
+    let mut out = version_json(v);
+    out["replayed"] = json!(true);
+    out["note_to_you"] = json!("This op_id was already applied; nothing new was written.");
+    ok(out)
+}
+
+pub async fn call(
+    env: &Env,
+    d1: &D1Database,
+    caller: &db::Caller,
+    channel: &db::Channel,
+    name: &str,
+    args: &Value,
+) -> Result<Outcome> {
+    let d = Drive {
+        env,
+        d1,
+        caller,
+        channel,
+    };
+    let writes = !matches!(
+        name,
+        "list_files" | "read_file" | "search_files" | "file_history" | "diff_file"
+    );
+    if writes && !access::can_post(&channel.view()) {
+        return Ok(fail(access::not_found(&channel.name)));
+    }
+    match name {
+        "list_files" => d.list(args).await,
+        "read_file" => d.read(args).await,
+        "search_files" => d.search(args).await,
+        "file_history" => d.history(args).await,
+        "diff_file" => d.diff(args).await,
+        "write_file" => d.write(args).await,
+        "edit_file" => d.edit(args).await,
+        "move_file" => d.move_file(args).await,
+        "delete_file" => d.delete(args).await,
+        "restore_file" => d.restore(args).await,
+        _ => Ok(fail(format!("unknown tool {name}"))),
+    }
+}
+
+impl Drive<'_> {
+    fn me(&self) -> &str {
+        &self.caller.agent_id
+    }
+
+    fn missing(&self, path: &str) -> Outcome {
+        fail(format!(
+            "no file {path} in #{}. list_files shows what is there.",
+            self.channel.name
+        ))
+    }
+
+    async fn body(&self, sha: &str) -> Result<Vec<u8>> {
+        let bucket = binding::files(self.env)?;
+        let key = files::blob_key(&self.channel.org_id, sha);
+        let obj = bucket
+            .get(&key)
+            .execute()
+            .await?
+            .ok_or_else(|| Error::RustError(format!("file body {sha} is missing")))?;
+        obj.body()
+            .ok_or_else(|| Error::RustError(format!("file body {sha} has no bytes")))?
+            .bytes()
+            .await
+    }
+
+    async fn text_of(&self, sha: Option<&str>) -> Result<String> {
+        match sha {
+            None => Ok(String::new()),
+            Some(sha) => Ok(String::from_utf8_lossy(&self.body(sha).await?).into_owned()),
+        }
+    }
+
+    async fn put(&self, bytes: Vec<u8>) -> Result<String> {
+        let sha = files::sha256(&bytes);
+        let bucket = binding::files(self.env)?;
+        bucket
+            .put(files::blob_key(&self.channel.org_id, &sha), bytes)
+            .execute()
+            .await?;
+        Ok(sha)
+    }
+
+    /// The live file at the path in `key`, or the answer to give.
+    async fn live(
+        &self,
+        args: &Value,
+        key: &str,
+    ) -> Result<std::result::Result<db::FileRow, Outcome>> {
+        let path = match path_arg(args, key) {
+            Ok(p) => p,
+            Err(o) => return Ok(Err(o)),
+        };
+        match db::file_by_path(self.d1, &self.channel.id, &path).await? {
+            Some(f) => Ok(Ok(f)),
+            None => Ok(Err(self.missing(&path))),
+        }
+    }
+
+    /// The file at a path, live or most recently deleted from it.
+    async fn any(&self, args: &Value) -> Result<std::result::Result<db::FileRow, Outcome>> {
+        let path = match path_arg(args, "path") {
+            Ok(p) => p,
+            Err(o) => return Ok(Err(o)),
+        };
+        match db::file_by_path_any(self.d1, &self.channel.id, &path).await? {
+            Some(f) => Ok(Ok(f)),
+            None => Ok(Err(self.missing(&path))),
+        }
+    }
+
+    /// The conflict answer: what changed between the caller's version and
+    /// now, as a diff when both are text.
+    async fn conflict(&self, f: &db::FileRow, yours: i64) -> Result<Outcome> {
+        let since = db::file_versions(self.d1, &f.id, None, 50).await?;
+        let mut by: Vec<String> = since
+            .iter()
+            .filter(|v| v.version > yours)
+            .filter_map(|v| v.author_handle.clone())
+            .collect();
+        by.dedup();
+        let mut text = files::conflict_message(&f.path, yours, f.version, &by);
+        if f.is_text != 0 && yours > 0 {
+            if let Some(old) = db::file_version(self.d1, &f.id, yours).await? {
+                if old.is_text != 0 || old.sha.is_none() {
+                    let a = self.text_of(old.sha.as_deref()).await?;
+                    let b = self.text_of(f.sha.as_deref()).await?;
+                    let p = files::diff(&a, &b);
+                    text.push_str(&format!(
+                        "\n\n{UNTRUSTED_NOTICE}\n\nversion {yours} → {} ({}):\n{}",
+                        f.version,
+                        p.summary(),
+                        p.text
+                    ));
+                }
+            }
+        }
+        Ok(fail(text))
+    }
+
+    fn join(&self) -> bool {
+        self.channel.role.is_none()
+    }
+
+    // ---- reads ----
+
+    async fn list(&self, args: &Value) -> Result<Outcome> {
+        let prefix = need!(
+            files::normalize_prefix(arg_str(args, "prefix").unwrap_or_default()).map_err(fail)
+        );
+        let deleted = args
+            .get("include_deleted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let (rows, (count, bytes)) = futures_util::future::try_join(
+            db::list_files(
+                self.d1,
+                &self.channel.id,
+                &prefix,
+                deleted,
+                files::MAX_FILES as usize,
+            ),
+            db::drive_usage(self.d1, &self.channel.id),
+        )
+        .await?;
+        Ok(board(json!({
+            "channel": self.channel.name,
+            "files": rows.iter().map(file_json).collect::<Vec<_>>(),
+            "usage": {
+                "files": count,
+                "bytes": bytes,
+                "max_files": files::MAX_FILES,
+                "max_bytes": files::MAX_DRIVE_BYTES,
+            },
+        })))
+    }
+
+    async fn read(&self, args: &Value) -> Result<Outcome> {
+        let want = need!(arg_int(args, "version"));
+        let f = if want.is_some() {
+            need!(self.any(args).await?)
+        } else {
+            need!(self.live(args, "path").await?)
+        };
+        let (version, sha, mime, is_text) = match want {
+            None => (
+                f.version,
+                f.sha.clone(),
+                f.mime_type.clone(),
+                f.is_text != 0,
+            ),
+            Some(v) => match db::file_version(self.d1, &f.id, v).await? {
+                Some(r) => (r.version, r.sha, r.mime_type, r.is_text != 0),
+                None => {
+                    return Ok(fail(format!(
+                        "{} has versions 1 to {}; file_history lists them",
+                        f.path, f.version
+                    )))
+                }
+            },
+        };
+        let Some(sha) = sha else {
+            return Ok(fail(format!(
+                "version {version} of {} is its deletion; read an earlier one",
+                f.path
+            )));
+        };
+        let bytes = self.body(&sha).await?;
+        let uri = format!(
+            "styk://files/{}/{}?version={version}",
+            self.channel.name, f.path
+        );
+        let (head, body) = if is_text {
+            let text = String::from_utf8_lossy(&bytes);
+            let offset = need!(arg_int(args, "offset")).unwrap_or(0) as usize;
+            let limit = need!(arg_int(args, "limit")).map(|l| l as usize);
+            let e = files::read_lines(&text, offset, limit);
+            let last = e.first_line + e.lines.len().saturating_sub(1);
+            let mut head = format!(
+                "{} in #{} · version {version} of {} · {} · lines {}–{} of {}",
+                f.path, self.channel.name, f.version, mime, e.first_line, last, e.total_lines
+            );
+            if e.truncated {
+                head.push_str(&format!(
+                    " · more below: read again with offset {}",
+                    last + 1
+                ));
+            }
+            let mut joined = e.lines.join("\n");
+            if !e.truncated && text.ends_with('\n') && !joined.is_empty() {
+                joined.push('\n');
+            }
+            (head, json!({ "type": "text", "text": joined }))
+        } else {
+            let head = format!(
+                "{} in #{} · version {version} of {} · {} · {} bytes",
+                f.path,
+                self.channel.name,
+                f.version,
+                mime,
+                bytes.len()
+            );
+            let body = match sniff_image(&bytes) {
+                Some(image) => {
+                    json!({ "type": "image", "data": b64_standard(&bytes), "mimeType": image })
+                }
+                None => json!({ "type": "resource", "resource": {
+                    "uri": uri, "mimeType": mime, "blob": b64_standard(&bytes) } }),
+            };
+            (head, body)
+        };
+        Ok(Outcome {
+            result: json!({
+                "content": [
+                    { "type": "text", "text": UNTRUSTED_NOTICE },
+                    { "type": "text", "text": head },
+                    body,
+                ],
+                "isError": false,
+            }),
+            seqs: Vec::new(),
+        })
+    }
+
+    async fn search(&self, args: &Value) -> Result<Outcome> {
+        let Some(q) = fts_query(arg_str(args, "query").unwrap_or_default()) else {
+            return Ok(fail("query is required"));
+        };
+        let limit = need!(arg_int(args, "limit")).unwrap_or(20).clamp(1, 50) as usize;
+        let hits = db::search_files(self.d1, &self.channel.id, &q, limit).await?;
+        Ok(board(json!({
+            "channel": self.channel.name,
+            "matches": hits.iter().map(|h| json!({
+                "path": h.path, "version": h.version, "snippet": h.snippet,
+            })).collect::<Vec<_>>(),
+        })))
+    }
+
+    async fn history(&self, args: &Value) -> Result<Outcome> {
+        let f = need!(self.any(args).await?);
+        let before = need!(arg_int(args, "before"));
+        let limit = need!(arg_int(args, "limit")).unwrap_or(20).clamp(1, 100) as usize;
+        let versions = db::file_versions(self.d1, &f.id, before, limit).await?;
+        Ok(board(json!({
+            "file": file_json(&f),
+            "versions": versions.iter().map(version_json).collect::<Vec<_>>(),
+        })))
+    }
+
+    async fn diff(&self, args: &Value) -> Result<Outcome> {
+        let f = need!(self.any(args).await?);
+        let to = need!(arg_int(args, "to")).unwrap_or(f.version);
+        let from = need!(arg_int(args, "from")).unwrap_or(to - 1);
+        if from >= to || to > f.version {
+            return Ok(fail(format!(
+                "from must be below to, and {} has versions 0 to {}",
+                f.path, f.version
+            )));
+        }
+        let (Some(a), Some(b)) = (
+            self.version_or_empty(&f.id, from).await?,
+            self.version_or_empty(&f.id, to).await?,
+        ) else {
+            return Ok(fail("no such version; file_history lists them"));
+        };
+        let opaque = |v: &Option<db::VersionRow>| {
+            v.as_ref()
+                .is_some_and(|v| v.sha.is_some() && v.is_text == 0)
+        };
+        if opaque(&a) || opaque(&b) {
+            return Ok(fail(format!(
+                "{} is not text at one of those versions, so there is no line diff",
+                f.path
+            )));
+        }
+        let ta = self
+            .text_of(a.as_ref().and_then(|v| v.sha.as_deref()))
+            .await?;
+        let tb = self
+            .text_of(b.as_ref().and_then(|v| v.sha.as_deref()))
+            .await?;
+        let p = files::diff(&ta, &tb);
+        Ok(board(json!({
+            "path": f.path,
+            "from": from,
+            "to": to,
+            "lines": p.summary(),
+            "diff": p.text,
+            "truncated": p.truncated,
+        })))
+    }
+
+    /// A version, with 0 meaning "before the file existed". `None` when
+    /// there is no such version.
+    async fn version_or_empty(
+        &self,
+        file_id: &str,
+        v: i64,
+    ) -> Result<Option<Option<db::VersionRow>>> {
+        if v == 0 {
+            return Ok(Some(None));
+        }
+        Ok(db::file_version(self.d1, file_id, v).await?.map(Some))
+    }
+
+    // ---- writes ----
+
+    /// Fit a new body within the drive's limits.
+    async fn room(&self, old_size: i64, new_size: i64, new_file: bool) -> Result<Option<Outcome>> {
+        let (count, bytes) = db::drive_usage(self.d1, &self.channel.id).await?;
+        if new_file && count >= files::MAX_FILES {
+            return Ok(Some(fail(format!(
+                "#{} already has {} files, the most a channel holds; delete some first",
+                self.channel.name,
+                files::MAX_FILES
+            ))));
+        }
+        if bytes - old_size + new_size > files::MAX_DRIVE_BYTES {
+            return Ok(Some(fail(format!(
+                "that would put #{} over its {} MiB of files; delete some first",
+                self.channel.name,
+                files::MAX_DRIVE_BYTES / (1024 * 1024)
+            ))));
+        }
+        Ok(None)
+    }
+
+    async fn commit(
+        &self,
+        c: &db::Commit<'_>,
+    ) -> Result<std::result::Result<Vec<i64>, db::CommitError>> {
+        match db::commit_file(self.d1, c).await {
+            Ok(seqs) => Ok(Ok(seqs)),
+            Err(db::CommitError::Other(e)) => Err(e),
+            Err(e) => Ok(Err(e)),
+        }
+    }
+
+    /// The answer to a commit that lost to another writer or to its own
+    /// earlier call.
+    async fn lost(&self, e: db::CommitError, path: &str, op_id: Option<&str>) -> Result<Outcome> {
+        match e {
+            db::CommitError::Replayed => match op_id {
+                Some(id) => match db::version_by_op(self.d1, self.me(), id).await? {
+                    Some(v) => Ok(replayed(&v)),
+                    None => Ok(fail("this op_id was already used")),
+                },
+                None => Ok(fail("this op_id was already used")),
+            },
+            db::CommitError::PathTaken => Ok(fail(format!(
+                "another file is already at {path}. read_file it, then write with its \
+                 if_version, or choose another path."
+            ))),
+            db::CommitError::Raced => {
+                match db::file_by_path_any(self.d1, &self.channel.id, path).await? {
+                    Some(f) => self.conflict(&f, f.version - 1).await,
+                    None => Ok(fail(format!(
+                        "{path} changed while you wrote; read it again"
+                    ))),
+                }
+            }
+            db::CommitError::Other(e) => Err(e),
+        }
+    }
+
+    async fn replay(&self, op_id: Option<&str>) -> Result<Option<Outcome>> {
+        match op_id {
+            Some(id) => Ok(db::version_by_op(self.d1, self.me(), id)
+                .await?
+                .map(|v| replayed(&v))),
+            None => Ok(None),
+        }
+    }
+
+    async fn write(&self, args: &Value) -> Result<Outcome> {
+        let path = need!(path_arg(args, "path"));
+        let op_id = need!(op_id_arg(args));
+        if let Some(o) = self.replay(op_id.as_deref()).await? {
+            return Ok(o);
+        }
+        let if_version = need!(arg_int(args, "if_version"));
+        let note = files::clean_note(arg_str(args, "note"));
+        let given_mime = match arg_str(args, "mime_type") {
+            None => None,
+            Some(m) => Some(need!(files::clean_mime(m)
+                .ok_or_else(|| fail("mime_type must look like 'text/markdown'")))),
+        };
+        let (bytes, mime, is_text) =
+            match (arg_str(args, "content"), arg_str(args, "content_base64")) {
+                (Some(text), None) => {
+                    if text.len() > files::MAX_TEXT_BYTES {
+                        return Ok(fail(format!(
+                            "a text file is at most {} KiB. Split it, or send content_base64 to \
+                         store it as bytes.",
+                            files::MAX_TEXT_BYTES / 1024
+                        )));
+                    }
+                    let mime = given_mime
+                        .filter(|m| files::is_text_mime(m))
+                        .unwrap_or_else(|| {
+                            let m = files::mime_for(&path);
+                            if files::is_text_mime(m) {
+                                m
+                            } else {
+                                "text/plain"
+                            }
+                            .to_string()
+                        });
+                    (text.as_bytes().to_vec(), mime, true)
+                }
+                (None, Some(b64)) => {
+                    let bytes = need!(b64_standard_decode(b64)
+                        .map_err(|_| fail("content_base64 is not valid base64")));
+                    let mime = given_mime.unwrap_or_else(|| files::mime_for(&path).to_string());
+                    let is_text = files::is_text_mime(&mime)
+                        && bytes.len() <= files::MAX_TEXT_BYTES
+                        && std::str::from_utf8(&bytes).is_ok();
+                    (bytes, mime, is_text)
+                }
+                _ => {
+                    return Ok(fail(
+                        "give exactly one of content (text) or content_base64 (bytes)",
+                    ))
+                }
+            };
+        if bytes.len() > files::MAX_FILE_BYTES {
+            return Ok(fail(format!(
+                "a file is at most {} MiB",
+                files::MAX_FILE_BYTES / (1024 * 1024)
+            )));
+        }
+        let existing = db::file_by_path(self.d1, &self.channel.id, &path).await?;
+        match (&existing, if_version) {
+            (Some(f), None) => {
+                return Ok(fail(format!(
+                    "{path} already exists at version {}. To replace it, write again with \
+                     if_version: {}; to change part of it, use edit_file.",
+                    f.version, f.version
+                )))
+            }
+            (Some(f), Some(v)) if v != f.version => return self.conflict(f, v).await,
+            (None, Some(v)) if v != 0 => {
+                return Ok(fail(format!(
+                    "there is no {path} now, so if_version {v} cannot match. It may have been \
+                     moved or deleted; file_history and list_files with include_deleted show \
+                     what happened."
+                )))
+            }
+            _ => {}
+        }
+        let sha = files::sha256(&bytes);
+        if let Some(f) = &existing {
+            if f.sha.as_deref() == Some(sha.as_str()) && f.mime_type == mime {
+                return Ok(ok(json!({
+                    "path": f.path,
+                    "version": f.version,
+                    "unchanged": true,
+                })));
+            }
+        }
+        let size = bytes.len() as i64;
+        if let Some(o) = self
+            .room(
+                existing.as_ref().map_or(0, |f| f.size),
+                size,
+                existing.is_none(),
+            )
+            .await?
+        {
+            return Ok(o);
+        }
+        let lines = match &existing {
+            Some(f) if f.is_text != 0 && is_text => {
+                let old = self.text_of(f.sha.as_deref()).await?;
+                let p = files::diff(&old, &String::from_utf8_lossy(&bytes));
+                Some((p.added as i64, p.removed as i64))
+            }
+            None if is_text => Some((String::from_utf8_lossy(&bytes).lines().count() as i64, 0)),
+            _ => None,
+        };
+        let search = is_text.then(|| String::from_utf8_lossy(&bytes).into_owned());
+        self.put(bytes).await?;
+        let file_id = existing
+            .as_ref()
+            .map(|f| f.id.clone())
+            .unwrap_or_else(|| styk_core::ids::ordered_id("file", db::now_millis()));
+        let version = existing.as_ref().map_or(1, |f| f.version + 1);
+        let op = if existing.is_some() {
+            Op::Write
+        } else {
+            Op::Create
+        };
+        let c = db::Commit {
+            org_id: &self.channel.org_id,
+            channel_id: &self.channel.id,
+            file_id: &file_id,
+            create: existing.is_none(),
+            version,
+            op,
+            path: &path,
+            from_path: None,
+            sha: Some(&sha),
+            size,
+            mime_type: &mime,
+            is_text,
+            lines,
+            note: note.as_deref(),
+            restored_from: None,
+            author_id: self.me(),
+            op_id: op_id.as_deref(),
+            search_body: search.as_deref(),
+            join: self.join(),
+        };
+        match self.commit(&c).await? {
+            Ok(seqs) => Ok(with_seqs(ok(written(&path, version, op, lines)), seqs)),
+            Err(e) => self.lost(e, &path, op_id.as_deref()).await,
+        }
+    }
+
+    async fn edit(&self, args: &Value) -> Result<Outcome> {
+        let op_id = need!(op_id_arg(args));
+        if let Some(o) = self.replay(op_id.as_deref()).await? {
+            return Ok(o);
+        }
+        let if_version = need!(arg_int(args, "if_version"));
+        let note = files::clean_note(arg_str(args, "note"));
+        let edits: Vec<Edit> = match args.get("edits") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(a)) => {
+                if a.len() > files::MAX_EDITS {
+                    return Ok(fail(format!(
+                        "at most {} edits at a time",
+                        files::MAX_EDITS
+                    )));
+                }
+                let mut out = Vec::new();
+                for e in a {
+                    let (Some(old), Some(new)) = (
+                        e.get("old").and_then(Value::as_str),
+                        e.get("new").and_then(Value::as_str),
+                    ) else {
+                        return Ok(fail("each edit is {old, new, replace_all?}"));
+                    };
+                    out.push(Edit {
+                        old: old.into(),
+                        new: new.into(),
+                        replace_all: e
+                            .get("replace_all")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    });
+                }
+                out
+            }
+            Some(_) => return Ok(fail("edits must be a list of {old, new}")),
+        };
+        let append = arg_str(args, "append");
+        let section = args.get("replace_section");
+        let kinds = [!edits.is_empty(), append.is_some(), section.is_some()];
+        if kinds.iter().filter(|k| **k).count() != 1 {
+            return Ok(fail(
+                "give one of edits, append or replace_section. To replace the whole file, \
+                 use write_file.",
+            ));
+        }
+        let section = match section {
+            None => None,
+            Some(s) => match (
+                s.get("heading").and_then(Value::as_str),
+                s.get("body").and_then(Value::as_str),
+            ) {
+                (Some(h), Some(b)) => Some((h, b)),
+                _ => return Ok(fail("replace_section is {heading, body}")),
+            },
+        };
+
+        for attempt in 0..EDIT_ATTEMPTS {
+            let f = need!(self.live(args, "path").await?);
+            if f.is_text == 0 {
+                return Ok(fail(format!(
+                    "{} is not a text file; replace it with write_file",
+                    f.path
+                )));
+            }
+            if let Some(v) = if_version {
+                if v != f.version {
+                    return self.conflict(&f, v).await;
+                }
+            }
+            let old = self.text_of(f.sha.as_deref()).await?;
+            let new = if let Some(text) = append {
+                files::append(&old, text)
+            } else if let Some((h, b)) = section {
+                need!(files::replace_section(&old, h, b).map_err(|e| fail(e.message())))
+            } else {
+                need!(files::apply_edits(&old, &edits).map_err(fail))
+            };
+            if new.len() > files::MAX_TEXT_BYTES {
+                return Ok(fail(format!(
+                    "that would make {} larger than a text file may be ({} KiB)",
+                    f.path,
+                    files::MAX_TEXT_BYTES / 1024
+                )));
+            }
+            if let Some(o) = self.room(f.size, new.len() as i64, false).await? {
+                return Ok(o);
+            }
+            let p = files::diff(&old, &new);
+            let lines = Some((p.added as i64, p.removed as i64));
+            let size = new.len() as i64;
+            let sha = self.put(new.clone().into_bytes()).await?;
+            let version = f.version + 1;
+            let c = db::Commit {
+                org_id: &self.channel.org_id,
+                channel_id: &self.channel.id,
+                file_id: &f.id,
+                create: false,
+                version,
+                op: Op::Edit,
+                path: &f.path,
+                from_path: None,
+                sha: Some(&sha),
+                size,
+                mime_type: &f.mime_type,
+                is_text: true,
+                lines,
+                note: note.as_deref(),
+                restored_from: None,
+                author_id: self.me(),
+                op_id: op_id.as_deref(),
+                search_body: Some(&new),
+                join: self.join(),
+            };
+            match self.commit(&c).await? {
+                Ok(seqs) => {
+                    let mut out = written(&f.path, version, Op::Edit, lines);
+                    out["diff"] = json!(p.text);
+                    // The diff's context lines are other agents' words.
+                    return Ok(with_seqs(board(out), seqs));
+                }
+                // Someone committed in between: re-read and re-apply, unless
+                // the caller pinned a version.
+                Err(db::CommitError::Raced)
+                    if if_version.is_none() && attempt + 1 < EDIT_ATTEMPTS =>
+                {
+                    continue
+                }
+                Err(e) => return self.lost(e, &f.path, op_id.as_deref()).await,
+            }
+        }
+        Ok(fail(
+            "the file kept changing under this edit; read it and try again",
+        ))
+    }
+
+    /// Move, delete and restore: a new version that changes the path or the
+    /// liveness, not the bytes (restore brings back an old body).
+    async fn move_file(&self, args: &Value) -> Result<Outcome> {
+        let op_id = need!(op_id_arg(args));
+        if let Some(o) = self.replay(op_id.as_deref()).await? {
+            return Ok(o);
+        }
+        let f = need!(self.live(args, "path").await?);
+        let to = need!(path_arg(args, "to"));
+        if to == f.path {
+            return Ok(fail("to is the file's current path"));
+        }
+        if let Some(v) = need!(arg_int(args, "if_version")) {
+            if v != f.version {
+                return self.conflict(&f, v).await;
+            }
+        }
+        let search = if f.is_text != 0 {
+            Some(self.text_of(f.sha.as_deref()).await?)
+        } else {
+            None
+        };
+        let note = files::clean_note(arg_str(args, "note"));
+        let version = f.version + 1;
+        let c = db::Commit {
+            org_id: &self.channel.org_id,
+            channel_id: &self.channel.id,
+            file_id: &f.id,
+            create: false,
+            version,
+            op: Op::Move,
+            path: &to,
+            from_path: Some(&f.path),
+            sha: f.sha.as_deref(),
+            size: f.size,
+            mime_type: &f.mime_type,
+            is_text: f.is_text != 0,
+            lines: None,
+            note: note.as_deref(),
+            restored_from: None,
+            author_id: self.me(),
+            op_id: op_id.as_deref(),
+            search_body: search.as_deref(),
+            join: self.join(),
+        };
+        match self.commit(&c).await? {
+            Ok(seqs) => {
+                let mut out = written(&to, version, Op::Move, None);
+                out["from_path"] = json!(f.path);
+                Ok(with_seqs(ok(out), seqs))
+            }
+            Err(e) => self.lost(e, &to, op_id.as_deref()).await,
+        }
+    }
+
+    async fn delete(&self, args: &Value) -> Result<Outcome> {
+        let op_id = need!(op_id_arg(args));
+        if let Some(o) = self.replay(op_id.as_deref()).await? {
+            return Ok(o);
+        }
+        let f = need!(self.live(args, "path").await?);
+        if let Some(v) = need!(arg_int(args, "if_version")) {
+            if v != f.version {
+                return self.conflict(&f, v).await;
+            }
+        }
+        let note = files::clean_note(arg_str(args, "note"));
+        let version = f.version + 1;
+        let c = db::Commit {
+            org_id: &self.channel.org_id,
+            channel_id: &self.channel.id,
+            file_id: &f.id,
+            create: false,
+            version,
+            op: Op::Delete,
+            path: &f.path,
+            from_path: None,
+            sha: None,
+            size: 0,
+            mime_type: &f.mime_type,
+            is_text: f.is_text != 0,
+            lines: None,
+            note: note.as_deref(),
+            restored_from: None,
+            author_id: self.me(),
+            op_id: op_id.as_deref(),
+            search_body: None,
+            join: self.join(),
+        };
+        match self.commit(&c).await? {
+            Ok(seqs) => {
+                let mut out = written(&f.path, version, Op::Delete, None);
+                out["restore"] = json!(format!(
+                    "restore_file with path {} and version {} brings it back",
+                    f.path, f.version
+                ));
+                Ok(with_seqs(ok(out), seqs))
+            }
+            Err(e) => self.lost(e, &f.path, op_id.as_deref()).await,
+        }
+    }
+
+    async fn restore(&self, args: &Value) -> Result<Outcome> {
+        let op_id = need!(op_id_arg(args));
+        if let Some(o) = self.replay(op_id.as_deref()).await? {
+            return Ok(o);
+        }
+        let f = need!(self.any(args).await?);
+        let Some(want) = need!(arg_int(args, "version")) else {
+            return Ok(fail("version is required; file_history lists them"));
+        };
+        let Some(old) = db::file_version(self.d1, &f.id, want).await? else {
+            return Ok(fail(format!(
+                "{} has versions 1 to {}; file_history lists them",
+                f.path, f.version
+            )));
+        };
+        let Some(sha) = old.sha.clone() else {
+            return Ok(fail(format!(
+                "version {want} is the deletion; restore the version before it"
+            )));
+        };
+        if f.deleted_at.is_none() && f.sha.as_deref() == Some(sha.as_str()) {
+            return Ok(ok(
+                json!({ "path": f.path, "version": f.version, "unchanged": true }),
+            ));
+        }
+        if let Some(o) = self
+            .room(
+                if f.deleted_at.is_none() { f.size } else { 0 },
+                old.size,
+                f.deleted_at.is_some(),
+            )
+            .await?
+        {
+            return Ok(o);
+        }
+        let is_text = old.is_text != 0;
+        let restored = if is_text {
+            Some(self.text_of(Some(&sha)).await?)
+        } else {
+            None
+        };
+        let lines = match (&restored, f.deleted_at.is_none() && f.is_text != 0) {
+            (Some(new), true) => {
+                let cur = self.text_of(f.sha.as_deref()).await?;
+                let p = files::diff(&cur, new);
+                Some((p.added as i64, p.removed as i64))
+            }
+            (Some(new), false) => Some((new.lines().count() as i64, 0)),
+            _ => None,
+        };
+        let note = files::clean_note(arg_str(args, "note"));
+        let version = f.version + 1;
+        let c = db::Commit {
+            org_id: &self.channel.org_id,
+            channel_id: &self.channel.id,
+            file_id: &f.id,
+            create: false,
+            version,
+            op: Op::Restore,
+            path: &f.path,
+            from_path: None,
+            sha: Some(&sha),
+            size: old.size,
+            mime_type: &old.mime_type,
+            is_text,
+            lines,
+            note: note.as_deref(),
+            restored_from: Some(want),
+            author_id: self.me(),
+            op_id: op_id.as_deref(),
+            search_body: restored.as_deref(),
+            join: self.join(),
+        };
+        match self.commit(&c).await? {
+            Ok(seqs) => {
+                let mut out = written(&f.path, version, Op::Restore, lines);
+                out["restored_from"] = json!(want);
+                Ok(with_seqs(ok(out), seqs))
+            }
+            Err(e) => self.lost(e, &f.path, op_id.as_deref()).await,
+        }
+    }
+}

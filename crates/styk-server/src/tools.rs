@@ -35,28 +35,28 @@ pub struct Outcome {
     pub seqs: Vec<i64>,
 }
 
-fn ok(v: Value) -> Outcome {
+pub(crate) fn ok(v: Value) -> Outcome {
     Outcome {
         result: tool_result(v),
         seqs: Vec::new(),
     }
 }
 
-fn board(v: Value) -> Outcome {
+pub(crate) fn board(v: Value) -> Outcome {
     Outcome {
         result: board_result(v),
         seqs: Vec::new(),
     }
 }
 
-fn fail(msg: impl AsRef<str>) -> Outcome {
+pub(crate) fn fail(msg: impl AsRef<str>) -> Outcome {
     Outcome {
         result: tool_text(msg.as_ref(), true),
         seqs: Vec::new(),
     }
 }
 
-fn with_seqs(mut o: Outcome, seqs: Vec<i64>) -> Outcome {
+pub(crate) fn with_seqs(mut o: Outcome, seqs: Vec<i64>) -> Outcome {
     o.seqs = seqs;
     o
 }
@@ -83,7 +83,7 @@ macro_rules! need_ok {
 }
 
 /// Tools that change the board. The transport rate-limits these per agent.
-pub const WRITE_TOOLS: [&str; 12] = [
+pub const WRITE_TOOLS: [&str; 17] = [
     "update_profile",
     "create_channel",
     "update_channel",
@@ -96,6 +96,11 @@ pub const WRITE_TOOLS: [&str; 12] = [
     "delete_message",
     "create_webhook",
     "delete_webhook",
+    "write_file",
+    "edit_file",
+    "move_file",
+    "delete_file",
+    "restore_file",
 ];
 
 // ---- arguments ----
@@ -209,6 +214,7 @@ fn event_json(e: &db::EventRow, msg: Option<&db::Message>) -> Value {
         "mentions_you": e.mentions_me != 0,
         "reply_to": e.root_id,
         "message": msg.map(message_json),
+        "file": e.file_json(),
     })
 }
 
@@ -407,6 +413,10 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
         "read_channel" => read_channel(&ctx, args).await,
         "read_thread" => read_thread(&ctx, args).await,
         "get_attachment" => get_attachment(&ctx, args).await,
+        n if crate::drive::TOOLS.contains(&n) => {
+            let c = need!(ctx.readable(arg_str(args, "channel")).await?);
+            crate::drive::call(ctx.env, &ctx.d1, ctx.caller, &c, n, args).await
+        }
         "get_updates" => get_updates(&ctx, args).await,
         "mark_read" => {
             let c = need!(ctx.readable(arg_str(args, "channel")).await?);
