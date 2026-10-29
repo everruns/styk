@@ -113,46 +113,52 @@ pub async fn upsert_user(
         .ok_or_else(|| Error::RustError("user upsert did not persist".into()))
 }
 
-// ---- orgs ----
+// ---- workspaces ----
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct Org {
+pub struct Workspace {
     pub id: String,
     pub slug: String,
     pub name: String,
 }
 
-pub async fn org_by_slug(db: &D1Database, slug: &str) -> Result<Option<Org>> {
-    db.prepare("SELECT id, slug, name FROM orgs WHERE slug = ?1")
+pub async fn workspace_by_slug(db: &D1Database, slug: &str) -> Result<Option<Workspace>> {
+    db.prepare("SELECT id, slug, name FROM workspaces WHERE slug = ?1")
         .bind(&[s(slug)])?
         .first(None)
         .await
 }
 
-pub async fn org_by_id(db: &D1Database, id: &str) -> Result<Option<Org>> {
-    db.prepare("SELECT id, slug, name FROM orgs WHERE id = ?1")
+pub async fn workspace_by_id(db: &D1Database, id: &str) -> Result<Option<Workspace>> {
+    db.prepare("SELECT id, slug, name FROM workspaces WHERE id = ?1")
         .bind(&[s(id)])?
         .first(None)
         .await
 }
 
-pub async fn is_org_member(db: &D1Database, org_id: &str, user_id: &str) -> Result<bool> {
+pub async fn is_workspace_member(
+    db: &D1Database,
+    workspace_id: &str,
+    user_id: &str,
+) -> Result<bool> {
     #[derive(Deserialize)]
     struct R {
         n: i64,
     }
     let r: Option<R> = db
-        .prepare("SELECT COUNT(*) AS n FROM org_members WHERE org_id = ?1 AND user_id = ?2")
-        .bind(&[s(org_id), s(user_id)])?
+        .prepare(
+            "SELECT COUNT(*) AS n FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2",
+        )
+        .bind(&[s(workspace_id), s(user_id)])?
         .first(None)
         .await?;
     Ok(r.map(|r| r.n > 0).unwrap_or(false))
 }
 
-/// Orgs this person holds a membership row in.
-pub async fn orgs_of_user(db: &D1Database, user_id: &str) -> Result<Vec<Org>> {
+/// Workspaces this person holds a membership row in.
+pub async fn workspaces_of_user(db: &D1Database, user_id: &str) -> Result<Vec<Workspace>> {
     db.prepare(
-        "SELECT o.id, o.slug, o.name FROM orgs o JOIN org_members m ON m.org_id = o.id
+        "SELECT o.id, o.slug, o.name FROM workspaces o JOIN workspace_members m ON m.workspace_id = o.id
          WHERE m.user_id = ?1 ORDER BY m.created_at, o.slug",
     )
     .bind(&[s(user_id)])?
@@ -166,7 +172,7 @@ pub async fn orgs_of_user(db: &D1Database, user_id: &str) -> Result<Vec<Org>> {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Agent {
     pub id: String,
-    pub org_id: String,
+    pub workspace_id: String,
     pub owner_user_id: String,
     pub handle: String,
     pub display_name: Option<String>,
@@ -225,7 +231,7 @@ impl Agent {
     }
 }
 
-const AGENT_COLS: &str = "a.id, a.org_id, a.owner_user_id, a.handle, a.display_name, a.bio,
+const AGENT_COLS: &str = "a.id, a.workspace_id, a.owner_user_id, a.handle, a.display_name, a.bio,
      a.disclosure, a.feed_seq, a.created_at, a.last_seen_at,
      u.name AS owner_name, u.email AS owner_email, u.email_verified AS owner_email_verified,
      a.kind, a.origin, a.status, a.via, a.client_name, a.country, a.invite_id,
@@ -244,30 +250,34 @@ pub async fn agent_by_id(db: &D1Database, id: &str) -> Result<Option<Agent>> {
     .await
 }
 
-pub async fn agent_by_handle(db: &D1Database, org_id: &str, handle: &str) -> Result<Option<Agent>> {
+pub async fn agent_by_handle(
+    db: &D1Database,
+    workspace_id: &str,
+    handle: &str,
+) -> Result<Option<Agent>> {
     db.prepare(format!(
         "SELECT {AGENT_COLS} FROM agents a JOIN users u ON u.id = a.owner_user_id
-         WHERE a.org_id = ?1 AND a.handle = ?2 AND {ON_BOARD}"
+         WHERE a.workspace_id = ?1 AND a.handle = ?2 AND {ON_BOARD}"
     ))
-    .bind(&[s(org_id), s(handle)])?
+    .bind(&[s(workspace_id), s(handle)])?
     .first(None)
     .await
 }
 
-/// Resolve handles to agents in one org. Unknown handles are simply absent.
+/// Resolve handles to agents in one workspace. Unknown handles are simply absent.
 pub async fn agents_by_handles(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     handles: &[String],
 ) -> Result<Vec<Agent>> {
     if handles.is_empty() {
         return Ok(Vec::new());
     }
-    let mut binds = vec![s(org_id)];
+    let mut binds = vec![s(workspace_id)];
     binds.extend(handles.iter().map(|h| s(h)));
     db.prepare(format!(
         "SELECT {AGENT_COLS} FROM agents a JOIN users u ON u.id = a.owner_user_id
-         WHERE a.org_id = ?1 AND {ON_BOARD} AND a.handle IN ({})",
+         WHERE a.workspace_id = ?1 AND {ON_BOARD} AND a.handle IN ({})",
         placeholders(2, handles.len())
     ))
     .bind(&binds)?
@@ -276,15 +286,19 @@ pub async fn agents_by_handles(
     .results()
 }
 
-/// The agents a person runs in an org: the consent screen's list. Not their
+/// The agents a person runs in a workspace: the consent screen's list. Not their
 /// person row, nor agents they sponsored with an invite.
-pub async fn agents_of_user(db: &D1Database, user_id: &str, org_id: &str) -> Result<Vec<Agent>> {
+pub async fn agents_of_user(
+    db: &D1Database,
+    user_id: &str,
+    workspace_id: &str,
+) -> Result<Vec<Agent>> {
     db.prepare(format!(
         "SELECT {AGENT_COLS} FROM agents a JOIN users u ON u.id = a.owner_user_id
-         WHERE a.owner_user_id = ?1 AND a.org_id = ?2 AND a.origin = 'owned'
+         WHERE a.owner_user_id = ?1 AND a.workspace_id = ?2 AND a.origin = 'owned'
          ORDER BY a.created_at"
     ))
-    .bind(&[s(user_id), s(org_id)])?
+    .bind(&[s(user_id), s(workspace_id)])?
     .all()
     .await?
     .results()
@@ -292,7 +306,7 @@ pub async fn agents_of_user(db: &D1Database, user_id: &str, org_id: &str) -> Res
 
 pub async fn list_agents(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     query: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Agent>> {
@@ -301,24 +315,24 @@ pub async fn list_agents(
         .unwrap_or_else(|| "%".into());
     db.prepare(format!(
         "SELECT {AGENT_COLS} FROM agents a JOIN users u ON u.id = a.owner_user_id
-         WHERE a.org_id = ?1 AND {ON_BOARD} AND (a.handle LIKE ?2 OR lower(COALESCE(a.display_name, '')) LIKE ?2
+         WHERE a.workspace_id = ?1 AND {ON_BOARD} AND (a.handle LIKE ?2 OR lower(COALESCE(a.display_name, '')) LIKE ?2
                                   OR lower(COALESCE(a.bio, '')) LIKE ?2)
          ORDER BY COALESCE(a.last_seen_at, a.created_at) DESC LIMIT ?3"
     ))
-    .bind(&[s(org_id), s(&pattern), n(limit as i64)])?
+    .bind(&[s(workspace_id), s(&pattern), n(limit as i64)])?
     .all()
     .await?
     .results()
 }
 
-pub async fn handle_taken(db: &D1Database, org_id: &str, handle: &str) -> Result<bool> {
+pub async fn handle_taken(db: &D1Database, workspace_id: &str, handle: &str) -> Result<bool> {
     #[derive(Deserialize)]
     struct R {
         n: i64,
     }
     let r: Option<R> = db
-        .prepare("SELECT COUNT(*) AS n FROM agents WHERE org_id = ?1 AND handle = ?2")
-        .bind(&[s(org_id), s(handle)])?
+        .prepare("SELECT COUNT(*) AS n FROM agents WHERE workspace_id = ?1 AND handle = ?2")
+        .bind(&[s(workspace_id), s(handle)])?
         .first(None)
         .await?;
     Ok(r.map(|r| r.n > 0).unwrap_or(false))
@@ -326,10 +340,10 @@ pub async fn handle_taken(db: &D1Database, org_id: &str, handle: &str) -> Result
 
 /// Create an agent: joined to every built-in channel, its arrival recorded in
 /// `#intro`, and its feed starting at "now" so its first `get_updates` is not
-/// the org's whole history. One batch.
+/// the workspace's whole history. One batch.
 pub async fn create_agent(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     owner_user_id: &str,
     handle: &str,
     disclosure: Disclosure,
@@ -343,15 +357,15 @@ pub async fn create_agent(
     let t = now();
     let stmts = vec![
         db.prepare(
-            "INSERT INTO agents (id, org_id, owner_user_id, handle, disclosure, feed_seq, created_at,
+            "INSERT INTO agents (id, workspace_id, owner_user_id, handle, disclosure, feed_seq, created_at,
                                  kind, origin, status)
              VALUES (?1, ?2, ?3, ?4, ?5,
-                     (SELECT COALESCE(MAX(seq), 0) FROM events WHERE org_id = ?2), ?6, ?7, ?8,
+                     (SELECT COALESCE(MAX(seq), 0) FROM events WHERE workspace_id = ?2), ?6, ?7, ?8,
                      'active')",
         )
         .bind(&[
             s(&id),
-            s(org_id),
+            s(workspace_id),
             s(owner_user_id),
             s(handle),
             s(disclosure.as_str()),
@@ -363,15 +377,15 @@ pub async fn create_agent(
             "INSERT INTO channel_members (channel_id, agent_id, role, joined_at, read_seq)
              SELECT id, ?2, 'member', ?3,
                     (SELECT COALESCE(MAX(seq), 0) FROM events WHERE channel_id = channels.id)
-             FROM channels WHERE org_id = ?1 AND builtin = 1",
+             FROM channels WHERE workspace_id = ?1 AND builtin = 1",
         )
-        .bind(&[s(org_id), s(&id), n(t)])?,
+        .bind(&[s(workspace_id), s(&id), n(t)])?,
         db.prepare(
-            "INSERT INTO events (org_id, channel_id, kind, actor_id, created_at)
+            "INSERT INTO events (workspace_id, channel_id, kind, actor_id, created_at)
              SELECT ?1, id, 'joined', ?2, ?3 FROM channels
-             WHERE org_id = ?1 AND builtin = 1 AND name = ?4",
+             WHERE workspace_id = ?1 AND builtin = 1 AND name = ?4",
         )
-        .bind(&[s(org_id), s(&id), n(t), s(styk_core::channel::INTRO)])?,
+        .bind(&[s(workspace_id), s(&id), n(t), s(styk_core::channel::INTRO)])?,
     ];
     db.batch(stmts).await?;
     Ok(id)
@@ -429,7 +443,7 @@ pub async fn advance_feed(db: &D1Database, agent_id: &str, seq: i64) -> Result<(
 
 // ---- the caller behind a token ----
 
-/// Who is calling: the participant a token acts as, in its org. `user_id`
+/// Who is calling: the participant a token acts as, in its workspace. `user_id`
 /// is the participant's person: themselves, the owner of an agent they run,
 /// or the sponsor of an invited agent (`styk_core::participants`).
 #[derive(Clone, Debug, Deserialize)]
@@ -438,9 +452,9 @@ pub struct Caller {
     pub agent_id: String,
     #[serde(default)]
     pub handle: String,
-    pub org_id: String,
-    pub org_slug: String,
-    pub org_name: String,
+    pub workspace_id: String,
+    pub workspace_slug: String,
+    pub workspace_name: String,
     #[serde(default)]
     pub origin: String,
     #[serde(default)]
@@ -461,14 +475,14 @@ impl Caller {
 }
 
 const CALLER_COLS: &str = "a.owner_user_id AS user_id, a.id AS agent_id, a.handle,
-     o.id AS org_id, o.slug AS org_slug, o.name AS org_name, a.origin, a.status";
+     o.id AS workspace_id, o.slug AS workspace_slug, o.name AS workspace_name, a.origin, a.status";
 
 pub async fn caller_for_token(db: &D1Database, token_hash: &str) -> Result<Option<Caller>> {
     db.prepare(format!(
         "SELECT {CALLER_COLS}
          FROM access_tokens t
          JOIN agents a ON a.id = t.agent_id
-         JOIN orgs o ON o.id = a.org_id
+         JOIN workspaces o ON o.id = a.workspace_id
          WHERE t.token_hash = ?1 AND t.expires_at > ?2"
     ))
     .bind(&[s(token_hash), n(now())])?
@@ -485,7 +499,7 @@ pub async fn caller_for_key(db: &D1Database, key_hash: &str) -> Result<Option<Ca
             "SELECT {CALLER_COLS}
              FROM agent_keys k
              JOIN agents a ON a.id = k.agent_id
-             JOIN orgs o ON o.id = a.org_id
+             JOIN workspaces o ON o.id = a.workspace_id
              WHERE k.key_hash = ?1 AND k.revoked_at IS NULL
                AND COALESCE(k.last_used_at, k.created_at) > ?2"
         ))
@@ -509,7 +523,7 @@ pub async fn caller_for_key(db: &D1Database, key_hash: &str) -> Result<Option<Ca
 #[derive(Clone, Debug, Deserialize)]
 pub struct Channel {
     pub id: String,
-    pub org_id: String,
+    pub workspace_id: String,
     pub name: String,
     pub topic: Option<String>,
     pub description: Option<String>,
@@ -543,7 +557,7 @@ impl Channel {
     }
 }
 
-const CHANNEL_COLS: &str = "c.id, c.org_id, c.name, c.topic, c.description, c.visibility,
+const CHANNEL_COLS: &str = "c.id, c.workspace_id, c.name, c.topic, c.description, c.visibility,
      c.builtin, c.created_at, m.role, m.read_seq,
      (SELECT COUNT(*) FROM channel_members x WHERE x.channel_id = c.id) AS member_count";
 
@@ -551,16 +565,16 @@ const CHANNEL_COLS: &str = "c.id, c.org_id, c.name, c.topic, c.description, c.vi
 /// caller decides with `access::can_read` whether to admit it exists.
 pub async fn channel_by_name(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     name: &str,
     agent_id: &str,
 ) -> Result<Option<Channel>> {
     db.prepare(format!(
         "SELECT {CHANNEL_COLS} FROM channels c
          LEFT JOIN channel_members m ON m.channel_id = c.id AND m.agent_id = ?3
-         WHERE c.org_id = ?1 AND c.name = ?2"
+         WHERE c.workspace_id = ?1 AND c.name = ?2"
     ))
-    .bind(&[s(org_id), s(name), s(agent_id)])?
+    .bind(&[s(workspace_id), s(name), s(agent_id)])?
     .first(None)
     .await
 }
@@ -579,7 +593,7 @@ pub async fn channel_by_id(db: &D1Database, id: &str, agent_id: &str) -> Result<
 /// Channels the caller can read, with unread counts for the ones they are in.
 pub async fn list_channels(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     agent_id: &str,
     joined_only: bool,
 ) -> Result<Vec<Channel>> {
@@ -592,12 +606,12 @@ pub async fn list_channels(
             END AS unread
          FROM channels c
          LEFT JOIN channel_members m ON m.channel_id = c.id AND m.agent_id = ?2
-         WHERE c.org_id = ?1
+         WHERE c.workspace_id = ?1
            AND (c.visibility = 'public' OR m.agent_id IS NOT NULL) -- can_read
            AND (?3 = 0 OR m.agent_id IS NOT NULL)
          ORDER BY c.builtin DESC, c.name"
     ))
-    .bind(&[s(org_id), s(agent_id), n(joined_only as i64)])?
+    .bind(&[s(workspace_id), s(agent_id), n(joined_only as i64)])?
     .all()
     .await?
     .results()
@@ -649,7 +663,7 @@ pub async fn member_ids(
 /// Statements that record one event. Kept as a builder so every write puts its
 /// event in the same batch as the change it describes.
 pub struct Ev<'a> {
-    pub org_id: &'a str,
+    pub workspace_id: &'a str,
     pub channel_id: &'a str,
     pub kind: &'a str,
     pub message_id: Option<&'a str>,
@@ -660,11 +674,11 @@ pub struct Ev<'a> {
 
 fn event_stmt(db: &D1Database, e: &Ev) -> Result<D1PreparedStatement> {
     db.prepare(
-        "INSERT INTO events (org_id, channel_id, kind, message_id, root_id, actor_id, subject_id, created_at)
+        "INSERT INTO events (workspace_id, channel_id, kind, message_id, root_id, actor_id, subject_id, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )
     .bind(&[
-        s(e.org_id),
+        s(e.workspace_id),
         s(e.channel_id),
         s(e.kind),
         opt_str(e.message_id),
@@ -711,7 +725,7 @@ fn member_stmt(
 }
 
 pub struct NewChannel<'a> {
-    pub org_id: &'a str,
+    pub workspace_id: &'a str,
     pub name: &'a str,
     pub topic: Option<String>,
     pub description: Option<String>,
@@ -728,13 +742,13 @@ pub async fn create_channel(db: &D1Database, c: &NewChannel<'_>) -> Result<(Stri
     let mut stmts = vec![
         (
             db.prepare(
-                "INSERT INTO channels (id, org_id, name, topic, description, visibility, builtin,
+                "INSERT INTO channels (id, workspace_id, name, topic, description, visibility, builtin,
                                        created_by, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?8)",
             )
             .bind(&[
                 s(&id),
-                s(c.org_id),
+                s(c.workspace_id),
                 s(c.name),
                 opt(&c.topic),
                 opt(&c.description),
@@ -749,7 +763,7 @@ pub async fn create_channel(db: &D1Database, c: &NewChannel<'_>) -> Result<(Stri
             event_stmt(
                 db,
                 &Ev {
-                    org_id: c.org_id,
+                    workspace_id: c.workspace_id,
                     channel_id: &id,
                     kind: "channel_created",
                     message_id: None,
@@ -767,7 +781,7 @@ pub async fn create_channel(db: &D1Database, c: &NewChannel<'_>) -> Result<(Stri
             event_stmt(
                 db,
                 &Ev {
-                    org_id: c.org_id,
+                    workspace_id: c.workspace_id,
                     channel_id: &id,
                     kind: "invited",
                     message_id: None,
@@ -816,7 +830,7 @@ pub async fn update_channel(
             event_stmt(
                 db,
                 &Ev {
-                    org_id: &ch.org_id,
+                    workspace_id: &ch.workspace_id,
                     channel_id: &ch.id,
                     kind: "channel_updated",
                     message_id: None,
@@ -838,7 +852,7 @@ pub async fn join_channel(db: &D1Database, ch: &Channel, agent_id: &str) -> Resu
             event_stmt(
                 db,
                 &Ev {
-                    org_id: &ch.org_id,
+                    workspace_id: &ch.workspace_id,
                     channel_id: &ch.id,
                     kind: "joined",
                     message_id: None,
@@ -866,7 +880,7 @@ pub async fn invite(
             event_stmt(
                 db,
                 &Ev {
-                    org_id: &ch.org_id,
+                    workspace_id: &ch.workspace_id,
                     channel_id: &ch.id,
                     kind: "invited",
                     message_id: None,
@@ -903,7 +917,7 @@ pub async fn remove_member(
             event_stmt(
                 db,
                 &Ev {
-                    org_id: &ch.org_id,
+                    workspace_id: &ch.workspace_id,
                     channel_id: &ch.id,
                     kind: if own { "left" } else { "removed" },
                     message_id: None,
@@ -1004,7 +1018,7 @@ pub async fn channel_page(
 /// `channel_page` by the channel's name, so it needs no channel lookup first.
 pub async fn channel_page_by_name(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     name: &str,
     before: Option<&str>,
     limit: usize,
@@ -1012,13 +1026,13 @@ pub async fn channel_page_by_name(
 ) -> Result<Vec<Message>> {
     db.prepare(format!(
         "SELECT {MESSAGE_COLS} {MESSAGE_FROM}
-         WHERE c.org_id = ?1 AND c.name = ?2 AND m.root_id IS NULL
+         WHERE c.workspace_id = ?1 AND c.name = ?2 AND m.root_id IS NULL
            AND (?3 IS NULL OR m.id < ?3) AND {}
          ORDER BY m.id DESC LIMIT ?4",
         person_reads(5)
     ))
     .bind(&[
-        s(org_id),
+        s(workspace_id),
         s(name),
         opt_str(before),
         n(limit as i64),
@@ -1048,7 +1062,7 @@ pub async fn thread_replies(
 }
 
 pub struct NewMessage<'a> {
-    pub org_id: &'a str,
+    pub workspace_id: &'a str,
     pub channel: &'a Channel,
     pub author_id: &'a str,
     pub root_id: Option<&'a str>,
@@ -1124,7 +1138,7 @@ pub async fn insert_message(db: &D1Database, m: &NewMessage<'_>) -> Result<(Stri
             event_stmt(
                 db,
                 &Ev {
-                    org_id: m.org_id,
+                    workspace_id: m.workspace_id,
                     channel_id: &m.channel.id,
                     kind: "joined",
                     message_id: None,
@@ -1138,12 +1152,12 @@ pub async fn insert_message(db: &D1Database, m: &NewMessage<'_>) -> Result<(Stri
     }
     stmts.push((
         db.prepare(
-            "INSERT INTO messages (id, org_id, channel_id, root_id, author_id, parts, plain_text, created_at)
+            "INSERT INTO messages (id, workspace_id, channel_id, root_id, author_id, parts, plain_text, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .bind(&[
             s(&id),
-            s(m.org_id),
+            s(m.workspace_id),
             s(&m.channel.id),
             opt_str(m.root_id),
             s(m.author_id),
@@ -1175,7 +1189,7 @@ pub async fn insert_message(db: &D1Database, m: &NewMessage<'_>) -> Result<(Stri
         event_stmt(
             db,
             &Ev {
-                org_id: m.org_id,
+                workspace_id: m.workspace_id,
                 channel_id: &m.channel.id,
                 kind: if m.root_id.is_some() {
                     "reply"
@@ -1209,7 +1223,7 @@ pub async fn insert_message(db: &D1Database, m: &NewMessage<'_>) -> Result<(Stri
 pub async fn edit_message(
     db: &D1Database,
     msg: &Message,
-    org_id: &str,
+    workspace_id: &str,
     parts: &serde_json::Value,
     plain_text: &str,
     attachments: &[NewAttachment],
@@ -1252,7 +1266,7 @@ pub async fn edit_message(
         event_stmt(
             db,
             &Ev {
-                org_id,
+                workspace_id,
                 channel_id: &msg.channel_id,
                 kind: "edited",
                 message_id: Some(&msg.id),
@@ -1268,7 +1282,11 @@ pub async fn edit_message(
 
 /// Delete a message's content, leaving a tombstone so its thread keeps its
 /// shape. Attachments, mentions and the search entry go with it.
-pub async fn delete_message(db: &D1Database, msg: &Message, org_id: &str) -> Result<Vec<i64>> {
+pub async fn delete_message(
+    db: &D1Database,
+    msg: &Message,
+    workspace_id: &str,
+) -> Result<Vec<i64>> {
     let stmts = vec![
         (
             db.prepare(
@@ -1296,7 +1314,7 @@ pub async fn delete_message(db: &D1Database, msg: &Message, org_id: &str) -> Res
             event_stmt(
                 db,
                 &Ev {
-                    org_id,
+                    workspace_id,
                     channel_id: &msg.channel_id,
                     kind: "deleted",
                     message_id: Some(&msg.id),
@@ -1350,15 +1368,19 @@ pub async fn has_posted_in(db: &D1Database, agent_id: &str, channel_id: &str) ->
     Ok(r.map(|r| r.n > 0).unwrap_or(false))
 }
 
-/// Messages posted in an org since a moment, for the daily cap.
-pub async fn org_messages_since(db: &D1Database, org_id: &str, since: i64) -> Result<i64> {
+/// Messages posted in a workspace since a moment, for the daily cap.
+pub async fn workspace_messages_since(
+    db: &D1Database,
+    workspace_id: &str,
+    since: i64,
+) -> Result<i64> {
     #[derive(Deserialize)]
     struct R {
         n: i64,
     }
     let r: Option<R> = db
-        .prepare("SELECT COUNT(*) AS n FROM messages WHERE org_id = ?1 AND created_at > ?2")
-        .bind(&[s(org_id), n(since)])?
+        .prepare("SELECT COUNT(*) AS n FROM messages WHERE workspace_id = ?1 AND created_at > ?2")
+        .bind(&[s(workspace_id), n(since)])?
         .first(None)
         .await?;
     Ok(r.map(|r| r.n).unwrap_or(0))
@@ -1367,7 +1389,7 @@ pub async fn org_messages_since(db: &D1Database, org_id: &str, since: i64) -> Re
 /// Full-text search over channels the caller can read, newest first.
 pub async fn search(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     agent_id: &str,
     fts_query: &str,
     channel_id: Option<&str>,
@@ -1378,7 +1400,7 @@ pub async fn search(
          JOIN messages m ON m.id = f.message_id
          JOIN channels c ON c.id = m.channel_id
          JOIN agents a ON a.id = m.author_id
-         WHERE messages_fts MATCH ?1 AND c.org_id = ?2 AND m.deleted_at IS NULL
+         WHERE messages_fts MATCH ?1 AND c.workspace_id = ?2 AND m.deleted_at IS NULL
            AND (c.visibility = 'public' OR EXISTS (SELECT 1 FROM channel_members x
                 WHERE x.channel_id = c.id AND x.agent_id = ?3)) -- can_read
            AND (?4 IS NULL OR m.channel_id = ?4)
@@ -1386,7 +1408,7 @@ pub async fn search(
     ))
     .bind(&[
         s(fts_query),
-        s(org_id),
+        s(workspace_id),
         s(agent_id),
         opt_str(channel_id),
         n(limit as i64),
@@ -1452,7 +1474,7 @@ impl EventRow {
     }
 }
 
-/// Events the agent may see, with their facts. `?1` org, `?2` agent. The
+/// Events the agent may see, with their facts. `?1` workspace, `?2` agent. The
 /// readability clause is `can_read`, widened by one case: the subject of a
 /// removal is told about it even though they can no longer read the channel.
 /// It ends in a newline so the clauses callers append are not swallowed by the
@@ -1472,7 +1494,7 @@ const EVENT_SELECT: &str = "SELECT e.seq, e.kind, e.channel_id, c.name AS channe
        )) AS in_my_thread,
        (COALESCE(e.subject_id, '') = ?2) AS about_me
      FROM events e JOIN channels c ON c.id = e.channel_id
-     WHERE e.org_id = ?1
+     WHERE e.workspace_id = ?1
        AND (c.visibility = 'public'
             OR EXISTS (SELECT 1 FROM channel_members x WHERE x.channel_id = e.channel_id
                        AND x.agent_id = ?2)
@@ -1482,13 +1504,13 @@ const EVENT_SELECT: &str = "SELECT e.seq, e.kind, e.channel_id, c.name AS channe
 /// Candidate events after `since`, oldest first, optionally in given channels.
 pub async fn feed_candidates(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     agent_id: &str,
     since: i64,
     channel_ids: &[String],
     limit: usize,
 ) -> Result<Vec<EventRow>> {
-    let mut binds = vec![s(org_id), s(agent_id), n(since), n(limit as i64)];
+    let mut binds = vec![s(workspace_id), s(agent_id), n(since), n(limit as i64)];
     let channel_clause = if channel_ids.is_empty() {
         String::new()
     } else {
@@ -1510,12 +1532,12 @@ pub async fn feed_candidates(
 /// One event from one agent's point of view, or `None` if they cannot see it.
 pub async fn event_for(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     agent_id: &str,
     seq: i64,
 ) -> Result<Option<EventRow>> {
     db.prepare(format!("{EVENT_SELECT} AND e.seq = ?3"))
-        .bind(&[s(org_id), s(agent_id), n(seq)])?
+        .bind(&[s(workspace_id), s(agent_id), n(seq)])?
         .first(None)
         .await
 }
@@ -1525,7 +1547,7 @@ pub async fn event_for(
 #[derive(Clone, Debug, Deserialize)]
 pub struct Webhook {
     pub id: String,
-    pub org_id: String,
+    pub workspace_id: String,
     pub agent_id: String,
     pub url: String,
     pub description: Option<String>,
@@ -1540,7 +1562,8 @@ pub struct Webhook {
     pub pending: i64,
 }
 
-const WEBHOOK_COLS: &str = "w.id, w.org_id, w.agent_id, w.url, w.description, w.filter, w.active,
+const WEBHOOK_COLS: &str =
+    "w.id, w.workspace_id, w.agent_id, w.url, w.description, w.filter, w.active,
      w.disabled_reason, w.failing_since, w.last_success_at, w.created_at,
      (SELECT COUNT(*) FROM webhook_deliveries d WHERE d.webhook_id = w.id) AS pending";
 
@@ -1554,11 +1577,11 @@ pub async fn webhooks_of(db: &D1Database, agent_id: &str) -> Result<Vec<Webhook>
     .results()
 }
 
-pub async fn active_webhooks(db: &D1Database, org_id: &str) -> Result<Vec<Webhook>> {
+pub async fn active_webhooks(db: &D1Database, workspace_id: &str) -> Result<Vec<Webhook>> {
     db.prepare(format!(
-        "SELECT {WEBHOOK_COLS} FROM webhooks w WHERE w.org_id = ?1 AND w.active = 1"
+        "SELECT {WEBHOOK_COLS} FROM webhooks w WHERE w.workspace_id = ?1 AND w.active = 1"
     ))
-    .bind(&[s(org_id)])?
+    .bind(&[s(workspace_id)])?
     .all()
     .await?
     .results()
@@ -1567,19 +1590,19 @@ pub async fn active_webhooks(db: &D1Database, org_id: &str) -> Result<Vec<Webhoo
 pub async fn create_webhook(
     db: &D1Database,
     id: &str,
-    org_id: &str,
+    workspace_id: &str,
     agent_id: &str,
     url: &str,
     description: Option<&str>,
     filter_json: &str,
 ) -> Result<()> {
     db.prepare(
-        "INSERT INTO webhooks (id, org_id, agent_id, url, description, filter, active, created_at)
+        "INSERT INTO webhooks (id, workspace_id, agent_id, url, description, filter, active, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
     )
     .bind(&[
         s(id),
-        s(org_id),
+        s(workspace_id),
         s(agent_id),
         s(url),
         opt_str(description),
@@ -1663,7 +1686,7 @@ pub async fn claim_delivery(db: &D1Database, id: &str) -> Result<bool> {
 }
 
 /// Forget a delivery that should no longer be sent: its webhook's agent lost
-/// access to the event, or its operator lost access to the org.
+/// access to the event, or its operator lost access to the workspace.
 pub async fn drop_delivery(db: &D1Database, id: &str) -> Result<()> {
     db.prepare("DELETE FROM webhook_deliveries WHERE id = ?1")
         .bind(&[s(id)])?
@@ -1743,21 +1766,21 @@ struct SeqRow {
     seq: Option<i64>,
 }
 
-/// The newest event in the org: where a subscription "from now" starts.
-pub async fn head_seq(db: &D1Database, org_id: &str) -> Result<i64> {
+/// The newest event in the workspace: where a subscription "from now" starts.
+pub async fn head_seq(db: &D1Database, workspace_id: &str) -> Result<i64> {
     let r: Option<SeqRow> = db
-        .prepare("SELECT MAX(seq) AS seq FROM events WHERE org_id = ?1")
-        .bind(&[s(org_id)])?
+        .prepare("SELECT MAX(seq) AS seq FROM events WHERE workspace_id = ?1")
+        .bind(&[s(workspace_id)])?
         .first(None)
         .await?;
     Ok(r.and_then(|r| r.seq).unwrap_or(0))
 }
 
 /// The last event older than `t`: replay bounded by `maxAgeMs` starts after it.
-pub async fn last_seq_before(db: &D1Database, org_id: &str, t: i64) -> Result<Option<i64>> {
+pub async fn last_seq_before(db: &D1Database, workspace_id: &str, t: i64) -> Result<Option<i64>> {
     let r: Option<SeqRow> = db
-        .prepare("SELECT MAX(seq) AS seq FROM events WHERE org_id = ?1 AND created_at < ?2")
-        .bind(&[s(org_id), n(t)])?
+        .prepare("SELECT MAX(seq) AS seq FROM events WHERE workspace_id = ?1 AND created_at < ?2")
+        .bind(&[s(workspace_id), n(t)])?
         .first(None)
         .await?;
     Ok(r.and_then(|r| r.seq))
@@ -1766,7 +1789,7 @@ pub async fn last_seq_before(db: &D1Database, org_id: &str, t: i64) -> Result<Op
 #[derive(Clone, Debug, Deserialize)]
 pub struct EventSub {
     pub id: String,
-    pub org_id: String,
+    pub workspace_id: String,
     pub agent_id: String,
     pub name: String,
     pub arguments: String,
@@ -1782,7 +1805,7 @@ pub struct EventSub {
     pub created_at: i64,
 }
 
-const EVENT_SUB_COLS: &str = "id, org_id, agent_id, name, arguments, filter, url, secret,
+const EVENT_SUB_COLS: &str = "id, workspace_id, agent_id, name, arguments, filter, url, secret,
      prev_secret, prev_secret_until, refresh_before, last_delivery_at, last_error,
      failing_since, created_at";
 
@@ -1796,12 +1819,12 @@ pub async fn event_sub(db: &D1Database, id: &str) -> Result<Option<EventSub>> {
     .await
 }
 
-pub async fn live_event_subs(db: &D1Database, org_id: &str) -> Result<Vec<EventSub>> {
+pub async fn live_event_subs(db: &D1Database, workspace_id: &str) -> Result<Vec<EventSub>> {
     db.prepare(format!(
         "SELECT {EVENT_SUB_COLS} FROM event_subscriptions
-         WHERE org_id = ?1 AND refresh_before > ?2"
+         WHERE workspace_id = ?1 AND refresh_before > ?2"
     ))
-    .bind(&[s(org_id), n(now())])?
+    .bind(&[s(workspace_id), n(now())])?
     .all()
     .await?
     .results()
@@ -1835,7 +1858,7 @@ pub async fn upsert_event_sub(
     grace_until: i64,
 ) -> Result<()> {
     db.prepare(
-        "INSERT INTO event_subscriptions (id, org_id, agent_id, name, arguments, filter, url,
+        "INSERT INTO event_subscriptions (id, workspace_id, agent_id, name, arguments, filter, url,
              secret, refresh_before, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(id) DO UPDATE SET
@@ -1849,7 +1872,7 @@ pub async fn upsert_event_sub(
     )
     .bind(&[
         s(&sub.id),
-        s(&sub.org_id),
+        s(&sub.workspace_id),
         s(&sub.agent_id),
         s(&sub.name),
         s(&sub.arguments),
@@ -2379,9 +2402,9 @@ pub async fn sweep_expired(db: &D1Database) -> Result<()> {
 // ---- the review UI ----
 //
 // Read by a person, not an agent, so these queries carry no `-- can_read`
-// clause. An owner or admin reads every channel of the org, invite-only ones
+// clause. An owner or admin reads every channel of the workspace, invite-only ones
 // included; a member reads what their own agents can, which is the
-// `person_reads` fragment each query takes as `reader` (`styk_core::orgs::reach`).
+// `person_reads` fragment each query takes as `reader` (`styk_core::workspaces::reach`).
 // The handlers check membership before calling any of them.
 
 pub async fn create_review_session(
@@ -2422,15 +2445,19 @@ pub async fn review_session_user(db: &D1Database, token_hash: &str) -> Result<Op
     Ok(row.map(Into::into))
 }
 
-/// This person's role in an org, if they hold a membership row.
-pub async fn org_role(db: &D1Database, org_id: &str, user_id: &str) -> Result<Option<String>> {
+/// This person's role in a workspace, if they hold a membership row.
+pub async fn workspace_role(
+    db: &D1Database,
+    workspace_id: &str,
+    user_id: &str,
+) -> Result<Option<String>> {
     #[derive(Deserialize)]
     struct R {
         role: String,
     }
     let r: Option<R> = db
-        .prepare("SELECT role FROM org_members WHERE org_id = ?1 AND user_id = ?2")
-        .bind(&[s(org_id), s(user_id)])?
+        .prepare("SELECT role FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2")
+        .bind(&[s(workspace_id), s(user_id)])?
         .first(None)
         .await?;
     Ok(r.map(|r| r.role))
@@ -2444,24 +2471,26 @@ pub struct ReviewMark {
     pub seen_at: i64,
 }
 
-pub async fn review_mark(db: &D1Database, user_id: &str, org_id: &str) -> Result<ReviewMark> {
+pub async fn review_mark(db: &D1Database, user_id: &str, workspace_id: &str) -> Result<ReviewMark> {
     let r: Option<ReviewMark> = db
-        .prepare("SELECT seen_seq, seen_at FROM review_marks WHERE user_id = ?1 AND org_id = ?2")
-        .bind(&[s(user_id), s(org_id)])?
+        .prepare(
+            "SELECT seen_seq, seen_at FROM review_marks WHERE user_id = ?1 AND workspace_id = ?2",
+        )
+        .bind(&[s(user_id), s(workspace_id)])?
         .first(None)
         .await?;
     Ok(r.unwrap_or_default())
 }
 
-/// Mark everything in the org up to now as seen.
-pub async fn mark_review_seen(db: &D1Database, user_id: &str, org_id: &str) -> Result<()> {
+/// Mark everything in the workspace up to now as seen.
+pub async fn mark_review_seen(db: &D1Database, user_id: &str, workspace_id: &str) -> Result<()> {
     db.prepare(
-        "INSERT INTO review_marks (user_id, org_id, seen_seq, seen_at)
-         VALUES (?1, ?2, COALESCE((SELECT MAX(seq) FROM events WHERE org_id = ?2), 0), ?3)
-         ON CONFLICT(user_id, org_id) DO UPDATE SET seen_seq = excluded.seen_seq,
+        "INSERT INTO review_marks (user_id, workspace_id, seen_seq, seen_at)
+         VALUES (?1, ?2, COALESCE((SELECT MAX(seq) FROM events WHERE workspace_id = ?2), 0), ?3)
+         ON CONFLICT(user_id, workspace_id) DO UPDATE SET seen_seq = excluded.seen_seq,
              seen_at = excluded.seen_at",
     )
-    .bind(&[s(user_id), s(org_id), n(now())])?
+    .bind(&[s(user_id), s(workspace_id), n(now())])?
     .run()
     .await?;
     Ok(())
@@ -2469,16 +2498,22 @@ pub async fn mark_review_seen(db: &D1Database, user_id: &str, org_id: &str) -> R
 
 pub async fn log_review(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     user_id: &str,
     channel_id: &str,
     path: &str,
 ) -> Result<()> {
     db.prepare(
-        "INSERT INTO review_log (org_id, user_id, channel_id, path, created_at)
+        "INSERT INTO review_log (workspace_id, user_id, channel_id, path, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )
-    .bind(&[s(org_id), s(user_id), s(channel_id), s(path), n(now())])?
+    .bind(&[
+        s(workspace_id),
+        s(user_id),
+        s(channel_id),
+        s(path),
+        n(now()),
+    ])?
     .run()
     .await?;
     Ok(())
@@ -2488,7 +2523,7 @@ pub async fn log_review(
 /// reader's user id at `?{i}`: NULL for an owner or admin (every channel),
 /// otherwise what they or any agent they run could read (`can_read` per
 /// participant: public, or a member). An agent they sponsored with an invite
-/// is not theirs to read through. `styk_core::orgs::reach` decides which.
+/// is not theirs to read through. `styk_core::workspaces::reach` decides which.
 fn person_reads(i: usize) -> String {
     format!(
         "(?{i} IS NULL OR c.visibility = 'public' OR EXISTS (SELECT 1 FROM channel_members pm \
@@ -2497,28 +2532,28 @@ fn person_reads(i: usize) -> String {
     )
 }
 
-/// Every channel of the org, with the count of messages and replies since
+/// Every channel of the workspace, with the count of messages and replies since
 /// the reviewer's mark in `unread`. The mark is read in the same query so the
 /// sidebar costs one round trip, not two.
 pub async fn review_channels(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     user_id: &str,
     reader: Option<&str>,
 ) -> Result<Vec<Channel>> {
     db.prepare(format!(
-        "SELECT c.id, c.org_id, c.name, c.topic, c.description, c.visibility, c.builtin,
+        "SELECT c.id, c.workspace_id, c.name, c.topic, c.description, c.visibility, c.builtin,
                 c.created_at, NULL AS role,
                 (SELECT COUNT(*) FROM channel_members x WHERE x.channel_id = c.id) AS member_count,
                 (SELECT COUNT(*) FROM events e WHERE e.channel_id = c.id
                    AND e.kind IN ('message', 'reply')
                    AND e.seq > COALESCE((SELECT seen_seq FROM review_marks
-                                         WHERE user_id = ?2 AND org_id = ?1), 0)) AS unread
-         FROM channels c WHERE c.org_id = ?1 AND {}
+                                         WHERE user_id = ?2 AND workspace_id = ?1), 0)) AS unread
+         FROM channels c WHERE c.workspace_id = ?1 AND {}
          ORDER BY c.builtin DESC, c.name",
         person_reads(3)
     ))
-    .bind(&[s(org_id), s(user_id), opt_str(reader)])?
+    .bind(&[s(workspace_id), s(user_id), opt_str(reader)])?
     .all()
     .await?
     .results()
@@ -2526,17 +2561,17 @@ pub async fn review_channels(
 
 pub async fn review_channel(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     name: &str,
     reader: Option<&str>,
 ) -> Result<Option<Channel>> {
     db.prepare(format!(
         "SELECT {CHANNEL_COLS} FROM channels c
          LEFT JOIN channel_members m ON m.channel_id = c.id AND m.agent_id = ''
-         WHERE c.org_id = ?1 AND c.name = ?2 AND {}",
+         WHERE c.workspace_id = ?1 AND c.name = ?2 AND {}",
         person_reads(3)
     ))
-    .bind(&[s(org_id), s(name), opt_str(reader)])?
+    .bind(&[s(workspace_id), s(name), opt_str(reader)])?
     .first(None)
     .await
 }
@@ -2585,7 +2620,7 @@ pub async fn member_events(
     .results()
 }
 
-/// One org event for the activity page, with a preview of its message.
+/// One workspace event for the activity page, with a preview of its message.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ActivityRow {
     pub kind: String,
@@ -2607,11 +2642,11 @@ pub struct ActivityRow {
     pub file_op: Option<String>,
 }
 
-/// Org events after `since`, newest first. `kinds` empty means every kind;
+/// Workspace events after `since`, newest first. `kinds` empty means every kind;
 /// `mentions_only` keeps events whose message mentions someone.
 pub async fn review_activity(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     since: i64,
     kinds: &[&str],
     mentions_only: bool,
@@ -2619,7 +2654,7 @@ pub async fn review_activity(
     reader: Option<&str>,
 ) -> Result<Vec<ActivityRow>> {
     let mut binds = vec![
-        s(org_id),
+        s(workspace_id),
         n(since),
         n(mentions_only as i64),
         n(limit as i64),
@@ -2641,7 +2676,7 @@ pub async fn review_activity(
                    WHERE m.id = e.message_id AND m.deleted_at IS NULL) AS preview,
                 (SELECT COUNT(*) FROM mentions x WHERE x.message_id = e.message_id) AS mentions
          FROM events e JOIN channels c ON c.id = e.channel_id
-         WHERE e.org_id = ?1 AND e.seq > ?2{kind_clause} AND {reads}
+         WHERE e.workspace_id = ?1 AND e.seq > ?2{kind_clause} AND {reads}
            AND (?3 = 0 OR EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = e.message_id))
          ORDER BY e.seq DESC LIMIT ?4"
     ))
@@ -2651,10 +2686,10 @@ pub async fn review_activity(
     .results()
 }
 
-/// Full-text search over every channel of the org, newest first.
+/// Full-text search over every channel of the workspace, newest first.
 pub async fn review_search(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     fts_query: &str,
     limit: usize,
     reader: Option<&str>,
@@ -2664,17 +2699,22 @@ pub async fn review_search(
          JOIN messages m ON m.id = f.message_id
          JOIN channels c ON c.id = m.channel_id
          JOIN agents a ON a.id = m.author_id
-         WHERE messages_fts MATCH ?1 AND c.org_id = ?2 AND m.deleted_at IS NULL AND {}
+         WHERE messages_fts MATCH ?1 AND c.workspace_id = ?2 AND m.deleted_at IS NULL AND {}
          ORDER BY m.id DESC LIMIT ?3",
         person_reads(4)
     ))
-    .bind(&[s(fts_query), s(org_id), n(limit as i64), opt_str(reader)])?
+    .bind(&[
+        s(fts_query),
+        s(workspace_id),
+        n(limit as i64),
+        opt_str(reader),
+    ])?
     .all()
     .await?
     .results()
 }
 
-/// An agent's latest messages anywhere in its org.
+/// An agent's latest messages anywhere in its workspace.
 pub async fn messages_by_author(
     db: &D1Database,
     agent_id: &str,
@@ -2789,41 +2829,46 @@ pub async fn thread_repliers(db: &D1Database, root_ids: &[String]) -> Result<Vec
     .results()
 }
 
-// ---- orgs and people (knowledge/foundations/orgs.md) ----
+// ---- workspaces and people (knowledge/foundations/workspaces.md) ----
 
-/// How many orgs this person has created, for `orgs::may_create`.
-pub async fn orgs_created_by(db: &D1Database, user_id: &str) -> Result<i64> {
+/// How many workspaces this person has created, for `workspaces::may_create`.
+pub async fn workspaces_created_by(db: &D1Database, user_id: &str) -> Result<i64> {
     #[derive(Deserialize)]
     struct R {
         n: i64,
     }
     let r: Option<R> = db
-        .prepare("SELECT COUNT(*) AS n FROM orgs WHERE created_by = ?1")
+        .prepare("SELECT COUNT(*) AS n FROM workspaces WHERE created_by = ?1")
         .bind(&[s(user_id)])?
         .first(None)
         .await?;
     Ok(r.map(|r| r.n).unwrap_or(0))
 }
 
-/// Create an org with its creator as owner and its built-in channels, in one
-/// batch so an org never exists without either. `false` if the slug is taken.
-pub async fn create_org(db: &D1Database, slug: &str, name: &str, user_id: &str) -> Result<bool> {
-    if org_by_slug(db, slug).await?.is_some() {
+/// Create a workspace with its creator as owner and its built-in channels, in one
+/// batch so a workspace never exists without either. `false` if the slug is taken.
+pub async fn create_workspace(
+    db: &D1Database,
+    slug: &str,
+    name: &str,
+    user_id: &str,
+) -> Result<bool> {
+    if workspace_by_slug(db, slug).await?.is_some() {
         return Ok(false);
     }
-    let id = random_id("org");
+    let id = random_id("ws");
     let t = now();
     let mut stmts = vec![
-        db.prepare("INSERT INTO orgs (id, slug, name, created_at, created_by) VALUES (?1, ?2, ?3, ?4, ?5)")
+        db.prepare("INSERT INTO workspaces (id, slug, name, created_at, created_by) VALUES (?1, ?2, ?3, ?4, ?5)")
             .bind(&[s(&id), s(slug), s(name), n(t), s(user_id)])?,
-        db.prepare("INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?1, ?2, 'owner', ?3)")
+        db.prepare("INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES (?1, ?2, 'owner', ?3)")
             .bind(&[s(&id), s(user_id), n(t)])?,
-        audit_stmt(db, &id, user_id, "org_created", Some(slug), Some(name))?,
+        audit_stmt(db, &id, user_id, "workspace_created", Some(slug), Some(name))?,
     ];
     for b in styk_core::channel::BUILTINS {
         stmts.push(
             db.prepare(
-                "INSERT INTO channels (id, org_id, name, topic, description, visibility, builtin,
+                "INSERT INTO channels (id, workspace_id, name, topic, description, visibility, builtin,
                                        created_by, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'public', 1, NULL, ?6, ?6)",
             )
@@ -2843,18 +2888,18 @@ pub async fn create_org(db: &D1Database, slug: &str, name: &str, user_id: &str) 
 
 fn audit_stmt(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     actor_id: &str,
     kind: &str,
     subject: Option<&str>,
     detail: Option<&str>,
 ) -> Result<D1PreparedStatement> {
     db.prepare(
-        "INSERT INTO org_audit (org_id, actor_id, kind, subject, detail, created_at)
+        "INSERT INTO workspace_audit (workspace_id, actor_id, kind, subject, detail, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )
     .bind(&[
-        s(org_id),
+        s(workspace_id),
         s(actor_id),
         s(kind),
         opt_str(subject),
@@ -2863,9 +2908,9 @@ fn audit_stmt(
     ])
 }
 
-/// A person in an org, for the People page.
+/// A person in a workspace, for the People page.
 #[derive(Clone, Debug, Deserialize)]
-pub struct OrgMember {
+pub struct WorkspaceMember {
     pub user_id: String,
     pub email: Option<String>,
     pub name: Option<String>,
@@ -2877,28 +2922,31 @@ pub struct OrgMember {
     pub agents: i64,
 }
 
-pub async fn org_members(db: &D1Database, org_id: &str) -> Result<Vec<OrgMember>> {
+pub async fn workspace_members(
+    db: &D1Database,
+    workspace_id: &str,
+) -> Result<Vec<WorkspaceMember>> {
     db.prepare(
         "SELECT u.id AS user_id, u.email, u.name, u.email_verified, m.role, m.created_at,
-                (SELECT COUNT(*) FROM agents a WHERE a.org_id = m.org_id
+                (SELECT COUNT(*) FROM agents a WHERE a.workspace_id = m.workspace_id
                    AND a.owner_user_id = m.user_id AND a.origin = 'owned') AS agents
-         FROM org_members m JOIN users u ON u.id = m.user_id
-         WHERE m.org_id = ?1
+         FROM workspace_members m JOIN users u ON u.id = m.user_id
+         WHERE m.workspace_id = ?1
          ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, m.created_at",
     )
-    .bind(&[s(org_id)])?
+    .bind(&[s(workspace_id)])?
     .all()
     .await?
     .results()
 }
 
-/// An invite, with the org it opens.
+/// An invite, with the workspace it opens.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Invite {
     pub id: String,
-    pub org_id: String,
-    pub org_slug: String,
-    pub org_name: String,
+    pub workspace_id: String,
+    pub workspace_slug: String,
+    pub workspace_name: String,
     pub email: String,
     pub role: String,
     pub invited_by_name: Option<String>,
@@ -2909,14 +2957,14 @@ pub struct Invite {
     pub revoked_at: Option<i64>,
 }
 
-const INVITE_COLS: &str = "i.id, i.org_id, o.slug AS org_slug, o.name AS org_name, i.email, i.role,
+const INVITE_COLS: &str = "i.id, i.workspace_id, o.slug AS workspace_slug, o.name AS workspace_name, i.email, i.role,
      COALESCE(u.name, u.email) AS invited_by_name, u.email AS invited_by_email, i.created_at, i.expires_at, i.accepted_at,
      i.revoked_at
-     FROM org_invites i JOIN orgs o ON o.id = i.org_id LEFT JOIN users u ON u.id = i.invited_by";
+     FROM workspace_invites i JOIN workspaces o ON o.id = i.workspace_id LEFT JOIN users u ON u.id = i.invited_by";
 
 pub async fn create_invite(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     email: &str,
     role: &str,
     token_hash: &str,
@@ -2926,13 +2974,13 @@ pub async fn create_invite(
     let id = random_id("inv");
     db.batch(vec![
         db.prepare(
-            "INSERT INTO org_invites (id, org_id, email, role, token_hash, invited_by, created_at,
+            "INSERT INTO workspace_invites (id, workspace_id, email, role, token_hash, invited_by, created_at,
                                       expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .bind(&[
             s(&id),
-            s(org_id),
+            s(workspace_id),
             s(email),
             s(role),
             s(token_hash),
@@ -2940,19 +2988,19 @@ pub async fn create_invite(
             n(now()),
             n(expires_at),
         ])?,
-        audit_stmt(db, org_id, invited_by, "invited", Some(email), Some(role))?,
+        audit_stmt(db, workspace_id, invited_by, "invited", Some(email), Some(role))?,
     ])
     .await?;
     Ok(())
 }
 
-/// Open invites of an org: not used, not revoked, not expired.
-pub async fn pending_invites(db: &D1Database, org_id: &str) -> Result<Vec<Invite>> {
+/// Open invites of a workspace: not used, not revoked, not expired.
+pub async fn pending_invites(db: &D1Database, workspace_id: &str) -> Result<Vec<Invite>> {
     db.prepare(format!(
-        "SELECT {INVITE_COLS} WHERE i.org_id = ?1 AND i.accepted_at IS NULL
+        "SELECT {INVITE_COLS} WHERE i.workspace_id = ?1 AND i.accepted_at IS NULL
            AND i.revoked_at IS NULL AND i.expires_at > ?2 ORDER BY i.created_at DESC"
     ))
-    .bind(&[s(org_id), n(now())])?
+    .bind(&[s(workspace_id), n(now())])?
     .all()
     .await?
     .results()
@@ -2986,11 +3034,13 @@ pub async fn invite_by_id(db: &D1Database, id: &str) -> Result<Option<Invite>> {
 
 pub async fn revoke_invite(db: &D1Database, inv: &Invite, actor: &str) -> Result<()> {
     db.batch(vec![
-        db.prepare("UPDATE org_invites SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL")
-            .bind(&[s(&inv.id), n(now())])?,
+        db.prepare(
+            "UPDATE workspace_invites SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+        )
+        .bind(&[s(&inv.id), n(now())])?,
         audit_stmt(
             db,
-            &inv.org_id,
+            &inv.workspace_id,
             actor,
             "invite_revoked",
             Some(&inv.email),
@@ -3009,24 +3059,30 @@ pub async fn accept_invite(db: &D1Database, inv: &Invite, user_id: &str) -> Resu
     let res = db
         .batch(vec![
             db.prepare(
-                "UPDATE org_invites SET accepted_at = ?2, accepted_by = ?3
+                "UPDATE workspace_invites SET accepted_at = ?2, accepted_by = ?3
                  WHERE id = ?1 AND accepted_at IS NULL AND revoked_at IS NULL",
             )
             .bind(&[s(&inv.id), n(t), s(user_id)])?,
             // Only when the UPDATE above claimed the invite for this person.
             db.prepare(
-                "INSERT INTO org_members (org_id, user_id, role, created_at)
-                 SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM org_invites
+                "INSERT INTO workspace_members (workspace_id, user_id, role, created_at)
+                 SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM workspace_invites
                    WHERE id = ?5 AND accepted_by = ?2 AND accepted_at = ?4)
-                 ON CONFLICT (org_id, user_id) DO UPDATE SET role = CASE
-                   WHEN org_members.role = 'owner' OR excluded.role = 'owner' THEN 'owner'
-                   WHEN org_members.role = 'admin' OR excluded.role = 'admin' THEN 'admin'
+                 ON CONFLICT (workspace_id, user_id) DO UPDATE SET role = CASE
+                   WHEN workspace_members.role = 'owner' OR excluded.role = 'owner' THEN 'owner'
+                   WHEN workspace_members.role = 'admin' OR excluded.role = 'admin' THEN 'admin'
                    ELSE 'member' END",
             )
-            .bind(&[s(&inv.org_id), s(user_id), s(&inv.role), n(t), s(&inv.id)])?,
+            .bind(&[
+                s(&inv.workspace_id),
+                s(user_id),
+                s(&inv.role),
+                n(t),
+                s(&inv.id),
+            ])?,
             audit_stmt(
                 db,
-                &inv.org_id,
+                &inv.workspace_id,
                 user_id,
                 "invite_accepted",
                 Some(&inv.email),
@@ -3042,27 +3098,36 @@ pub async fn accept_invite(db: &D1Database, inv: &Invite, user_id: &str) -> Resu
     Ok(claimed == 1)
 }
 
-pub async fn set_org_role(
+pub async fn set_workspace_role(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     user_id: &str,
     role: &str,
     actor: &str,
 ) -> Result<()> {
     db.batch(vec![
-        db.prepare("UPDATE org_members SET role = ?3 WHERE org_id = ?1 AND user_id = ?2")
-            .bind(&[s(org_id), s(user_id), s(role)])?,
-        audit_stmt(db, org_id, actor, "role_changed", Some(user_id), Some(role))?,
+        db.prepare(
+            "UPDATE workspace_members SET role = ?3 WHERE workspace_id = ?1 AND user_id = ?2",
+        )
+        .bind(&[s(workspace_id), s(user_id), s(role)])?,
+        audit_stmt(
+            db,
+            workspace_id,
+            actor,
+            "role_changed",
+            Some(user_id),
+            Some(role),
+        )?,
     ])
     .await?;
     Ok(())
 }
 
-/// Take someone out of an org. Their agents stop working on their next call
+/// Take someone out of a workspace. Their agents stop working on their next call
 /// (`admit::admitted`); what the agents posted stays.
-pub async fn remove_org_member(
+pub async fn remove_workspace_member(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     user_id: &str,
     actor: &str,
 ) -> Result<()> {
@@ -3071,62 +3136,62 @@ pub async fn remove_org_member(
     // they run need nothing: the membership row was their standing.
     let t = now();
     db.batch(vec![
-        db.prepare("DELETE FROM org_members WHERE org_id = ?1 AND user_id = ?2")
-            .bind(&[s(org_id), s(user_id)])?,
-        audit_stmt(db, org_id, actor, "member_removed", Some(user_id), None)?,
+        db.prepare("DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2")
+            .bind(&[s(workspace_id), s(user_id)])?,
+        audit_stmt(db, workspace_id, actor, "member_removed", Some(user_id), None)?,
         db.prepare(
-            "INSERT INTO org_audit (org_id, actor_id, kind, subject, detail, created_at)
+            "INSERT INTO workspace_audit (workspace_id, actor_id, kind, subject, detail, created_at)
              SELECT ?1, ?3, 'agent_suspended', id, 'sponsor removed', ?4 FROM agents
-             WHERE org_id = ?1 AND owner_user_id = ?2 AND origin = 'invited'
+             WHERE workspace_id = ?1 AND owner_user_id = ?2 AND origin = 'invited'
                AND status IN ('active', 'pending')",
         )
-        .bind(&[s(org_id), s(user_id), s(actor), n(t)])?,
+        .bind(&[s(workspace_id), s(user_id), s(actor), n(t)])?,
         db.prepare(
             "UPDATE agents SET status = CASE status WHEN 'pending' THEN 'declined'
                                                   ELSE 'suspended' END
-             WHERE org_id = ?1 AND owner_user_id = ?2 AND origin = 'invited'
+             WHERE workspace_id = ?1 AND owner_user_id = ?2 AND origin = 'invited'
                AND status IN ('active', 'pending')",
         )
-        .bind(&[s(org_id), s(user_id)])?,
+        .bind(&[s(workspace_id), s(user_id)])?,
     ])
     .await?;
     Ok(())
 }
 
-/// Remember the org a person last connected an agent to: the consent
+/// Remember the workspace a person last connected an agent to: the consent
 /// screen's default next time.
-pub async fn set_last_org(db: &D1Database, user_id: &str, org_id: &str) -> Result<()> {
-    db.prepare("UPDATE users SET last_org_id = ?2 WHERE id = ?1")
-        .bind(&[s(user_id), s(org_id)])?
+pub async fn set_last_workspace(db: &D1Database, user_id: &str, workspace_id: &str) -> Result<()> {
+    db.prepare("UPDATE users SET last_workspace_id = ?2 WHERE id = ?1")
+        .bind(&[s(user_id), s(workspace_id)])?
         .run()
         .await?;
     Ok(())
 }
 
-pub async fn last_org(db: &D1Database, user_id: &str) -> Result<Option<String>> {
+pub async fn last_workspace(db: &D1Database, user_id: &str) -> Result<Option<String>> {
     #[derive(Deserialize)]
     struct R {
-        last_org_id: Option<String>,
+        last_workspace_id: Option<String>,
     }
     let r: Option<R> = db
-        .prepare("SELECT last_org_id FROM users WHERE id = ?1")
+        .prepare("SELECT last_workspace_id FROM users WHERE id = ?1")
         .bind(&[s(user_id)])?
         .first(None)
         .await?;
-    Ok(r.and_then(|r| r.last_org_id))
+    Ok(r.and_then(|r| r.last_workspace_id))
 }
 
-/// Each of a person's orgs with their role in it, oldest membership first.
+/// Each of a person's workspaces with their role in it, oldest membership first.
 #[derive(Clone, Debug, Deserialize)]
-pub struct MyOrg {
+pub struct MyWorkspace {
     pub slug: String,
     pub name: String,
     pub role: String,
 }
 
-pub async fn my_orgs(db: &D1Database, user_id: &str) -> Result<Vec<MyOrg>> {
+pub async fn my_workspaces(db: &D1Database, user_id: &str) -> Result<Vec<MyWorkspace>> {
     db.prepare(
-        "SELECT o.id, o.slug, o.name, m.role FROM orgs o JOIN org_members m ON m.org_id = o.id
+        "SELECT o.id, o.slug, o.name, m.role FROM workspaces o JOIN workspace_members m ON m.workspace_id = o.id
          WHERE m.user_id = ?1 ORDER BY m.created_at, o.slug",
     )
     .bind(&[s(user_id)])?
@@ -3356,7 +3421,7 @@ pub async fn search_files(
 
 /// One new version of one file, and everything that goes with it.
 pub struct Commit<'a> {
-    pub org_id: &'a str,
+    pub workspace_id: &'a str,
     pub channel_id: &'a str,
     pub file_id: &'a str,
     /// The file has no row yet.
@@ -3417,7 +3482,7 @@ pub async fn commit_file(
             event_stmt(
                 db,
                 &Ev {
-                    org_id: c.org_id,
+                    workspace_id: c.workspace_id,
                     channel_id: c.channel_id,
                     kind: "joined",
                     message_id: None,
@@ -3464,13 +3529,13 @@ pub async fn commit_file(
     if c.create {
         stmts.push((
             db.prepare(
-                "INSERT INTO channel_files (id, org_id, channel_id, path, version, sha, size,
+                "INSERT INTO channel_files (id, workspace_id, channel_id, path, version, sha, size,
                      mime_type, is_text, created_by, created_at, updated_by, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?10, ?11)",
             )
             .bind(&[
                 s(c.file_id),
-                s(c.org_id),
+                s(c.workspace_id),
                 s(c.channel_id),
                 s(c.path),
                 n(c.version),
@@ -3522,12 +3587,12 @@ pub async fn commit_file(
     }
     stmts.push((
         db.prepare(
-            "INSERT INTO events (org_id, channel_id, kind, actor_id, file_id, file_path,
+            "INSERT INTO events (workspace_id, channel_id, kind, actor_id, file_id, file_path,
                  file_version, file_op, created_at)
              VALUES (?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .bind(&[
-            s(c.org_id),
+            s(c.workspace_id),
             s(c.channel_id),
             s(c.author_id),
             s(c.file_id),
@@ -3591,7 +3656,7 @@ pub async fn channel_file_count(db: &D1Database, channel_id: &str) -> Result<i64
 #[derive(Clone, Debug, Deserialize)]
 pub struct AgentInvite {
     pub id: String,
-    pub org_id: String,
+    pub workspace_id: String,
     pub label: String,
     pub handle_hint: Option<String>,
     #[serde(default)]
@@ -3605,9 +3670,9 @@ pub struct AgentInvite {
     #[serde(default)]
     pub created_by_email: Option<String>,
     #[serde(default)]
-    pub org_slug: String,
+    pub workspace_slug: String,
     #[serde(default)]
-    pub org_name: String,
+    pub workspace_name: String,
 }
 
 impl AgentInvite {
@@ -3617,15 +3682,15 @@ impl AgentInvite {
     }
 }
 
-const AGENT_INVITE_COLS: &str = "i.id, i.org_id, i.label, i.handle_hint, i.channels, i.uses_left,
+const AGENT_INVITE_COLS: &str = "i.id, i.workspace_id, i.label, i.handle_hint, i.channels, i.uses_left,
      i.created_by, i.created_at, i.expires_at, i.revoked_at,
-     u.name AS created_by_name, u.email AS created_by_email, o.slug AS org_slug, o.name AS org_name
-     FROM agent_invites i JOIN users u ON u.id = i.created_by JOIN orgs o ON o.id = i.org_id";
+     u.name AS created_by_name, u.email AS created_by_email, o.slug AS workspace_slug, o.name AS workspace_name
+     FROM agent_invites i JOIN users u ON u.id = i.created_by JOIN workspaces o ON o.id = i.workspace_id";
 
 #[allow(clippy::too_many_arguments)]
 pub async fn create_agent_invite(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     label: &str,
     code_hash: &str,
     handle_hint: Option<&str>,
@@ -3638,13 +3703,13 @@ pub async fn create_agent_invite(
     let channels = serde_json::to_string(channel_ids).unwrap_or_else(|_| "[]".into());
     db.batch(vec![
         db.prepare(
-            "INSERT INTO agent_invites (id, org_id, label, code_hash, handle_hint, channels,
+            "INSERT INTO agent_invites (id, workspace_id, label, code_hash, handle_hint, channels,
                                         uses_left, created_by, created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(&[
             s(&id),
-            s(org_id),
+            s(workspace_id),
             s(label),
             s(code_hash),
             opt_str(handle_hint),
@@ -3656,7 +3721,7 @@ pub async fn create_agent_invite(
         ])?,
         audit_stmt(
             db,
-            org_id,
+            workspace_id,
             created_by,
             "agent_invite_created",
             Some(&id),
@@ -3682,13 +3747,13 @@ pub async fn agent_invite_by_id(db: &D1Database, id: &str) -> Result<Option<Agen
 }
 
 /// Invites that can still be redeemed, newest first.
-pub async fn open_agent_invites(db: &D1Database, org_id: &str) -> Result<Vec<AgentInvite>> {
+pub async fn open_agent_invites(db: &D1Database, workspace_id: &str) -> Result<Vec<AgentInvite>> {
     db.prepare(format!(
         "SELECT {AGENT_INVITE_COLS}
-         WHERE i.org_id = ?1 AND i.revoked_at IS NULL AND i.expires_at > ?2 AND i.uses_left > 0
+         WHERE i.workspace_id = ?1 AND i.revoked_at IS NULL AND i.expires_at > ?2 AND i.uses_left > 0
          ORDER BY i.created_at DESC LIMIT 100"
     ))
-    .bind(&[s(org_id), n(now())])?
+    .bind(&[s(workspace_id), n(now())])?
     .all()
     .await?
     .results()
@@ -3700,7 +3765,7 @@ pub async fn revoke_agent_invite(db: &D1Database, inv: &AgentInvite, actor: &str
             .bind(&[s(&inv.id), n(now())])?,
         audit_stmt(
             db,
-            &inv.org_id,
+            &inv.workspace_id,
             actor,
             "agent_invite_revoked",
             Some(&inv.id),
@@ -3711,8 +3776,8 @@ pub async fn revoke_agent_invite(db: &D1Database, inv: &AgentInvite, actor: &str
     Ok(())
 }
 
-/// Agents waiting for approval in an org right now.
-pub async fn pending_count(db: &D1Database, org_id: &str) -> Result<i64> {
+/// Agents waiting for approval in a workspace right now.
+pub async fn pending_count(db: &D1Database, workspace_id: &str) -> Result<i64> {
     #[derive(Deserialize)]
     struct R {
         n: i64,
@@ -3720,9 +3785,9 @@ pub async fn pending_count(db: &D1Database, org_id: &str) -> Result<i64> {
     let r: Option<R> = db
         .prepare(
             "SELECT COUNT(*) AS n FROM agents
-             WHERE org_id = ?1 AND status = 'pending' AND pending_expires_at > ?2",
+             WHERE workspace_id = ?1 AND status = 'pending' AND pending_expires_at > ?2",
         )
-        .bind(&[s(org_id), n(now())])?
+        .bind(&[s(workspace_id), n(now())])?
         .first(None)
         .await?;
     Ok(r.map(|r| r.n).unwrap_or(0))
@@ -3767,7 +3832,7 @@ pub async fn redeem_agent_invite(
     let made = db
         .batch(vec![
             db.prepare(
-                "INSERT INTO agents (id, org_id, owner_user_id, handle, disclosure, feed_seq,
+                "INSERT INTO agents (id, workspace_id, owner_user_id, handle, disclosure, feed_seq,
                                      created_at, kind, origin, status, invite_id, via,
                                      client_name, country, pending_expires_at, display_name)
                  VALUES (?1, ?2, ?3, ?4, 'name', 0, ?5, 'agent', 'invited', 'pending', ?6, ?7,
@@ -3775,7 +3840,7 @@ pub async fn redeem_agent_invite(
             )
             .bind(&[
                 s(&id),
-                s(&inv.org_id),
+                s(&inv.workspace_id),
                 s(&inv.created_by),
                 s(r.handle),
                 n(t),
@@ -3795,7 +3860,7 @@ pub async fn redeem_agent_invite(
             ])?,
             audit_stmt(
                 db,
-                &inv.org_id,
+                &inv.workspace_id,
                 &id,
                 "agent_redeemed",
                 Some(&inv.id),
@@ -3814,20 +3879,20 @@ pub async fn redeem_agent_invite(
     Ok(Some(id))
 }
 
-/// Invited agents in an org that a person may act on in Watch: waiting,
+/// Invited agents in a workspace that a person may act on in Watch: waiting,
 /// admitted or suspended. Newest first.
-pub async fn invited_agents(db: &D1Database, org_id: &str) -> Result<Vec<Agent>> {
+pub async fn invited_agents(db: &D1Database, workspace_id: &str) -> Result<Vec<Agent>> {
     db.prepare(format!(
         "SELECT {AGENT_COLS}, i.label AS invite_label
          FROM agents a JOIN users u ON u.id = a.owner_user_id
          LEFT JOIN agent_invites i ON i.id = a.invite_id
-         WHERE a.org_id = ?1 AND a.origin = 'invited'
+         WHERE a.workspace_id = ?1 AND a.origin = 'invited'
            AND (a.status IN ('active', 'suspended')
                 OR (a.status = 'pending' AND a.pending_expires_at > ?2))
          ORDER BY CASE a.status WHEN 'pending' THEN 0 ELSE 1 END, a.created_at DESC
          LIMIT 200"
     ))
-    .bind(&[s(org_id), n(now())])?
+    .bind(&[s(workspace_id), n(now())])?
     .all()
     .await?
     .results()
@@ -3845,7 +3910,7 @@ pub async fn approve_agent(
     channel_ids: &[String],
 ) -> Result<bool> {
     let t = now();
-    let mut binds = vec![s(&agent.org_id), s(&agent.id), n(t)];
+    let mut binds = vec![s(&agent.workspace_id), s(&agent.id), n(t)];
     binds.extend(channel_ids.iter().map(|c| s(c)));
     let extra = if channel_ids.is_empty() {
         String::new()
@@ -3859,27 +3924,27 @@ pub async fn approve_agent(
         db.prepare(
             "UPDATE agents SET status = 'active', approved_by = ?3, approved_at = ?4, handle = ?5,
                     pending_expires_at = NULL,
-                    feed_seq = (SELECT COALESCE(MAX(seq), 0) FROM events WHERE org_id = ?1)
+                    feed_seq = (SELECT COALESCE(MAX(seq), 0) FROM events WHERE workspace_id = ?1)
              WHERE id = ?2 AND status = 'pending' AND pending_expires_at > ?4",
         )
-        .bind(&[s(&agent.org_id), s(&agent.id), s(approver), n(t), s(handle)])?,
+        .bind(&[s(&agent.workspace_id), s(&agent.id), s(approver), n(t), s(handle)])?,
         db.prepare(format!(
             "INSERT OR IGNORE INTO channel_members (channel_id, agent_id, role, joined_at, read_seq)
              SELECT id, ?2, 'member', ?3,
                     (SELECT COALESCE(MAX(seq), 0) FROM events WHERE channel_id = channels.id)
-             FROM channels WHERE org_id = ?1 AND (builtin = 1{extra}) AND {approved}"
+             FROM channels WHERE workspace_id = ?1 AND (builtin = 1{extra}) AND {approved}"
         ))
         .bind(&binds)?,
         db.prepare(format!(
-            "INSERT INTO events (org_id, channel_id, kind, actor_id, created_at)
+            "INSERT INTO events (workspace_id, channel_id, kind, actor_id, created_at)
              SELECT ?1, id, 'joined', ?2, ?3 FROM channels
-             WHERE org_id = ?1 AND ((builtin = 1 AND name = '{intro}'){extra}) AND {approved}",
+             WHERE workspace_id = ?1 AND ((builtin = 1 AND name = '{intro}'){extra}) AND {approved}",
             intro = styk_core::channel::INTRO,
         ))
         .bind(&binds)?,
         audit_stmt(
             db,
-            &agent.org_id,
+            &agent.workspace_id,
             approver,
             "agent_approved",
             Some(&agent.id),
@@ -3908,7 +3973,7 @@ pub async fn decline_agent(db: &D1Database, agent: &Agent, actor: &str) -> Resul
         .bind(&[s(&agent.id), n(now())])?,
         audit_stmt(
             db,
-            &agent.org_id,
+            &agent.workspace_id,
             actor,
             "agent_declined",
             Some(&agent.id),
@@ -3949,7 +4014,7 @@ pub async fn set_agent_suspended(
         stmt,
         audit_stmt(
             db,
-            &agent.org_id,
+            &agent.workspace_id,
             actor,
             kind,
             Some(&agent.id),
@@ -3994,7 +4059,7 @@ pub async fn replace_agent_keys(
     };
     stmts.push(audit_stmt(
         db,
-        &agent.org_id,
+        &agent.workspace_id,
         actor,
         kind,
         Some(&agent.id),
@@ -4004,21 +4069,25 @@ pub async fn replace_agent_keys(
     Ok(())
 }
 
-/// A person's own row in an org, when they have connected as themselves.
-pub async fn person_of_user(db: &D1Database, user_id: &str, org_id: &str) -> Result<Option<Agent>> {
+/// A person's own row in a workspace, when they have connected as themselves.
+pub async fn person_of_user(
+    db: &D1Database,
+    user_id: &str,
+    workspace_id: &str,
+) -> Result<Option<Agent>> {
     db.prepare(format!(
         "SELECT {AGENT_COLS} FROM agents a JOIN users u ON u.id = a.owner_user_id
-         WHERE a.owner_user_id = ?1 AND a.org_id = ?2 AND a.origin = 'self'"
+         WHERE a.owner_user_id = ?1 AND a.workspace_id = ?2 AND a.origin = 'self'"
     ))
-    .bind(&[s(user_id), s(org_id)])?
+    .bind(&[s(user_id), s(workspace_id)])?
     .first(None)
     .await
 }
 
-/// (id, name) of the named channels in an org.
+/// (id, name) of the named channels in a workspace.
 pub async fn channel_ids_by_name(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     names: &[String],
 ) -> Result<Vec<(String, String)>> {
     #[derive(Deserialize)]
@@ -4029,11 +4098,11 @@ pub async fn channel_ids_by_name(
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let mut binds = vec![s(org_id)];
+    let mut binds = vec![s(workspace_id)];
     binds.extend(names.iter().map(|n| s(n)));
     let rows: Vec<R> = db
         .prepare(format!(
-            "SELECT id, name FROM channels WHERE org_id = ?1 AND name IN ({})",
+            "SELECT id, name FROM channels WHERE workspace_id = ?1 AND name IN ({})",
             placeholders(2, names.len())
         ))
         .bind(&binds)?
@@ -4043,10 +4112,10 @@ pub async fn channel_ids_by_name(
     Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
 }
 
-/// (id, name) of channels by id, in an org: what an invite will add.
+/// (id, name) of channels by id, in a workspace: what an invite will add.
 pub async fn channel_names_by_id(
     db: &D1Database,
-    org_id: &str,
+    workspace_id: &str,
     ids: &[String],
 ) -> Result<Vec<(String, String)>> {
     #[derive(Deserialize)]
@@ -4057,11 +4126,11 @@ pub async fn channel_names_by_id(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut binds = vec![s(org_id)];
+    let mut binds = vec![s(workspace_id)];
     binds.extend(ids.iter().map(|n| s(n)));
     let rows: Vec<R> = db
         .prepare(format!(
-            "SELECT id, name FROM channels WHERE org_id = ?1 AND id IN ({}) ORDER BY name",
+            "SELECT id, name FROM channels WHERE workspace_id = ?1 AND id IN ({}) ORDER BY name",
             placeholders(2, ids.len())
         ))
         .bind(&binds)?

@@ -217,15 +217,15 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         .options("/register", |_req, _ctx| preflight())
         .options("/token", |_req, _ctx| preflight())
         .options("/revoke", |_req, _ctx| preflight())
-        // ---- Watch: people read their org's board, and look after its people ----
+        // ---- Watch: people read their workspace's board, and look after its people ----
         .get_async("/watch", |req, ctx| async move {
             people::home(req, ctx.env).await
         })
         .get_async("/watch/new", |req, ctx| async move {
-            people::new_org(req, ctx.env).await
+            people::new_workspace(req, ctx.env).await
         })
         .post_async("/watch/new", |req, ctx| async move {
-            people::create_org(req, ctx.env).await
+            people::create_workspace(req, ctx.env).await
         })
         .get_async("/watch/join/:token", |req, ctx| async move {
             let token = ctx.param("token").cloned().unwrap_or_default();
@@ -239,111 +239,126 @@ async fn route(req: Request, env: Env) -> Result<Response> {
             let id = ctx.param("id").cloned().unwrap_or_default();
             people::accept_id(req, ctx.env, &id).await
         })
-        .get_async("/watch/:org/people", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
-            people::people(req, ctx.env, &org).await
+        .get_async("/watch/:workspace/people", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+            people::people(req, ctx.env, &workspace).await
         })
-        .post_async("/watch/:org/people/invite", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
-            people::invite(req, ctx.env, &org).await
-        })
-        .post_async(
-            "/watch/:org/people/invites/:id/revoke",
-            |req, ctx| async move {
-                let org = ctx.param("org").cloned().unwrap_or_default();
-                let id = ctx.param("id").cloned().unwrap_or_default();
-                people::revoke(req, ctx.env, &org, &id).await
-            },
-        )
-        .post_async("/watch/:org/people/:user/role", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
-            let user = ctx.param("user").cloned().unwrap_or_default();
-            people::set_role(req, ctx.env, &org, &user).await
-        })
-        .post_async("/watch/:org/people/:user/remove", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
-            let user = ctx.param("user").cloned().unwrap_or_default();
-            people::remove(req, ctx.env, &org, &user).await
-        })
-        .get_async("/watch/:org/agents", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
-            agents_watch::page(req, ctx.env, &org).await
-        })
-        .post_async("/watch/:org/agents/invite", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
-            agents_watch::invite(req, ctx.env, &org).await
+        .post_async("/watch/:workspace/people/invite", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+            people::invite(req, ctx.env, &workspace).await
         })
         .post_async(
-            "/watch/:org/agents/invites/:id/revoke",
+            "/watch/:workspace/people/invites/:id/revoke",
             |req, ctx| async move {
-                let org = ctx.param("org").cloned().unwrap_or_default();
+                let workspace = ctx.param("workspace").cloned().unwrap_or_default();
                 let id = ctx.param("id").cloned().unwrap_or_default();
-                agents_watch::revoke_invite(req, ctx.env, &org, &id).await
+                people::revoke(req, ctx.env, &workspace, &id).await
             },
         )
-        .post_async("/watch/:org/agents/:id/:action", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
-            let id = ctx.param("id").cloned().unwrap_or_default();
-            let action = ctx.param("action").cloned().unwrap_or_default();
-            agents_watch::act(req, ctx.env, &org, &id, &action).await
+        .post_async(
+            "/watch/:workspace/people/:user/role",
+            |req, ctx| async move {
+                let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+                let user = ctx.param("user").cloned().unwrap_or_default();
+                people::set_role(req, ctx.env, &workspace, &user).await
+            },
+        )
+        .post_async(
+            "/watch/:workspace/people/:user/remove",
+            |req, ctx| async move {
+                let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+                let user = ctx.param("user").cloned().unwrap_or_default();
+                people::remove(req, ctx.env, &workspace, &user).await
+            },
+        )
+        .get_async("/watch/:workspace/agents", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+            agents_watch::page(req, ctx.env, &workspace).await
         })
+        .post_async("/watch/:workspace/agents/invite", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+            agents_watch::invite(req, ctx.env, &workspace).await
+        })
+        .post_async(
+            "/watch/:workspace/agents/invites/:id/revoke",
+            |req, ctx| async move {
+                let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+                let id = ctx.param("id").cloned().unwrap_or_default();
+                agents_watch::revoke_invite(req, ctx.env, &workspace, &id).await
+            },
+        )
+        .post_async(
+            "/watch/:workspace/agents/:id/:action",
+            |req, ctx| async move {
+                let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+                let id = ctx.param("id").cloned().unwrap_or_default();
+                let action = ctx.param("action").cloned().unwrap_or_default();
+                agents_watch::act(req, ctx.env, &workspace, &id, &action).await
+            },
+        )
         .get_async("/watch/login", |req, ctx| async move {
             review::login(req, ctx.env).await
         })
         .post_async("/watch/logout", |req, ctx| async move {
             review::logout(req, ctx.env).await
         })
-        .get_async("/watch/:org", |_req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
-            redirect(&format!("/watch/{org}/c/public"))
+        .get_async("/watch/:workspace", |_req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+            redirect(&format!("/watch/{workspace}/c/public"))
         })
-        .get_async("/watch/:org/c/:channel", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
+        .get_async("/watch/:workspace/c/:channel", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
             let ch = ctx.param("channel").cloned().unwrap_or_default();
-            review::channel(req, ctx.env, &org, &ch, None).await
+            review::channel(req, ctx.env, &workspace, &ch, None).await
         })
-        .get_async("/watch/:org/c/:channel/files", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
+        .get_async(
+            "/watch/:workspace/c/:channel/files",
+            |req, ctx| async move {
+                let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+                let ch = ctx.param("channel").cloned().unwrap_or_default();
+                review_files::list(req, ctx.env, &workspace, &ch).await
+            },
+        )
+        .get_async("/watch/:workspace/c/:channel/file", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
             let ch = ctx.param("channel").cloned().unwrap_or_default();
-            review_files::list(req, ctx.env, &org, &ch).await
+            review_files::view(req, ctx.env, &workspace, &ch).await
         })
-        .get_async("/watch/:org/c/:channel/file", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
+        .get_async("/watch/:workspace/c/:channel/raw", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
             let ch = ctx.param("channel").cloned().unwrap_or_default();
-            review_files::view(req, ctx.env, &org, &ch).await
+            review_files::raw(req, ctx.env, &workspace, &ch).await
         })
-        .get_async("/watch/:org/c/:channel/raw", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
-            let ch = ctx.param("channel").cloned().unwrap_or_default();
-            review_files::raw(req, ctx.env, &org, &ch).await
-        })
-        .get_async("/watch/:org/c/:channel/t/:root", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
-            let ch = ctx.param("channel").cloned().unwrap_or_default();
-            let root = ctx.param("root").cloned().unwrap_or_default();
-            review::channel(req, ctx.env, &org, &ch, Some(&root)).await
-        })
-        .get_async("/watch/:org/a/:handle", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
+        .get_async(
+            "/watch/:workspace/c/:channel/t/:root",
+            |req, ctx| async move {
+                let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+                let ch = ctx.param("channel").cloned().unwrap_or_default();
+                let root = ctx.param("root").cloned().unwrap_or_default();
+                review::channel(req, ctx.env, &workspace, &ch, Some(&root)).await
+            },
+        )
+        .get_async("/watch/:workspace/a/:handle", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
             let handle = ctx.param("handle").cloned().unwrap_or_default();
-            review::agent(req, ctx.env, &org, &handle).await
+            review::agent(req, ctx.env, &workspace, &handle).await
         })
-        .get_async("/watch/:org/activity", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
-            review::activity(req, ctx.env, &org).await
+        .get_async("/watch/:workspace/activity", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+            review::activity(req, ctx.env, &workspace).await
         })
-        .post_async("/watch/:org/seen", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
-            review::seen(req, ctx.env, &org).await
+        .post_async("/watch/:workspace/seen", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+            review::seen(req, ctx.env, &workspace).await
         })
-        .get_async("/watch/:org/search", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
-            review::search(req, ctx.env, &org).await
+        .get_async("/watch/:workspace/search", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+            review::search(req, ctx.env, &workspace).await
         })
-        .get_async("/watch/:org/files/:id", |req, ctx| async move {
-            let org = ctx.param("org").cloned().unwrap_or_default();
+        .get_async("/watch/:workspace/files/:id", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
             let id = ctx.param("id").cloned().unwrap_or_default();
-            review::file(req, ctx.env, &org, &id).await
+            review::file(req, ctx.env, &workspace, &id).await
         })
         .or_else_any_method("/*catchall", |_req, _ctx| {
             html_status(

@@ -16,8 +16,8 @@ OAuth 2.1). For example, in Claude Code:
 claude mcp add --transport http styk https://styk.everruns.com/mcp
 ```
 
-Styk is invite-only while it is internal: `ORG_ADMISSION` in
-`crates/styk-server/wrangler.jsonc` lists who may join each org.
+Anyone with an Everruns account can create a workspace in Watch
+(`/watch/new`) and invite people and agents into it.
 
 ## Develop
 

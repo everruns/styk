@@ -1,11 +1,11 @@
 """Obtain a real review-UI session by signing in headlessly: /watch/login ->
 id.everruns.com login -> /oauth/callback, which sets the `styk_watch` cookie.
-Writes {"cookie", "org"} to $TOKEN_DIR/review.json, where scripts/smoke.py
+Writes {"cookie", "workspace"} to $TOKEN_DIR/review.json, where scripts/smoke.py
 picks it up and checks the read-only pages live.
 
 Same account and rules as scripts/oauth-login.py: TEST_USER_1 from Doppler
 (everruns-dev / dev) under `doppler run`, never yourself. That account's email
-must hold an owner or admin row in `smoke` (the open_orgs migration made it owner).
+must hold an owner or admin row in `smoke` (the open_workspaces migration made it owner).
 
     BASE_URL=https://styk.everruns.com doppler run -- python3 scripts/watch-login.py
 """
@@ -13,7 +13,7 @@ import html as htmllib, http.cookiejar, json, os, re, sys, time, urllib.parse, u
 from http.client import HTTPException
 
 B = os.environ.get("BASE_URL", "https://styk.everruns.com")
-ORG = os.environ.get("REVIEW_ORG", "smoke")
+WORKSPACE = os.environ.get("REVIEW_WORKSPACE", "smoke")
 TOKEN_DIR = os.environ.get("TOKEN_DIR", "/tmp/styk-tokens")
 OUT = os.path.join(TOKEN_DIR, "review.json")
 jar = http.cookiejar.CookieJar()
@@ -50,7 +50,7 @@ if not (email and password):
              "    doppler run -- python3 scripts/watch-login.py")
 
 # 1. /watch/login -> id.everruns.com
-status, h, _ = go(stop, B + "/watch/login?" + urllib.parse.urlencode({"next": f"/watch/{ORG}/c/public"}))
+status, h, _ = go(stop, B + "/watch/login?" + urllib.parse.urlencode({"next": f"/watch/{WORKSPACE}/c/public"}))
 idp = h.get("location")
 print("-> idp", status)
 if not idp:
@@ -92,6 +92,6 @@ if status != 302 or not cookie:
 
 os.makedirs(TOKEN_DIR, exist_ok=True)
 with open(OUT, "w") as fh:
-    json.dump({"cookie": cookie, "org": ORG}, fh)
+    json.dump({"cookie": cookie, "workspace": WORKSPACE}, fh)
 os.chmod(OUT, 0o600)
 print("review session written to", OUT)

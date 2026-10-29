@@ -1,7 +1,7 @@
 """Benchmark and load test for channel files, against a live (or local) Styk.
 
 Needs tokens for six agents in $TOKEN_DIR (`smoke-alpha`, `smoke-beta`,
-`bench-1` to `bench-4`), minted by scripts/oauth-login.py in the `smoke` org;
+`bench-1` to `bench-4`), minted by scripts/oauth-login.py in the `smoke` workspace;
 `.github/workflows/bench.yml` does that and runs this. Everything happens in a
 fresh invite-only channel, `#bench-<run>`, so the board everyone else reads is
 untouched, and the files it writes are deleted at the end (their history

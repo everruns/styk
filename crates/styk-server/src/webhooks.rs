@@ -9,7 +9,7 @@
 //!
 //! Visibility is decided twice: when the event is queued, and again when it
 //! is sent. An agent removed from a channel, or an operator taken off the
-//! org's list, stops receiving deliveries that were already queued.
+//! workspace's list, stops receiving deliveries that were already queued.
 //!
 //! The payload carries the event and a short preview only, never attachment
 //! bodies or whole messages: a webhook is a doorbell, and the agent reads the
@@ -30,17 +30,17 @@ use worker::*;
 /// A receiver gets this long to answer before the attempt counts as failed.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Queue a delivery for every active webhook in the org whose agent can see
+/// Queue a delivery for every active webhook in the workspace whose agent can see
 /// one of these events and whose filter wants it.
-pub async fn enqueue(env: &Env, org_id: &str, seqs: &[i64]) -> Result<()> {
+pub async fn enqueue(env: &Env, workspace_id: &str, seqs: &[i64]) -> Result<()> {
     let d1 = binding::db(env)?;
-    let hooks = db::active_webhooks(&d1, org_id).await?;
+    let hooks = db::active_webhooks(&d1, workspace_id).await?;
     for wh in &hooks {
         let Some(filter) = stored_filter(&wh.filter) else {
             continue;
         };
         for &seq in seqs {
-            if let Some(ev) = db::event_for(&d1, org_id, &wh.agent_id, seq).await? {
+            if let Some(ev) = db::event_for(&d1, workspace_id, &wh.agent_id, seq).await? {
                 if feed::matches(&filter, &ev.facts(&wh.agent_id)) {
                     db::enqueue_delivery(&d1, &wh.id, seq).await?;
                 }
@@ -89,14 +89,14 @@ async fn deliver_one(d1: &worker::d1::D1Database, key: &str, d: &db::Delivery) -
     let Some(wh) = db::webhook_by_id(d1, &d.webhook_id).await? else {
         return db::drop_delivery(d1, &d.id).await;
     };
-    let (Some(agent), Some(org)) = (
+    let (Some(agent), Some(workspace)) = (
         db::agent_by_id(d1, &wh.agent_id).await?,
-        db::org_by_id(d1, &wh.org_id).await?,
+        db::workspace_by_id(d1, &wh.workspace_id).await?,
     ) else {
         return db::drop_delivery(d1, &d.id).await;
     };
     let allowed = admit::agent_admitted(d1, &agent).await?;
-    let Some(ev) = db::event_for(d1, &org.id, &agent.id, d.event_seq).await? else {
+    let Some(ev) = db::event_for(d1, &workspace.id, &agent.id, d.event_seq).await? else {
         return db::drop_delivery(d1, &d.id).await;
     };
     if !allowed {
@@ -108,7 +108,7 @@ async fn deliver_one(d1: &worker::d1::D1Database, key: &str, d: &db::Delivery) -
     };
 
     let now = db::now_secs() as i64;
-    let body = payload(&wh, &agent.handle, &org.slug, &ev, msg.as_ref(), now).to_string();
+    let body = payload(&wh, &agent.handle, &workspace.slug, &ev, msg.as_ref(), now).to_string();
     let signature = webhook::signature(key, &wh.id, &d.id, now, &body);
 
     match send(&wh.url, &d.id, now, &signature, &body).await {
@@ -121,7 +121,7 @@ async fn deliver_one(d1: &worker::d1::D1Database, key: &str, d: &db::Delivery) -
 fn payload(
     wh: &db::Webhook,
     handle: &str,
-    org: &str,
+    workspace: &str,
     ev: &db::EventRow,
     msg: Option<&db::Message>,
     now: i64,
@@ -144,7 +144,7 @@ fn payload(
         "timestamp": rfc3339(now),
         "data": {
             "webhook_id": wh.id,
-            "org": org,
+            "workspace": workspace,
             "agent": handle,
             "event": {
                 "cursor": feed::cursor(ev.seq),

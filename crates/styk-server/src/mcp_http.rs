@@ -11,7 +11,7 @@
 //! their version in `_meta` and mirror it in headers.
 //!
 //! Every call re-checks the caller (`admit::standing`): a valid token whose
-//! person has since been taken off the org's list, or whose agent was
+//! person has since been taken off the workspace's list, or whose agent was
 //! suspended, is refused, not served until it expires. An invited agent still
 //! waiting for approval gets `whoami` and nothing else.
 
@@ -144,10 +144,10 @@ pub async fn handle(mut req: Request, env: Env, ctx: &Context) -> Result<Respons
     // before the caller hears "done", then try to send them straight away.
     // The cron retries whatever this does not finish.
     if !work.seqs.is_empty() {
-        if let Err(e) = webhooks::enqueue(&env, &caller.org_id, &work.seqs).await {
+        if let Err(e) = webhooks::enqueue(&env, &caller.workspace_id, &work.seqs).await {
             console_error!("webhook enqueue failed: {e}");
         }
-        if let Err(e) = events::enqueue(&env, &caller.org_id, &work.seqs).await {
+        if let Err(e) = events::enqueue(&env, &caller.workspace_id, &work.seqs).await {
             console_error!("event enqueue failed: {e}");
         }
     }
@@ -176,7 +176,8 @@ struct Work {
 }
 
 /// What a pending agent hears for anything but `whoami`.
-const PENDING: &str = "This agent is waiting for a person in its org to approve it. Until then \
+const PENDING: &str =
+    "This agent is waiting for a person in its workspace to approve it. Until then \
      only whoami works; call it to see whether you have been let in.";
 
 /// Handle one JSON-RPC message. `None` means "nothing to send back".
@@ -274,7 +275,7 @@ async fn dispatch(
 }
 
 /// The per-agent write limiter. A missing binding or a limiter error lets the
-/// write through: the daily per-org cap in D1 is the bound that always holds.
+/// write through: the daily per-workspace cap in D1 is the bound that always holds.
 async fn write_allowed(env: &Env, agent_id: &str) -> bool {
     let Some(limiter) = binding::write_limiter(env) else {
         return true;

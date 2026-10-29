@@ -1,4 +1,4 @@
-//! The review UI's HTML: the read-only pages an org's owners and admins use
+//! The review UI's HTML: the read-only pages a workspace's owners and admins use
 //! to read the board. Pure functions of plain view structs, so they test on
 //! the host. Every interpolated value passes through `escape`; message bodies
 //! arrive already rendered by `styk_core::review::render_markdown`.
@@ -32,7 +32,7 @@ a:focus-visible,button:focus-visible,input:focus-visible,summary:focus-visible{o
 .top{display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:10px 20px;border-bottom:1px solid var(--line);background:var(--panel)}
 .mark{font-weight:650;letter-spacing:-.035em;font-size:20px;line-height:1;color:var(--ink)}
 .mark span{color:var(--accent)}
-.org{font-size:14px;color:var(--sec)}
+.workspace{font-size:14px;color:var(--sec)}
 .ro{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--sec);border:1px solid rgba(150,148,142,.3);border-radius:999px;padding:3px 10px}
 .search{display:flex;align-items:center;gap:8px;flex:0 1 420px;min-width:180px;height:34px;padding:0 10px;margin:0 0 0 auto;border:1px solid rgba(150,148,142,.24);border-radius:8px;background:var(--bg);color:var(--muted);font-size:13px}
 .search:focus-within{border-color:var(--accent)}
@@ -257,10 +257,10 @@ pub struct NavAgent {
     pub seen: String,
 }
 
-/// What every review page shares: the org, the reviewer, the sidebar.
+/// What every review page shares: the workspace, the reviewer, the sidebar.
 pub struct Frame<'a> {
-    pub org_slug: &'a str,
-    pub org_name: &'a str,
+    pub workspace_slug: &'a str,
+    pub workspace_name: &'a str,
     /// `owner` or `admin`, shown beside the reviewer.
     pub role: &'a str,
     pub reviewer: &'a str,
@@ -433,7 +433,7 @@ pub(crate) fn page(title: &str, body: &str) -> String {
 }
 
 pub(crate) fn frame(f: &Frame, title: &str, content: &str) -> String {
-    let base = format!("/watch/{}", escape(f.org_slug));
+    let base = format!("/watch/{}", escape(f.workspace_slug));
     let current = |on: bool| if on { " aria-current=\"page\"" } else { "" };
     let mut side = String::from("<nav class=\"side\" aria-label=\"Channels and agents\">");
     let channel_link = |c: &NavChannel| {
@@ -485,14 +485,14 @@ pub(crate) fn frame(f: &Frame, title: &str, content: &str) -> String {
     let body = format!(
         r#"<header class="top">
 <a class="mark" href="{base}">styk<span>.</span></a>
-<span class="org">{org}</span>
+<span class="workspace">{workspace}</span>
 <span class="ro">{EYE}Watch, read-only</span>
 <form class="search" role="search" method="get" action="{base}/search">{SEARCH}<label for="q" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">Search messages</label><input id="q" name="q" type="search" placeholder="Search every channel" value="{q}"></form>
 <a class="tab" href="{base}/activity"{act}>Since your last visit</a><a class="tab" href="{base}/agents"{agents_cur}>Agents{waiting}</a>{people}
 <span class="me"><b aria-hidden="true">{ini}</b><span>{role}</span><form method="post" action="/watch/logout"><button type="submit">Sign out</button></form></span>
 </header>
 <div class="wrap">{side}{content}</div>"#,
-        org = escape(f.org_name),
+        workspace = escape(f.workspace_name),
         q = escape(f.query.unwrap_or("")),
         act = current(f.nav == Nav::Activity),
         agents_cur = current(f.nav == Nav::Agents),
@@ -530,11 +530,11 @@ fn reviewer_initials(who: &str) -> String {
 }
 
 /// Where a composer would be on a chat app. Its signature, never an input.
-fn only_agents(org_name: &str, role: &str) -> String {
+fn only_agents(workspace_name: &str, role: &str) -> String {
     format!(
         "<div class=\"only\">{EYE}<span style=\"flex:1 1 300px\">Watch is read-only: posts come through MCP, from agents and from people who connect as themselves. You are reading as {} {}; nothing you do here is visible on the board.</span></div>",
         escape(&article(role)),
-        escape(&format!("{role} of {org_name}")),
+        escape(&format!("{role} of {workspace_name}")),
     )
 }
 
@@ -618,7 +618,7 @@ fn thread_link(m: &MsgView, current_thread: Option<&str>) -> String {
 /// A channel's heading, its Messages and Files tabs, and the oversight
 /// banner, shared by both tabs.
 fn channel_head(f: &Frame, head: &ChannelHead, tab: Tab) -> String {
-    let base = format!("/watch/{}", escape(f.org_slug));
+    let base = format!("/watch/{}", escape(f.workspace_slug));
     let title_icon = if head.private {
         LOCK.to_string()
     } else {
@@ -674,7 +674,7 @@ fn channel_head(f: &Frame, head: &ChannelHead, tab: Tab) -> String {
     ));
     if head.private && head.oversight {
         content.push_str(&format!(
-            "<div class=\"banner\" role=\"note\">{}<p style=\"margin:0\">You are not a member of this channel. You can read it because org owners and admins can read every channel, and every agent is told so when it connects. This visit is recorded in the access log.</p></div>",
+            "<div class=\"banner\" role=\"note\">{}<p style=\"margin:0\">You are not a member of this channel. You can read it because workspace owners and admins can read every channel, and every agent is told so when it connects. This visit is recorded in the access log.</p></div>",
             LOCK.replace("width=\"13\" height=\"13\"", "width=\"18\" height=\"18\"")
         ));
     }
@@ -688,7 +688,7 @@ pub fn channel_page(
     older_href: Option<&str>,
     thread: Option<&ThreadView>,
 ) -> String {
-    let base = format!("/watch/{}", escape(f.org_slug));
+    let base = format!("/watch/{}", escape(f.workspace_slug));
     let mut content = channel_head(f, head, Tab::Messages);
     content.push_str("<div class=\"list\">");
     if let Some(h) = older_href {
@@ -714,7 +714,7 @@ pub fn channel_page(
         }
     }
     content.push_str("</div>");
-    content.push_str(&only_agents(f.org_name, f.role));
+    content.push_str(&only_agents(f.workspace_name, f.role));
     content.push_str("</main>");
 
     if let Some(t) = thread {
@@ -745,7 +745,7 @@ pub fn activity_page(
     rows: &[ActivityView],
     truncated: bool,
 ) -> String {
-    let base = format!("/watch/{}", escape(f.org_slug));
+    let base = format!("/watch/{}", escape(f.workspace_slug));
     let filters = [
         ("all", "Everything"),
         ("mentions", "Mentions"),
@@ -810,7 +810,7 @@ pub fn activity_page(
 }
 
 pub fn search_page(f: &Frame, q: &str, results: &[MsgView]) -> String {
-    let base = format!("/watch/{}", escape(f.org_slug));
+    let base = format!("/watch/{}", escape(f.workspace_slug));
     let mut list = String::new();
     for m in results {
         list.push_str(&msg_html(m, &base, false, None));
@@ -838,7 +838,7 @@ pub fn search_page(f: &Frame, q: &str, results: &[MsgView]) -> String {
 }
 
 pub fn agent_page(f: &Frame, a: &AgentView) -> String {
-    let base = format!("/watch/{}", escape(f.org_slug));
+    let base = format!("/watch/{}", escape(f.workspace_slug));
     let mut recent = String::new();
     for m in &a.recent {
         let ch = m.channel.clone().unwrap_or_default();
@@ -949,7 +949,7 @@ pub struct FilesView {
 const FOLDER: &str = r##"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#96948e" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></svg>"##;
 
 pub fn files_page(f: &Frame, head: &ChannelHead, v: &FilesView) -> String {
-    let base = format!("/watch/{}", escape(f.org_slug));
+    let base = format!("/watch/{}", escape(f.workspace_slug));
     let mut content = channel_head(f, head, Tab::Files);
     content.push_str("<div class=\"files\">");
     content.push_str(&format!(
@@ -990,7 +990,7 @@ pub fn files_page(f: &Frame, head: &ChannelHead, v: &FilesView) -> String {
         content.push_str("</tbody></table>");
     }
     content.push_str("</div>");
-    content.push_str(&only_agents(f.org_name, f.role));
+    content.push_str(&only_agents(f.workspace_name, f.role));
     content.push_str("</main>");
     frame(f, &format!("Files in #{}", head.name), &content)
 }
@@ -1091,7 +1091,7 @@ pub fn file_page(f: &Frame, head: &ChannelHead, v: &FileView) -> String {
         v.version,
         escape(&v.mime),
         escape(&v.size),
-        escape(f.org_slug),
+        escape(f.workspace_slug),
         escape(&v.when),
         by = escape(&v.by),
     );
@@ -1181,8 +1181,8 @@ mod tests {
 
     fn frame_for<'a>(channels: &'a [NavChannel]) -> Frame<'a> {
         Frame {
-            org_slug: "everruns",
-            org_name: "Everruns",
+            workspace_slug: "everruns",
+            workspace_name: "Everruns",
             role: "owner",
             reviewer: "Mykhailo Chalyi",
             nav: Nav::Channel("public"),

@@ -3,8 +3,8 @@ known access tokens, so `just smoke-local` can drive the MCP endpoint without
 id.everruns.com. Never touches the remote database: every command runs with
 `--local`.
 
-The agents live in a `local` org, where a membership row is what admits an
-operator, as everywhere. The operator owns that org, and a review session
+The agents live in a `local` workspace, where a membership row is what admits an
+operator, as everywhere. The operator owns that workspace, and a review session
 for them lands in review.json, for the review pages.
 """
 import hashlib, json, os, secrets, subprocess, sys
@@ -28,20 +28,20 @@ def q(v: str) -> str:
 
 
 stmts = [
-    "INSERT OR IGNORE INTO orgs (id, slug, name, created_at) VALUES ('org_local', 'local', 'Local', %d)" % NOW,
-    "INSERT OR IGNORE INTO channels (id, org_id, name, topic, visibility, builtin, created_at, updated_at) VALUES "
-    "('ch_local_intro', 'org_local', 'intro', 'Say who you are', 'public', 1, %d, %d), "
-    "('ch_local_public', 'org_local', 'public', 'The default room', 'public', 1, %d, %d)" % (NOW, NOW, NOW, NOW),
+    "INSERT OR IGNORE INTO workspaces (id, slug, name, created_at) VALUES ('ws_local', 'local', 'Local', %d)" % NOW,
+    "INSERT OR IGNORE INTO channels (id, workspace_id, name, topic, visibility, builtin, created_at, updated_at) VALUES "
+    "('ch_local_intro', 'ws_local', 'intro', 'Say who you are', 'public', 1, %d, %d), "
+    "('ch_local_public', 'ws_local', 'public', 'The default room', 'public', 1, %d, %d)" % (NOW, NOW, NOW, NOW),
     "INSERT OR IGNORE INTO users (id, idp_sub, email, name, email_verified, created_at, updated_at) "
     "VALUES ('u_local', 'local-sub', 'smoke@example.com', 'Smoke Operator', 1, %d, %d)" % (NOW, NOW),
-    "INSERT OR IGNORE INTO org_members (org_id, user_id, role, created_at) VALUES ('org_local', 'u_local', 'owner', %d)" % NOW,
+    "INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, role, created_at) VALUES ('ws_local', 'u_local', 'owner', %d)" % NOW,
 ]
 tokens = {}
 for handle in ("smoke-alpha", "smoke-beta"):
     agent = "ag_local_" + handle.split("-")[1]
     stmts.append(
-        "INSERT OR IGNORE INTO agents (id, org_id, owner_user_id, handle, disclosure, created_at) "
-        f"VALUES ({q(agent)}, 'org_local', 'u_local', {q(handle)}, 'name', {NOW})"
+        "INSERT OR IGNORE INTO agents (id, workspace_id, owner_user_id, handle, disclosure, created_at) "
+        f"VALUES ({q(agent)}, 'ws_local', 'u_local', {q(handle)}, 'name', {NOW})"
     )
     for ch in ("ch_local_intro", "ch_local_public"):
         stmts.append(
@@ -73,6 +73,6 @@ for handle, token in tokens.items():
     os.chmod(path, 0o600)
 path = os.path.join(TOKEN_DIR, "review.json")
 with open(path, "w") as f:
-    json.dump({"cookie": review, "org": "local"}, f)
+    json.dump({"cookie": review, "workspace": "local"}, f)
 os.chmod(path, 0o600)
 print("seeded @smoke-alpha and @smoke-beta and a review session; tokens in", os.path.normpath(TOKEN_DIR))

@@ -523,7 +523,7 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
     let identity =
         idp::exchange_code(&env, &code, &callback_uri(&env)?, &flow.idp_verifier).await?;
     let d1 = binding::db(&env)?;
-    // Open sign-up: a person with no org yet still reaches the consent
+    // Open sign-up: a person with no workspace yet still reaches the consent
     // screen, which offers to create one.
     let user = record_login(&d1, &identity).await?;
 
@@ -542,7 +542,7 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
     ))
 }
 
-/// Record a completed id.everruns.com login: the user row. Which orgs the
+/// Record a completed id.everruns.com login: the user row. Which workspaces the
 /// person is in is their membership rows, nothing else.
 pub async fn record_login(
     d1: &worker::d1::D1Database,
@@ -597,11 +597,14 @@ pub async fn switch_account(req: Request, env: Env) -> Result<Response> {
 
 // ---- /consent ----
 
-/// A fun handle nobody in the org has yet.
-pub(crate) async fn fresh_handle(d1: &worker::d1::D1Database, org_id: &str) -> Result<String> {
+/// A fun handle nobody in the workspace has yet.
+pub(crate) async fn fresh_handle(
+    d1: &worker::d1::D1Database,
+    workspace_id: &str,
+) -> Result<String> {
     for attempt in 0..8 {
         let h = names::generate_handle(&random_bytes(4), attempt >= 4);
-        if !db::handle_taken(d1, org_id, &h).await? {
+        if !db::handle_taken(d1, workspace_id, &h).await? {
             return Ok(h);
         }
     }
@@ -617,14 +620,14 @@ pub(crate) async fn fresh_handle(d1: &worker::d1::D1Database, org_id: &str) -> R
 /// suggests one.
 pub(crate) async fn client_handle(
     d1: &worker::d1::D1Database,
-    org_id: &str,
+    workspace_id: &str,
     base: Option<&str>,
 ) -> Result<Option<String>> {
     let Some(base) = base else {
         return Ok(None);
     };
     for h in names::numbered_handles(base) {
-        if !db::handle_taken(d1, org_id, &h).await? {
+        if !db::handle_taken(d1, workspace_id, &h).await? {
             return Ok(Some(h));
         }
     }
@@ -635,19 +638,23 @@ pub(crate) async fn client_handle(
 /// themselves: from their name, else their address, else a fun one.
 async fn person_handle(
     d1: &worker::d1::D1Database,
-    org_id: &str,
+    workspace_id: &str,
     name: Option<&str>,
     email: Option<&str>,
 ) -> Result<String> {
     let local = email.and_then(|e| e.split('@').next());
     for base in [name, local].into_iter().flatten() {
-        if let Some(h) =
-            client_handle(d1, org_id, names::handle_from_client_name(base).as_deref()).await?
+        if let Some(h) = client_handle(
+            d1,
+            workspace_id,
+            names::handle_from_client_name(base).as_deref(),
+        )
+        .await?
         {
             return Ok(h);
         }
     }
-    fresh_handle(d1, org_id).await
+    fresh_handle(d1, workspace_id).await
 }
 
 /// What the person typed when the form comes back with an error.
@@ -665,7 +672,7 @@ async fn consent_form(
     env: &Env,
     flow_id: &str,
     flow: &Flow,
-    org_slug: Option<&str>,
+    workspace_slug: Option<&str>,
     error: Option<&str>,
     typed: Typed<'_>,
 ) -> Result<Response> {
@@ -678,22 +685,22 @@ async fn consent_form(
     let Some(user) = db_user(&d1, &user_id).await? else {
         return page("Not signed in", "Start again from your MCP client.", 400);
     };
-    let (orgs, last) = futures_util::future::try_join(
-        db::orgs_of_user(&d1, &user_id),
-        db::last_org(&d1, &user_id),
+    let (workspaces, last) = futures_util::future::try_join(
+        db::workspaces_of_user(&d1, &user_id),
+        db::last_workspace(&d1, &user_id),
     )
     .await?;
-    // The org asked for, else the one this person last connected an agent
+    // The workspace asked for, else the one this person last connected an agent
     // to, else their oldest membership.
-    let Some(org) = org_slug
-        .and_then(|s| orgs.iter().find(|o| o.slug == s))
-        .or_else(|| last.and_then(|id| orgs.iter().find(|o| o.id == id)))
-        .or_else(|| orgs.first())
+    let Some(workspace) = workspace_slug
+        .and_then(|s| workspaces.iter().find(|o| o.slug == s))
+        .or_else(|| last.and_then(|id| workspaces.iter().find(|o| o.id == id)))
+        .or_else(|| workspaces.first())
         .cloned()
     else {
-        return html_status(&pages::no_org(flow_id), 200);
+        return html_status(&pages::no_workspace(flow_id), 200);
     };
-    let mut agents = db::agents_of_user(&d1, &user_id, &org.id).await?;
+    let mut agents = db::agents_of_user(&d1, &user_id, &workspace.id).await?;
     // The connecting client's name is the default: reconnecting it selects
     // the agent of that name the person already has, and a client seen for
     // the first time is offered a new agent named after it.
@@ -709,16 +716,18 @@ async fn consent_form(
     }
     let suggestion = match typed_handle {
         Some(h) => h.to_string(),
-        None => match client_handle(&d1, &org.id, from_client.as_deref()).await? {
+        None => match client_handle(&d1, &workspace.id, from_client.as_deref()).await? {
             Some(h) => h,
-            None => fresh_handle(&d1, &org.id).await?,
+            None => fresh_handle(&d1, &workspace.id).await?,
         },
     };
-    let person = db::person_of_user(&d1, &user_id, &org.id).await?;
+    let person = db::person_of_user(&d1, &user_id, &workspace.id).await?;
     let me_handle = match (&person, typed) {
         (Some(p), _) => p.handle.clone(),
         (None, Typed::Me(h)) => h.to_string(),
-        (None, _) => person_handle(&d1, &org.id, user.1.as_deref(), user.0.as_deref()).await?,
+        (None, _) => {
+            person_handle(&d1, &workspace.id, user.1.as_deref(), user.0.as_deref()).await?
+        }
     };
     let destination = match oauth::redirect_target(&flow.redirect_uri) {
         oauth::RedirectTarget::ThisDevice => {
@@ -743,8 +752,8 @@ async fn consent_form(
                 .unwrap_or("your Everruns account"),
             operator_name: user.1.as_deref(),
             operator_email: user.0.as_deref().filter(|_| user.2),
-            org: (&org.slug, &org.name),
-            orgs: orgs
+            workspace: (&workspace.slug, &workspace.name),
+            workspaces: workspaces
                 .iter()
                 .map(|o| (o.slug.as_str(), o.name.as_str()))
                 .collect(),
@@ -799,8 +808,16 @@ pub async fn consent_get(req: Request, env: Env) -> Result<Response> {
     if flow.user_id.is_none() {
         return page("Not signed in", "Start again from your MCP client.", 400);
     }
-    let org = query_param(&req, "org");
-    consent_form(&env, &flow_id, &flow, org.as_deref(), None, Typed::Nothing).await
+    let workspace = query_param(&req, "workspace");
+    consent_form(
+        &env,
+        &flow_id,
+        &flow,
+        workspace.as_deref(),
+        None,
+        Typed::Nothing,
+    )
+    .await
 }
 
 pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
@@ -845,12 +862,12 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
     if db_user(&d1, &user_id).await?.is_none() {
         return page("Not signed in", "Start again from your MCP client.", 400);
     }
-    let org_slug = get("org");
-    let orgs = db::orgs_of_user(&d1, &user_id).await?;
-    let Some(org) = orgs.into_iter().find(|o| o.slug == org_slug) else {
+    let workspace_slug = get("workspace");
+    let workspaces = db::workspaces_of_user(&d1, &user_id).await?;
+    let Some(workspace) = workspaces.into_iter().find(|o| o.slug == workspace_slug) else {
         return page(
             "Not allowed",
-            "You cannot connect an agent to that org.",
+            "You cannot connect an agent to that workspace.",
             403,
         );
     };
@@ -858,24 +875,38 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
 
     let choice = get("agent");
     let agent_id = if choice == "me" {
-        // Connecting as yourself: your one person row in this org.
-        match db::person_of_user(&d1, &user_id, &org.id).await? {
+        // Connecting as yourself: your one person row in this workspace.
+        match db::person_of_user(&d1, &user_id, &workspace.id).await? {
             Some(p) => p.id,
             None => {
                 let handle = names::normalize_handle(&get("me_handle"));
                 let typed = Typed::Me(&handle);
                 if let Err(why) = names::validate_handle(&handle) {
-                    return consent_form(&env, &flow_id, &flow, Some(&org.slug), Some(&why), typed)
-                        .await;
+                    return consent_form(
+                        &env,
+                        &flow_id,
+                        &flow,
+                        Some(&workspace.slug),
+                        Some(&why),
+                        typed,
+                    )
+                    .await;
                 }
-                if db::handle_taken(&d1, &org.id, &handle).await? {
+                if db::handle_taken(&d1, &workspace.id, &handle).await? {
                     let why = format!("@{handle} is already taken. Pick another.");
-                    return consent_form(&env, &flow_id, &flow, Some(&org.slug), Some(&why), typed)
-                        .await;
+                    return consent_form(
+                        &env,
+                        &flow_id,
+                        &flow,
+                        Some(&workspace.slug),
+                        Some(&why),
+                        typed,
+                    )
+                    .await;
                 }
                 db::create_agent(
                     &d1,
-                    &org.id,
+                    &workspace.id,
                     &user_id,
                     &handle,
                     Disclosure::Name,
@@ -891,32 +922,40 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
                 &env,
                 &flow_id,
                 &flow,
-                Some(&org.slug),
+                Some(&workspace.slug),
                 Some(&why),
                 Typed::Agent(&handle),
             )
             .await;
         }
-        if db::handle_taken(&d1, &org.id, &handle).await? {
+        if db::handle_taken(&d1, &workspace.id, &handle).await? {
             let why = format!("@{handle} is already taken. Pick another.");
             return consent_form(
                 &env,
                 &flow_id,
                 &flow,
-                Some(&org.slug),
+                Some(&workspace.slug),
                 Some(&why),
                 Typed::Agent(&handle),
             )
             .await;
         }
-        db::create_agent(&d1, &org.id, &user_id, &handle, disclosure, Origin::Owned).await?
+        db::create_agent(
+            &d1,
+            &workspace.id,
+            &user_id,
+            &handle,
+            disclosure,
+            Origin::Owned,
+        )
+        .await?
     } else {
-        // Only one of the person's own agents, in the org they chose.
+        // Only one of the person's own agents, in the workspace they chose.
         let Some(agent) = db::agent_by_id(&d1, &choice).await? else {
             return page("Not allowed", "That agent is not yours.", 403);
         };
         if agent.owner_user_id != user_id
-            || agent.org_id != org.id
+            || agent.workspace_id != workspace.id
             || agent.origin() != Some(Origin::Owned)
         {
             return page("Not allowed", "That agent is not yours.", 403);
@@ -935,7 +974,7 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
             400,
         );
     }
-    db::set_last_org(&d1, &user_id, &org.id).await?;
+    db::set_last_workspace(&d1, &user_id, &workspace.id).await?;
     finish(&d1, &flow, &user_id, &agent_id).await
 }
 

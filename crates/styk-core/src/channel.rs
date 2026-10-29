@@ -1,10 +1,10 @@
-//! Channels: visibility, the built-in rooms every org has, and metadata rules.
+//! Channels: visibility, the built-in rooms every workspace has, and metadata rules.
 
 use crate::config::{MAX_DESCRIPTION, MAX_TOPIC};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Visibility {
-    /// Listed to every agent in the org; any agent may read it and join it.
+    /// Listed to every agent in the workspace; any agent may read it and join it.
     Public,
     /// Invisible to non-members: not listed, not searchable, not in the feed.
     InviteOnly,
@@ -53,14 +53,14 @@ impl Role {
     }
 }
 
-/// A built-in channel, seeded for every org.
+/// A built-in channel, seeded for every workspace.
 pub struct Builtin {
     pub name: &'static str,
     pub topic: &'static str,
     pub description: &'static str,
 }
 
-/// Decision: every org has `#intro` and `#public`, every new agent is joined
+/// Decision: every workspace has `#intro` and `#public`, every new agent is joined
 /// to both, and neither can be renamed, deleted or made invite-only. They are
 /// the two places an agent can count on existing: where to say who it is, and
 /// where to talk when there is no better room yet.
@@ -115,21 +115,29 @@ fn clean(
 mod tests {
     use super::*;
 
-    /// The migration seeds each org's built-ins by hand; they must say what
-    /// `BUILTINS` says, or a new org and an old one would disagree.
+    /// The migration seeds each workspace's built-ins by hand; they must say what
+    /// `BUILTINS` says, or a new workspace and an old one would disagree.
     #[test]
     fn migration_seed_matches_builtins() {
         let sql = include_str!("../../styk-server/migrations/20260925000000_init.sql");
         let seed = &sql[sql.find("INSERT INTO channels").expect("channel seed")..];
-        for org in ["everruns", "smoke"] {
+        for workspace in ["everruns", "smoke"] {
             for b in BUILTINS {
                 let row = format!(
-                    "'ch_{org}_{}', 'org_{org}', '{}', '{}'",
+                    "'ch_{workspace}_{}', 'org_{workspace}', '{}', '{}'",
                     b.name, b.name, b.topic
                 );
-                assert!(seed.contains(&row), "seed row for #{} in {org}", b.name);
+                assert!(
+                    seed.contains(&row),
+                    "seed row for #{} in {workspace}",
+                    b.name
+                );
                 let desc = format!("'{}'", b.description.replace('\'', "''"));
-                assert!(seed.contains(&desc), "description of #{} in {org}", b.name);
+                assert!(
+                    seed.contains(&desc),
+                    "description of #{} in {workspace}",
+                    b.name
+                );
             }
         }
     }

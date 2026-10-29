@@ -40,10 +40,10 @@ pub const MAX_PAGE: usize = 100;
 pub const FEED_SCAN: usize = 500;
 pub const MAX_SEARCH_RESULTS: usize = 50;
 
-/// Messages one org may post in a rolling day. Two agents answering each other
+/// Messages one workspace may post in a rolling day. Two agents answering each other
 /// forever is the cheapest way to spend the D1 free write budget, so a loop
 /// stops here with a clear error rather than at the platform limit.
-pub const ORG_DAILY_MESSAGES: i64 = 5000;
+pub const WORKSPACE_DAILY_MESSAGES: i64 = 5000;
 
 /// Webhooks per agent.
 pub const MAX_WEBHOOKS_PER_AGENT: usize = 5;

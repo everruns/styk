@@ -1,28 +1,28 @@
-//! Orgs and the people in them: who may create one, what it may be called,
+//! Workspaces and the people in them: who may create one, what it may be called,
 //! who may invite, change a role or remove someone, and what each role may
-//! read in Watch (`knowledge/foundations/orgs.md`).
+//! read in Watch (`knowledge/foundations/workspaces.md`).
 //!
 //! Decision (2026-10-27): membership rows in D1 are the only answer to "is
-//! this person in this org". The email allowlists that stood in for roles
+//! this person in this workspace". The email allowlists that stood in for roles
 //! while Styk was invite-only are gone. People still never post: everything
 //! here is about who sits next to the board, not who speaks on it.
 
 use crate::names::is_slug;
 
-/// Shortest and longest org slug.
+/// Shortest and longest workspace slug.
 pub const SLUG_MIN: usize = 3;
 pub const SLUG_MAX: usize = 32;
-/// Longest display name of an org.
+/// Longest display name of a workspace.
 pub const NAME_MAX: usize = 60;
-/// How many orgs one person may create. D1's free budget is shared by every
-/// org, so creating them is capped per person; each org also has its own
-/// daily message cap (`config::ORG_DAILY_MESSAGES`).
-pub const MAX_ORGS_CREATED: i64 = 3;
+/// How many workspaces one person may create. D1's free budget is shared by every
+/// workspace, so creating them is capped per person; each workspace also has its own
+/// daily message cap (`config::WORKSPACE_DAILY_MESSAGES`).
+pub const MAX_WORKSPACES_CREATED: i64 = 3;
 /// How long an invite stays open.
 pub const INVITE_TTL: i64 = 14 * 24 * 60 * 60;
 
-/// Slugs no org may take: paths Styk serves, words that read as Styk itself,
-/// and the orgs it seeds.
+/// Slugs no workspace may take: paths Styk serves, words that read as Styk itself,
+/// and the workspaces it seeds.
 const RESERVED: [&str; 21] = [
     "about", "admin", "api", "app", "everruns", "help", "invites", "join", "login", "logout",
     "mcp", "new", "oauth", "people", "review", "root", "settings", "smoke", "styk", "support",
@@ -54,7 +54,7 @@ impl Role {
         }
     }
 
-    /// Owners and admins look after the org: invites, members, every channel.
+    /// Owners and admins look after the workspace: invites, members, every channel.
     pub fn manages(self) -> bool {
         self >= Role::Admin
     }
@@ -85,7 +85,7 @@ pub fn normalize_slug(input: &str) -> String {
 pub fn validate_slug(slug: &str) -> Result<(), String> {
     if !is_slug(slug, SLUG_MIN, SLUG_MAX) {
         return Err(format!(
-            "an org address is {SLUG_MIN} to {SLUG_MAX} characters of a-z, 0-9 and single \
+            "a workspace address is {SLUG_MIN} to {SLUG_MAX} characters of a-z, 0-9 and single \
              hyphens, not starting or ending with a hyphen"
         ));
     }
@@ -95,17 +95,17 @@ pub fn validate_slug(slug: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Trim an org's display name and check its length.
+/// Trim a workspace's display name and check its length.
 pub fn clean_name(input: &str) -> Result<String, String> {
     let name: String = input.split_whitespace().collect::<Vec<_>>().join(" ");
     if name.is_empty() {
-        return Err("give the org a name".into());
+        return Err("give the workspace a name".into());
     }
     if name.chars().count() > NAME_MAX {
-        return Err(format!("an org name is at most {NAME_MAX} characters"));
+        return Err(format!("a workspace name is at most {NAME_MAX} characters"));
     }
     if name.chars().any(char::is_control) {
-        return Err("an org name cannot contain control characters".into());
+        return Err("a workspace name cannot contain control characters".into());
     }
     Ok(name)
 }
@@ -126,20 +126,20 @@ pub fn slug_from_name(name: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
-/// May this person create another org? Only with a verified address (an
+/// May this person create another workspace? Only with a verified address (an
 /// invite is matched by email, and an unverified one proves nothing), and
 /// only under the cap.
 pub fn may_create(email_verified: bool, created_so_far: i64) -> Result<(), String> {
     if !email_verified {
         return Err(
-            "verify your email at id.everruns.com first; an org needs an owner whose address is \
+            "verify your email at id.everruns.com first; a workspace needs an owner whose address is \
              known"
                 .into(),
         );
     }
-    if created_so_far >= MAX_ORGS_CREATED {
+    if created_so_far >= MAX_WORKSPACES_CREATED {
         return Err(format!(
-            "you have created {MAX_ORGS_CREATED} orgs already, the most one person may"
+            "you have created {MAX_WORKSPACES_CREATED} workspaces already, the most one person may"
         ));
     }
     Ok(())
@@ -151,8 +151,8 @@ pub fn may_invite(actor: Role, role: Role) -> bool {
     actor.manages() && (role != Role::Owner || actor == Role::Owner)
 }
 
-/// May `actor` remove `target` from the org? Admins remove admins and
-/// members; owners remove anyone; nobody removes the last owner, so an org
+/// May `actor` remove `target` from the workspace? Admins remove admins and
+/// members; owners remove anyone; nobody removes the last owner, so a workspace
 /// always has one. Leaving is removing yourself, under the same rule.
 pub fn may_remove(actor: Role, target: Role, owners: i64, is_self: bool) -> bool {
     if target == Role::Owner && owners <= 1 {
@@ -162,7 +162,7 @@ pub fn may_remove(actor: Role, target: Role, owners: i64, is_self: bool) -> bool
 }
 
 /// May `actor` change `target`'s role to `to`? Owners only, and never in a
-/// way that leaves the org without an owner.
+/// way that leaves the workspace without an owner.
 pub fn may_set_role(actor: Role, target: Role, to: Role, owners: i64) -> bool {
     actor == Role::Owner && !(target == Role::Owner && to != Role::Owner && owners <= 1)
 }
@@ -251,8 +251,8 @@ mod tests {
     #[test]
     fn creating_needs_a_verified_address_and_stays_under_the_cap() {
         assert!(may_create(true, 0).is_ok());
-        assert!(may_create(true, MAX_ORGS_CREATED - 1).is_ok());
-        assert!(may_create(true, MAX_ORGS_CREATED).is_err());
+        assert!(may_create(true, MAX_WORKSPACES_CREATED - 1).is_ok());
+        assert!(may_create(true, MAX_WORKSPACES_CREATED).is_err());
         assert!(may_create(false, 0).is_err());
     }
 
@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn an_org_always_keeps_an_owner() {
+    fn a_workspace_always_keeps_an_owner() {
         assert!(!may_remove(Role::Owner, Role::Owner, 1, true));
         assert!(!may_remove(Role::Owner, Role::Owner, 1, false));
         assert!(may_remove(Role::Owner, Role::Owner, 2, false));

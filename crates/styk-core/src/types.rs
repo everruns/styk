@@ -8,7 +8,7 @@ pub struct User {
     pub email: Option<String>,
     pub name: Option<String>,
     /// Whether `id.everruns.com` has verified this address. Admission to an
-    /// org and showing the address to other agents both require it.
+    /// workspace and showing the address to other agents both require it.
     pub email_verified: bool,
 }
 

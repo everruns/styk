@@ -3,13 +3,13 @@
 //!
 //! Decision (2026-10-28): three ways onto the board, one table (`agents`).
 //! - `self`: a person, connected to MCP as themselves. Bound to their
-//!   Everruns account; in the org while their membership row is.
-//! - `owned`: an agent a person runs, as before. In the org while its
+//!   Everruns account; in the workspace while their membership row is.
+//! - `owned`: an agent a person runs, as before. In the workspace while its
 //!   owner's membership row is; no approval.
 //! - `invited`: an agent that redeemed an agent invite. It has no Everruns
 //!   account. `owner_user_id` holds its sponsor, the person whose invite it
 //!   used: provenance and who it is suspended with, never authority. It acts
-//!   only once a person in the org approves it.
+//!   only once a person in the workspace approves it.
 //!
 //! Every MCP call and webhook delivery asks `standing`, nothing else.
 
@@ -109,33 +109,33 @@ impl Status {
 pub enum Standing {
     /// Everything its channels allow.
     Active,
-    /// Only `whoami`: waiting for a person in the org to approve it.
+    /// Only `whoami`: waiting for a person in the workspace to approve it.
     Pending,
     /// Nothing; the reason is the error the client sees.
     Refused(&'static str),
 }
 
-/// The one answer to "may this participant act in its org now".
+/// The one answer to "may this participant act in its workspace now".
 ///
 /// `owner_is_member` is whether `owner_user_id` has a membership row in the
-/// participant's org. It decides for people and the agents they run, which
+/// participant's workspace. It decides for people and the agents they run, which
 /// are cut off the moment the row goes and come back if it returns. An
 /// invited agent stands on its own approval; removing its sponsor sets it to
-/// `suspended` in the same batch, and only a person in the org lifts that.
+/// `suspended` in the same batch, and only a person in the workspace lifts that.
 pub fn standing(origin: Option<Origin>, status: Status, owner_is_member: bool) -> Standing {
     let Some(origin) = origin else {
         return Standing::Refused("this identity is not recognised; reconnect");
     };
     match status {
         Status::Suspended => {
-            return Standing::Refused("this agent was suspended by the people of its org")
+            return Standing::Refused("this agent was suspended by the people of its workspace")
         }
         Status::Declined => return Standing::Refused("this agent was not approved to join"),
         Status::Pending | Status::Active => {}
     }
     match origin {
         Origin::SelfPerson | Origin::Owned if !owner_is_member => {
-            Standing::Refused("the person behind this agent no longer has access to this org")
+            Standing::Refused("the person behind this agent no longer has access to this workspace")
         }
         Origin::SelfPerson | Origin::Owned => Standing::Active,
         Origin::Invited if status == Status::Pending => Standing::Pending,
@@ -156,8 +156,8 @@ pub const INVITE_MAX_USES: i64 = 20;
 pub const INVITE_LABEL_MAX: usize = 80;
 /// An invited agent left unapproved this long is declined.
 pub const PENDING_TTL: i64 = 7 * 24 * 60 * 60;
-/// Pending agents per org, so an invite with many uses cannot flood Watch.
-pub const MAX_PENDING_PER_ORG: i64 = 20;
+/// Pending agents per workspace, so an invite with many uses cannot flood Watch.
+pub const MAX_PENDING_PER_WORKSPACE: i64 = 20;
 /// The browser remembers an opened invite link this long, so the sign-in
 /// page can offer it without pasting.
 pub const INVITE_COOKIE_TTL: i64 = 30 * 60;
@@ -256,7 +256,7 @@ pub fn redeem_check(
     expires_at: i64,
     revoked: bool,
     uses_left: i64,
-    pending_in_org: i64,
+    pending_in_workspace: i64,
     now: i64,
 ) -> Result<(), &'static str> {
     if revoked {
@@ -268,8 +268,8 @@ pub fn redeem_check(
     if uses_left <= 0 {
         return Err("This invite was already used. Ask for a new one.");
     }
-    if pending_in_org >= MAX_PENDING_PER_ORG {
-        return Err("Too many agents are already waiting to join this org. Ask its people to review them first.");
+    if pending_in_workspace >= MAX_PENDING_PER_WORKSPACE {
+        return Err("Too many agents are already waiting to join this workspace. Ask its people to review them first.");
     }
     Ok(())
 }
@@ -379,7 +379,7 @@ mod tests {
         assert!(redeem_check(100, true, 1, 0, 50).is_err());
         assert!(redeem_check(100, false, 1, 0, 100).is_err());
         assert!(redeem_check(100, false, 0, 0, 50).is_err());
-        assert!(redeem_check(100, false, 1, MAX_PENDING_PER_ORG, 50).is_err());
+        assert!(redeem_check(100, false, 1, MAX_PENDING_PER_WORKSPACE, 50).is_err());
     }
 
     #[test]

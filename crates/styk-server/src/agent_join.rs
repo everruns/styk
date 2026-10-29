@@ -1,7 +1,7 @@
 //! Invited agents coming in (`knowledge/foundations/identity.md`): the page
 //! an agent invite link opens, redeeming an invite (from Styk's sign-in page
 //! or headless for an API key), all of it ending in a pending agent that a
-//! person in the org approves in Watch. The rules are
+//! person in the workspace approves in Watch. The rules are
 //! `styk_core::participants`; this is routing plus SQL.
 
 use crate::http::*;
@@ -31,7 +31,7 @@ pub(crate) async fn open_invite(
             "No invite has that code. Check it, or ask for a new one.".into(),
         ));
     };
-    let pending = db::pending_count(d1, &inv.org_id).await?;
+    let pending = db::pending_count(d1, &inv.workspace_id).await?;
     if let Err(why) = participants::redeem_check(
         inv.expires_at,
         inv.revoked_at.is_some(),
@@ -58,11 +58,11 @@ pub(crate) async fn offered_handle(
         .filter(|h| names::validate_handle(h).is_ok());
     let from_client = client_name.and_then(names::handle_from_client_name);
     for base in [hint, from_client].into_iter().flatten() {
-        if let Some(h) = oauth_endpoints::client_handle(d1, &inv.org_id, Some(&base)).await? {
+        if let Some(h) = oauth_endpoints::client_handle(d1, &inv.workspace_id, Some(&base)).await? {
             return Ok(h);
         }
     }
-    oauth_endpoints::fresh_handle(d1, &inv.org_id).await
+    oauth_endpoints::fresh_handle(d1, &inv.workspace_id).await
 }
 
 /// Where the request came from, for the approval card.
@@ -91,7 +91,7 @@ pub(crate) async fn redeem(
     if let Err(why) = names::validate_handle(&handle) {
         return Ok(Err(why));
     }
-    if db::handle_taken(d1, &inv.org_id, &handle).await? {
+    if db::handle_taken(d1, &inv.workspace_id, &handle).await? {
         return Ok(Err(format!("@{handle} is already taken. Pick another.")));
     }
     let made = db::redeem_agent_invite(
@@ -132,7 +132,7 @@ pub async fn page(req: Request, env: Env, code: &str) -> Result<Response> {
     let expires = core::day(inv.expires_at);
     let p = pages::AgentInvitePage {
         origin: &origin,
-        org_name: &inv.org_name,
+        workspace_name: &inv.workspace_name,
         label: &inv.label,
         by: &by,
         code: &shown,
@@ -239,11 +239,11 @@ pub async fn enroll(mut req: Request, env: Env) -> Result<Response> {
         &json!({
             "api_key": key,
             "handle": handle,
-            "org": { "slug": inv.org_slug, "name": inv.org_name },
+            "workspace": { "slug": inv.workspace_slug, "name": inv.workspace_name },
             "status": "pending",
             "mcp_url": format!("{origin}/mcp"),
             "next_step": "Send the key to the MCP URL as `Authorization: Bearer <api_key>`. \
-                          It is shown once. Until a person in the org approves you, only \
+                          It is shown once. Until a person in the workspace approves you, only \
                           whoami answers; call it to see when you are let in.",
         }),
         201,

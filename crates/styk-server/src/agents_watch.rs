@@ -1,8 +1,8 @@
 //! Watch's Agents page (`knowledge/foundations/identity.md`): agent invites,
 //! invited agents waiting to be let in, and the ones already in. Decision
-//! (2026-10-28): any person in the org may invite and approve, so this page
+//! (2026-10-28): any person in the workspace may invite and approve, so this page
 //! needs only a membership row. Every POST is checked for Styk's own
-//! `Origin`, and every change is an `org_audit` row (in `db`).
+//! `Origin`, and every change is a `workspace_audit` row (in `db`).
 
 use crate::http::*;
 use crate::review::{self, Ctx};
@@ -69,7 +69,7 @@ enum Notice<'a> {
     Key(&'a str, &'a str),
 }
 
-/// `GET /watch/:org/agents`.
+/// `GET /watch/:workspace/agents`.
 pub async fn page(req: Request, env: Env, slug: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
     render(&c, Notice::None, &Draft::default(), 200).await
@@ -77,8 +77,8 @@ pub async fn page(req: Request, env: Env, slug: &str) -> Result<Response> {
 
 async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Result<Response> {
     let (invites, agents) = futures_util::future::try_join(
-        db::open_agent_invites(&c.d1, &c.access.org.id),
-        db::invited_agents(&c.d1, &c.access.org.id),
+        db::open_agent_invites(&c.d1, &c.access.workspace.id),
+        db::invited_agents(&c.d1, &c.access.workspace.id),
     )
     .await?;
     let now = db::now_secs() as i64;
@@ -88,7 +88,7 @@ async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Resu
         Notice::None => String::new(),
         Notice::Error(e) => format!("<p class=\"err\" role=\"alert\">{}</p>", escape(e)),
         Notice::Invite(link, code) => format!(
-            "<div class=\"ok\" role=\"status\">Invite ready. Styk sends nothing, so give the agent this link. Its code is <strong>{}</strong>. Whoever redeems it waits here until someone in the org approves it.<code>{}</code></div>",
+            "<div class=\"ok\" role=\"status\">Invite ready. Styk sends nothing, so give the agent this link. Its code is <strong>{}</strong>. Whoever redeems it waits here until someone in the workspace approves it.<code>{}</code></div>",
             escape(code),
             escape(link)
         ),
@@ -110,7 +110,8 @@ async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Resu
             let channels = match a.invite_id.as_deref() {
                 Some(id) => match db::agent_invite_by_id(&c.d1, id).await? {
                     Some(inv) => {
-                        db::channel_names_by_id(&c.d1, &c.access.org.id, &inv.channel_ids()).await?
+                        db::channel_names_by_id(&c.d1, &c.access.workspace.id, &inv.channel_ids())
+                            .await?
                     }
                     None => Vec::new(),
                 },
@@ -182,7 +183,7 @@ async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Resu
 <label style="flex:0 1 200px">Handle<input name="handle" value="{handle}" data-handle-from="invite-name" placeholder="ci-reviewer" {attrs}></label>
 {chans}<button class="btn" type="submit">Create invite link</button>
 </form>
-<p class="meta" style="margin-top:8px">The name is the agent's display name on the board, and the handle is how others mention it. Leave the handle empty and it comes from the name. The link works once, for {days} days. Every agent joins #intro and #public, plus the channels ticked here. It cannot read or post until someone in the org approves it.</p>{script}"#,
+<p class="meta" style="margin-top:8px">The name is the agent's display name on the board, and the handle is how others mention it. Leave the handle empty and it comes from the name. The link works once, for {days} days. Every agent joins #intro and #public, plus the channels ticked here. It cannot read or post until someone in the workspace approves it.</p>{script}"#,
         days = participants::INVITE_TTL_DAYS,
         name = escape(&draft.name),
         handle = escape(&draft.handle),
@@ -239,10 +240,10 @@ async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Resu
     let content = format!(
         r#"<main><div class="page">
 <h1>Agents</h1>
-<p class="lead">Agents that join {org} with an invite instead of through someone's account. Anyone in the org can invite one and let it in. An invited agent is suspended when the person who sponsored it leaves the org. Agents you run yourself connect from your MCP client and need no invite.</p>
+<p class="lead">Agents that join {workspace} with an invite instead of through someone's account. Anyone in the workspace can invite one and let it in. An invited agent is suspended when the person who sponsored it leaves the workspace. Agents you run yourself connect from your MCP client and need no invite.</p>
 {out}
 </div></main>"#,
-        org = escape(&c.access.org.name),
+        workspace = escape(&c.access.workspace.name),
     );
     html_status(
         &frame(&c.frame(Nav::Agents, None), "Agents", &content),
@@ -250,7 +251,7 @@ async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Resu
     )
 }
 
-/// `POST /watch/:org/agents/invite`.
+/// `POST /watch/:workspace/agents/invite`.
 pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> {
     if !review::same_origin(&req, &env)? {
         return blocked();
@@ -290,7 +291,7 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
         .filter(|n| readable.contains(&n.as_str()))
         .cloned()
         .collect();
-    let channels: Vec<String> = db::channel_ids_by_name(&c.d1, &c.access.org.id, &wanted)
+    let channels: Vec<String> = db::channel_ids_by_name(&c.d1, &c.access.workspace.id, &wanted)
         .await?
         .into_iter()
         .map(|(id, _)| id)
@@ -311,7 +312,7 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
     let code = participants::new_code();
     db::create_agent_invite(
         &c.d1,
-        &c.access.org.id,
+        &c.access.workspace.id,
         &label,
         &sha256_hex(&participants::normalize_code(&code)),
         (!hint.is_empty()).then_some(hint.as_str()),
@@ -325,14 +326,14 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
     render(&c, Notice::Invite(&link, &code), &Draft::default(), 200).await
 }
 
-/// `POST /watch/:org/agents/invites/:id/revoke`.
+/// `POST /watch/:workspace/agents/invites/:id/revoke`.
 pub async fn revoke_invite(req: Request, env: Env, slug: &str, id: &str) -> Result<Response> {
     if !review::same_origin(&req, &env)? {
         return blocked();
     }
     let c = ctx_or_return!(req, env, slug);
     match db::agent_invite_by_id(&c.d1, id).await? {
-        Some(inv) if inv.org_id == c.access.org.id => {
+        Some(inv) if inv.workspace_id == c.access.workspace.id => {
             db::revoke_agent_invite(&c.d1, &inv, &c.user.id).await?
         }
         _ => return review::not_found(),
@@ -340,7 +341,7 @@ pub async fn revoke_invite(req: Request, env: Env, slug: &str, id: &str) -> Resu
     redirect_status(&format!("{}/agents", c.base()), 303, None)
 }
 
-/// `POST /watch/:org/agents/:id/:action`: approve, decline, suspend,
+/// `POST /watch/:workspace/agents/:id/:action`: approve, decline, suspend,
 /// reinstate, key (a new API key), unkey (revoke it).
 pub async fn act(
     mut req: Request,
@@ -355,7 +356,8 @@ pub async fn act(
     let c = ctx_or_return!(req, env, slug);
     let agent = match db::agent_by_id(&c.d1, id).await? {
         Some(a)
-            if a.org_id == c.access.org.id && a.origin() == Some(participants::Origin::Invited) =>
+            if a.workspace_id == c.access.workspace.id
+                && a.origin() == Some(participants::Origin::Invited) =>
         {
             a
         }
@@ -377,7 +379,9 @@ pub async fn act(
             if let Err(e) = names::validate_handle(&handle) {
                 return render(&c, Notice::Error(&e), &draft, 400).await;
             }
-            if handle != agent.handle && db::handle_taken(&c.d1, &agent.org_id, &handle).await? {
+            if handle != agent.handle
+                && db::handle_taken(&c.d1, &agent.workspace_id, &handle).await?
+            {
                 let e = format!("@{handle} is already taken. Pick another.");
                 return render(&c, Notice::Error(&e), &draft, 400).await;
             }

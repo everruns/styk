@@ -26,7 +26,7 @@ version stays readable.
 - **D1 is the source of truth.** `channel_files` is the path tree (one row
   per file, live or deleted); `file_versions` is append-only, one row per
   version, with the op, author, note, line counts and the body's hash.
-- **R2 holds bodies**, keyed `orgs/<org>/blobs/<sha256>`. A version is a
+- **R2 holds bodies**, keyed `orgs/<workspace id>/blobs/<sha256>`. A version is a
   snapshot, and an unchanged body is stored once, so a move or a restore
   costs no bytes. The bucket is never public: bytes leave only through a tool
   or a Watch page that checked access in D1 first.

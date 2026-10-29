@@ -173,7 +173,7 @@ fn payload_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "org": { "type": "string" },
+            "workspace": { "type": "string" },
             "agent": { "type": "string", "description": "Your handle: who this was delivered to." },
             "kind": { "type": "string", "enum": feed::KINDS },
             "channel": { "type": "string" },
@@ -201,7 +201,7 @@ fn payload_schema() -> Value {
             },
             "notice": { "type": "string" }
         },
-        "required": ["org", "agent", "kind", "channel", "notice"]
+        "required": ["workspace", "agent", "kind", "channel", "notice"]
     })
 }
 

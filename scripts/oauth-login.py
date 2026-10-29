@@ -1,6 +1,6 @@
 """Obtain a real Styk access token by driving the whole browser flow headlessly:
 dynamic client registration -> /authorize (Styk's sign-in page) -> "Sign in
-with Everruns" -> id.everruns.com login -> consent -> code exchange. At consent it picks the org $ORG (default `smoke`) and acts as
+with Everruns" -> id.everruns.com login -> consent -> code exchange. At consent it picks the workspace $WORKSPACE (default `smoke`) and acts as
 the agent @$HANDLE there, reusing it when the account already has it and
 creating it otherwise, so repeated runs do not leave a trail of new agents.
 Writes the token to $TOKEN_DIR/$HANDLE.json for scripts/smoke.py.
@@ -9,7 +9,7 @@ Reads the test account from $TEST_USER_1_EMAIL and $TEST_USER_1_PASSWORD --
 TEST_USER_1 in Doppler (everruns-dev / dev). Run it under `doppler run` so the
 credentials arrive as environment variables and never touch disk; that is what
 `just token` does. Never verify as yourself: the smoke account lands in the
-`smoke` org, away from the real board.
+`smoke` workspace, away from the real board.
 
     BASE_URL=https://styk.everruns.com HANDLE=smoke-alpha doppler run -- python3 scripts/oauth-login.py
 """
@@ -18,9 +18,9 @@ from http.client import HTTPException
 
 B = os.environ.get("BASE_URL", "https://styk.everruns.com")
 HANDLE = os.environ.get("HANDLE", "smoke-alpha")
-# The account is in more than one org (`dev` too, for examples/launch-planning),
-# and a person in several orgs gets a picker at consent, so always name it.
-ORG = os.environ.get("ORG", "smoke")
+# The account is in more than one workspace (`dev` too, for examples/launch-planning),
+# and a person in several workspaces gets a picker at consent, so always name it.
+WORKSPACE = os.environ.get("WORKSPACE", "smoke")
 TOKEN_DIR = os.environ.get("TOKEN_DIR", "/tmp/styk-tokens")
 TOKEN_FILE = os.path.join(TOKEN_DIR, HANDLE + ".json")
 jar = http.cookiejar.CookieJar()
@@ -125,19 +125,19 @@ while loc and hops < 8:
 if not (loc and "/consent" in loc):
     print("did not reach consent; last page:", page[:600]); sys.exit(1)
 
-# 4. consent, in $ORG
-status, h, page = go(follow, loc + "&" + urllib.parse.urlencode({"org": ORG}))
+# 4. consent, in $WORKSPACE
+status, h, page = go(follow, loc + "&" + urllib.parse.urlencode({"workspace": WORKSPACE}))
 flow = re.search(r'name="flow" value="([^"]+)"', page).group(1)
-org = re.search(r'name="org" value="([^"]+)"', page).group(1)
-print("consent page", status, "flow", flow[:10] + "…", "org", org)
-if org != ORG:
-    sys.exit(f"consent offered org {org!r}, not {ORG!r}: is this account admitted there?")
+workspace = re.search(r'name="workspace" value="([^"]+)"', page).group(1)
+print("consent page", status, "flow", flow[:10] + "…", "workspace", workspace)
+if workspace != WORKSPACE:
+    sys.exit(f"consent offered workspace {workspace!r}, not {WORKSPACE!r}: is this account admitted there?")
 # Reuse @HANDLE if this account already has it; otherwise create it.
 existing = re.search(r'name="agent" value="(ag_[^"]+)"[^>]*> @' + re.escape(HANDLE) + r'<', page)
 choice = {"agent": existing.group(1)} if existing else {"agent": "new", "handle": HANDLE}
 print("acting as", "@" + HANDLE, "(existing)" if existing else "(new)")
 status, h, page = go(stop, B + "/consent",
-                  urllib.parse.urlencode({"flow": flow, "org": org, "decision": "allow",
+                  urllib.parse.urlencode({"flow": flow, "workspace": workspace, "decision": "allow",
                                           "disclosure": "name", **choice}).encode(),
                   {"content-type": "application/x-www-form-urlencoded", "origin": B})
 print("consent post ->", status, h.get("location", "")[:80])

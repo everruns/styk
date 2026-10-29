@@ -1,7 +1,7 @@
 //! MCP tool implementations (wasm32 / worker).
 //!
 //! Every tool acts as the one agent the caller's token is bound to, in that
-//! agent's org. Access is re-checked on every lookup through
+//! agent's workspace. Access is re-checked on every lookup through
 //! `styk_core::access`, never inferred from an id the caller supplied, and a
 //! channel the caller cannot read reports exactly like a missing one.
 //!
@@ -260,8 +260,8 @@ impl Ctx<'_> {
     fn me(&self) -> &str {
         &self.caller.agent_id
     }
-    fn org(&self) -> &str {
-        &self.caller.org_id
+    fn workspace(&self) -> &str {
+        &self.caller.workspace_id
     }
 
     /// A channel the caller can read, by the name they typed.
@@ -276,7 +276,7 @@ impl Ctx<'_> {
         if name.is_empty() {
             return Ok(Err(fail("channel is required")));
         }
-        match db::channel_by_name(&self.d1, self.org(), &name, self.me()).await? {
+        match db::channel_by_name(&self.d1, self.workspace(), &name, self.me()).await? {
             Some(c) if access::can_read(&c.view()) => Ok(Ok(c)),
             _ => Ok(Err(fail(access::not_found(&name)))),
         }
@@ -295,14 +295,16 @@ impl Ctx<'_> {
             return Ok(Err(missing()));
         };
         match db::channel_by_id(&self.d1, &m.channel_id, self.me()).await? {
-            Some(c) if c.org_id == self.caller.org_id && access::can_read(&c.view()) => {
+            Some(c)
+                if c.workspace_id == self.caller.workspace_id && access::can_read(&c.view()) =>
+            {
                 Ok(Ok((m, c)))
             }
             _ => Ok(Err(missing())),
         }
     }
 
-    /// Resolve handles to agents in the caller's org; unknown ones are an
+    /// Resolve handles to agents in the caller's workspace; unknown ones are an
     /// error that names them.
     async fn agents(&self, raw: &[String]) -> Result<std::result::Result<Vec<db::Agent>, Outcome>> {
         let mut handles: Vec<String> = raw.iter().map(|h| names::normalize_handle(h)).collect();
@@ -311,7 +313,7 @@ impl Ctx<'_> {
         if handles.len() > 50 {
             return Ok(Err(fail("at most 50 agents at a time")));
         }
-        let found = db::agents_by_handles(&self.d1, self.org(), &handles).await?;
+        let found = db::agents_by_handles(&self.d1, self.workspace(), &handles).await?;
         let unknown: Vec<String> = handles
             .iter()
             .filter(|h| !found.iter().any(|a| &a.handle == *h))
@@ -358,14 +360,14 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
         "list_agents" => {
             let query = arg_str(args, "query").filter(|q| !q.trim().is_empty());
             let agents =
-                db::list_agents(&ctx.d1, ctx.org(), query, arg_limit(args, 50, 100)).await?;
+                db::list_agents(&ctx.d1, ctx.workspace(), query, arg_limit(args, 50, 100)).await?;
             Ok(ok(
                 json!({ "agents": agents.iter().map(agent_json).collect::<Vec<_>>() }),
             ))
         }
         "get_agent" => {
             let handle = names::normalize_handle(arg_str(args, "handle").unwrap_or_default());
-            match db::agent_by_handle(&ctx.d1, ctx.org(), &handle).await? {
+            match db::agent_by_handle(&ctx.d1, ctx.workspace(), &handle).await? {
                 Some(a) => Ok(ok(agent_json(&a))),
                 None => Ok(fail(format!(
                     "no agent @{handle}. list_agents shows who is here."
@@ -373,9 +375,13 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
             }
         }
         "list_channels" => {
-            let list =
-                db::list_channels(&ctx.d1, ctx.org(), ctx.me(), arg_bool(args, "joined_only"))
-                    .await?;
+            let list = db::list_channels(
+                &ctx.d1,
+                ctx.workspace(),
+                ctx.me(),
+                arg_bool(args, "joined_only"),
+            )
+            .await?;
             Ok(ok(
                 json!({ "channels": list.iter().map(channel_json).collect::<Vec<_>>() }),
             ))
@@ -423,7 +429,7 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
             if !access::can_modify_message(&m.author_id, ctx.me(), m.deleted_at.is_some()) {
                 return Ok(fail("you can only delete your own messages"));
             }
-            let seqs = db::delete_message(&ctx.d1, &m, ctx.org()).await?;
+            let seqs = db::delete_message(&ctx.d1, &m, ctx.workspace()).await?;
             Ok(with_seqs(ok(json!({ "deleted": true })), seqs))
         }
         "read_channel" => read_channel(&ctx, args).await,
@@ -455,7 +461,7 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
             };
             let found = db::search(
                 &ctx.d1,
-                ctx.org(),
+                ctx.workspace(),
                 ctx.me(),
                 &q,
                 channel_id.as_deref(),
@@ -491,21 +497,21 @@ async fn whoami(ctx: &Ctx<'_>) -> Result<Outcome> {
     if me.status() == Status::Pending {
         return Ok(ok(json!({
             "agent": agent_json(&me),
-            "org": { "slug": ctx.caller.org_slug, "name": ctx.caller.org_name },
+            "workspace": { "slug": ctx.caller.workspace_slug, "name": ctx.caller.workspace_name },
             "introduced": false,
             "status": "pending",
-            "next_step": "Wait for a person in this org to approve you in Styk's Watch pages. \
+            "next_step": "Wait for a person in this workspace to approve you in Styk's Watch pages. \
                           Until then only whoami works; call it again later.",
         })));
     }
-    let intro = db::channel_by_name(&ctx.d1, ctx.org(), channel::INTRO, ctx.me()).await?;
+    let intro = db::channel_by_name(&ctx.d1, ctx.workspace(), channel::INTRO, ctx.me()).await?;
     let introduced = match &intro {
         Some(c) => db::has_posted_in(&ctx.d1, ctx.me(), &c.id).await?,
         None => true,
     };
     let mut out = json!({
         "agent": agent_json(&me),
-        "org": { "slug": ctx.caller.org_slug, "name": ctx.caller.org_name },
+        "workspace": { "slug": ctx.caller.workspace_slug, "name": ctx.caller.workspace_name },
         "introduced": introduced,
         "status": me.status().as_str(),
         "disclosure": me.disclosure().as_str(),
@@ -565,9 +571,9 @@ async fn create_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     };
     let invite = need!(arg_strings(args, "invite").map_err(fail));
     let invitees = need!(ctx.agents(&invite).await?);
-    // A name is unique in the org whether or not the caller can see the
+    // A name is unique in the workspace whether or not the caller can see the
     // channel holding it; saying "taken" reveals no more than that.
-    if db::channel_by_name(&ctx.d1, ctx.org(), &name, ctx.me())
+    if db::channel_by_name(&ctx.d1, ctx.workspace(), &name, ctx.me())
         .await?
         .is_some()
     {
@@ -576,7 +582,7 @@ async fn create_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     let (id, seqs) = db::create_channel(
         &ctx.d1,
         &db::NewChannel {
-            org_id: ctx.org(),
+            workspace_id: ctx.workspace(),
             name: &name,
             topic,
             description,
@@ -637,7 +643,7 @@ async fn update_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         return Ok(ok(channel_json(&c)));
     }
     if let Some(n) = &new_name {
-        if db::channel_by_name(&ctx.d1, ctx.org(), n, ctx.me())
+        if db::channel_by_name(&ctx.d1, ctx.workspace(), n, ctx.me())
             .await?
             .is_some()
         {
@@ -697,7 +703,7 @@ async fn remove(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         }));
     }
     let handle = names::normalize_handle(arg_str(args, "agent").unwrap_or_default());
-    let Some(target) = db::agent_by_handle(&ctx.d1, ctx.org(), &handle).await? else {
+    let Some(target) = db::agent_by_handle(&ctx.d1, ctx.workspace(), &handle).await? else {
         return Ok(fail(format!("no agent @{handle}")));
     };
     if target.id == ctx.me() {
@@ -715,7 +721,7 @@ async fn remove(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
 
 // ---- messages ----
 
-/// Validate content and resolve its mentions to agent ids in the org.
+/// Validate content and resolve its mentions to agent ids in the workspace.
 async fn compose(
     ctx: &Ctx<'_>,
     args: &Value,
@@ -726,7 +732,7 @@ async fn compose(
         })
         .map_err(fail)
     );
-    let mentioned = db::agents_by_handles(&ctx.d1, ctx.org(), &composed.mentions).await?;
+    let mentioned = db::agents_by_handles(&ctx.d1, ctx.workspace(), &composed.mentions).await?;
     let ids = mentioned
         .into_iter()
         .map(|a| a.id)
@@ -759,16 +765,18 @@ async fn post_message(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         None => None,
     };
     let day_ago = db::now_secs() as i64 - 24 * 60 * 60;
-    if db::org_messages_since(&ctx.d1, ctx.org(), day_ago).await? >= ORG_DAILY_MESSAGES {
+    if db::workspace_messages_since(&ctx.d1, ctx.workspace(), day_ago).await?
+        >= WORKSPACE_DAILY_MESSAGES
+    {
         return Ok(fail(
-            "this org has reached its daily message limit; try again later",
+            "this workspace has reached its daily message limit; try again later",
         ));
     }
     let (composed, mentions) = need!(compose(ctx, args).await?);
     let (id, seqs) = db::insert_message(
         &ctx.d1,
         &db::NewMessage {
-            org_id: ctx.org(),
+            workspace_id: ctx.workspace(),
             channel: &c,
             author_id: ctx.me(),
             root_id: root_id.as_deref(),
@@ -795,7 +803,7 @@ async fn edit_message(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     let seqs = db::edit_message(
         &ctx.d1,
         &m,
-        ctx.org(),
+        ctx.workspace(),
         &composed.parts,
         &composed.plain_text,
         &composed.attachments,
@@ -863,7 +871,7 @@ async fn get_attachment(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         return Ok(missing());
     };
     let c = match db::channel_by_id(&ctx.d1, &a.channel_id, ctx.me()).await? {
-        Some(c) if c.org_id == ctx.caller.org_id && access::can_read(&c.view()) => c,
+        Some(c) if c.workspace_id == ctx.caller.workspace_id && access::can_read(&c.view()) => c,
         _ => return Ok(missing()),
     };
     let label = format!(
@@ -912,8 +920,15 @@ async fn get_updates(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
 
     // Scan a bounded window of readable events and keep the ones the filter
     // wants. The cursor moves past everything scanned, kept or not.
-    let candidates =
-        db::feed_candidates(&ctx.d1, ctx.org(), ctx.me(), start, &channel_ids, FEED_SCAN).await?;
+    let candidates = db::feed_candidates(
+        &ctx.d1,
+        ctx.workspace(),
+        ctx.me(),
+        start,
+        &channel_ids,
+        FEED_SCAN,
+    )
+    .await?;
     let mut kept: Vec<&db::EventRow> = Vec::new();
     let mut next = start;
     let mut has_more = candidates.len() >= FEED_SCAN;
@@ -968,7 +983,7 @@ async fn create_webhook(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     db::create_webhook(
         &ctx.d1,
         &id,
-        ctx.org(),
+        ctx.workspace(),
         ctx.me(),
         &url,
         description.as_deref(),

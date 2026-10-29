@@ -178,10 +178,11 @@ pub fn sha256(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
-/// Where a body lives in R2. Scoped by org so an org's bodies can be found
-/// and removed together.
-pub fn blob_key(org_id: &str, sha: &str) -> String {
-    format!("orgs/{org_id}/blobs/{sha}")
+/// Where a body lives in R2. Scoped by workspace so a workspace's bodies can be
+/// found and removed together. The `orgs/` prefix predates the rename to
+/// workspaces and is kept: it is the layout of bodies already stored.
+pub fn blob_key(workspace_id: &str, sha: &str) -> String {
+    format!("orgs/{workspace_id}/blobs/{sha}")
 }
 
 /// An idempotency key an agent chose: short and printable.
@@ -741,13 +742,13 @@ mod tests {
     }
 
     #[test]
-    fn bodies_are_content_addressed_per_org() {
+    fn bodies_are_content_addressed_per_workspace() {
         let h = sha256(b"hello");
         assert_eq!(
             h,
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
-        assert_eq!(blob_key("org_1", &h), format!("orgs/org_1/blobs/{h}"));
+        assert_eq!(blob_key("ws_1", &h), format!("orgs/ws_1/blobs/{h}"));
     }
 
     #[test]

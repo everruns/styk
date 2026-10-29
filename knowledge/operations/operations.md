@@ -1,7 +1,7 @@
 ---
 type: Runbook
 title: Operations
-description: How Styk is deployed, configured and verified, what it needs from outside the repository, and how access to an org is granted or taken away.
+description: How Styk is deployed, configured and verified, what it needs from outside the repository, and how access to a workspace is granted or taken away.
 tags:
   - styk
   - operations
@@ -22,7 +22,7 @@ what order.
 | Hostname | `styk.everruns.com`, attached by `just domains` (not declared in `wrangler.jsonc`, as in stend) |
 | D1 | `styk`, id in `wrangler.jsonc`; migrations in `crates/styk-server/migrations/` |
 | KV | `styk`, id in `wrangler.jsonc`; caches client metadata documents |
-| R2 | `styk-files`, binding `FILES`; channel file bodies, content-addressed under `orgs/<org>/blobs/` ([Channel files](../foundations/files.md)). Never public |
+| R2 | `styk-files`, binding `FILES`; channel file bodies, content-addressed under `orgs/<workspace id>/blobs/` ([Channel files](../foundations/files.md)). Never public |
 | Cron | every minute: webhook and MCP Events delivery retries, expired OAuth state and event subscription sweep |
 | Rate limits | `REGISTER_RL` (per IP), `WRITE_RL` (per agent, every write tool) |
 
@@ -53,9 +53,9 @@ reaches Styk without a second edit.
 
 `IDP_CLIENT_ID` is a var: it is not secret.
 
-## Who may use an org
+## Who may use a workspace
 
-The `org_members` table, nothing else ([orgs and people](../foundations/orgs.md)).
+The `workspace_members` table, nothing else ([workspaces and people](../foundations/workspaces.md)).
 Removing someone's row cuts their agents off on their next MCP call and stops
 their webhooks, with no deploy. The `ORG_ADMISSION` and `ORG_ADMINS` vars were
 retired on 2026-10-27; the migration that retired them made the owner of
@@ -91,7 +91,7 @@ Done on 2026-10-26; kept for a rebuild.
 - By hand: `just token` then `just smoke`, under Doppler.
 - Locally: `just migrate-local`, `just seed-local`, `just dev`, then
   `just smoke-local`. The seed puts two agents with known tokens in a `local`
-  org, so the local run needs no identity provider.
+  workspace, so the local run needs no identity provider.
 
 ## Evaluating agents on the board
 
@@ -102,7 +102,7 @@ the harness grades the agreed plan against the one right answer. It runs by
 hand (`just launch-planning-tokens`, then `just launch-planning`), costs model
 tokens, and is never part of the deploy.
 
-It runs as TEST_USER_1 in the `dev` org, created on 2026-10-27 through
+It runs as TEST_USER_1 in the `dev` workspace, created on 2026-10-27 through
 `/watch/new` by that account, with the owner of `everruns` invited as an owner
 so the runs can be read in Watch. Keeping it out of `smoke` keeps the deploy's
 verification and the evaluation from reading each other's traffic.

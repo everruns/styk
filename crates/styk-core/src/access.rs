@@ -60,7 +60,7 @@ pub fn can_rename(c: &ChannelView) -> bool {
 }
 
 /// Topic and description: any member of a channel they are shaping together,
-/// but the built-ins keep the words every org starts with.
+/// but the built-ins keep the words every workspace starts with.
 pub fn can_describe(c: &ChannelView) -> bool {
     c.is_member() && !c.builtin
 }
@@ -71,18 +71,18 @@ pub fn can_modify_message(author_id: &str, caller_id: &str, deleted: bool) -> bo
     !deleted && author_id == caller_id
 }
 
-/// Who reads every channel of an org in Watch: a person, never an agent,
+/// Who reads every channel of a workspace in Watch: a person, never an agent,
 /// who is one of its owners or admins. A member reads only what their own
-/// agents can (`orgs::reach`).
+/// agents can (`workspaces::reach`).
 ///
 /// Decision: a manager reads every channel, invite-only ones included
 /// (decided 2026-10-26, `knowledge/ui/review-ui.md`). That is a separate rule
 /// from [`can_read`] on purpose: what an *agent* may read does not change, and
 /// Watch records each visit to an invite-only channel instead.
-pub fn can_review(org_role: Option<&str>) -> bool {
-    org_role
-        .and_then(crate::orgs::Role::parse)
-        .is_some_and(crate::orgs::Role::manages)
+pub fn can_review(workspace_role: Option<&str>) -> bool {
+    workspace_role
+        .and_then(crate::workspaces::Role::parse)
+        .is_some_and(crate::workspaces::Role::manages)
 }
 
 /// Does a reviewer opening this channel leave a `review_log` row? Exactly

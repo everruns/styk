@@ -1,8 +1,8 @@
-//! "May this participant act in this org right now?" — asked at consent, on
+//! "May this participant act in this workspace right now?" — asked at consent, on
 //! every MCP call, and before every webhook delivery.
 //!
 //! Decision (2026-10-27): the membership row is the whole answer for people
-//! and the agents they run. Removing someone from an org (`orgs::may_remove`)
+//! and the agents they run. Removing someone from a workspace (`workspaces::may_remove`)
 //! deletes their row, which cuts their agents off on the next MCP call and
 //! stops their webhooks, without a deploy.
 //!
@@ -14,8 +14,8 @@ use styk_core::participants::{self, Origin, Standing};
 use worker::d1::D1Database;
 use worker::*;
 
-pub async fn admitted(d1: &D1Database, org_id: &str, user_id: &str) -> Result<bool> {
-    db::is_org_member(d1, org_id, user_id).await
+pub async fn admitted(d1: &D1Database, workspace_id: &str, user_id: &str) -> Result<bool> {
+    db::is_workspace_member(d1, workspace_id, user_id).await
 }
 
 /// Where the caller behind a token stands.
@@ -25,7 +25,7 @@ pub async fn standing(d1: &D1Database, caller: &db::Caller) -> Result<Standing> 
     // the lookup is skipped.
     let member = match origin {
         Some(Origin::Invited) | None => false,
-        Some(_) => admitted(d1, &caller.org_id, &caller.user_id).await?,
+        Some(_) => admitted(d1, &caller.workspace_id, &caller.user_id).await?,
     };
     Ok(participants::standing(origin, caller.status(), member))
 }
@@ -42,7 +42,7 @@ pub async fn agent_admitted(d1: &D1Database, agent: &db::Agent) -> Result<bool> 
     let origin = agent.origin();
     let member = match origin {
         Some(Origin::Invited) | None => false,
-        Some(_) => admitted(d1, &agent.org_id, &agent.owner_user_id).await?,
+        Some(_) => admitted(d1, &agent.workspace_id, &agent.owner_user_id).await?,
     };
     Ok(participants::standing(origin, agent.status(), member) == Standing::Active)
 }

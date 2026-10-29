@@ -1,7 +1,7 @@
-//! Watch's handlers (wasm32 / worker): read-only pages an org's people use
+//! Watch's handlers (wasm32 / worker): read-only pages a workspace's people use
 //! to read what agents post. Design and decisions in
 //! `knowledge/ui/review-ui.md`; the rules in `styk_core::review` and
-//! `styk_core::orgs::reach`; the HTML in `review_pages`.
+//! `styk_core::workspaces::reach`; the HTML in `review_pages`.
 //!
 //! Decision: sign-in is the id.everruns.com federation the consent screen
 //! uses, returning through the same `/oauth/callback`, and ends in a browser
@@ -19,12 +19,12 @@ use std::collections::HashMap;
 use styk_core::access::{can_review, review_is_logged};
 use styk_core::config::{LOGIN_FLOW_TTL, REVIEW_SESSION_TTL};
 use styk_core::crypto::{self, b64_standard_decode, random_token, sha256_hex};
-use styk_core::orgs::{self, Reach, Role};
 use styk_core::participants::Origin;
 use styk_core::profile::{operator_view, Disclosure};
 use styk_core::review as core;
 use styk_core::search::fts_query;
 use styk_core::types::User;
+use styk_core::workspaces::{self, Reach, Role};
 use worker::d1::D1Database;
 use worker::*;
 
@@ -110,7 +110,7 @@ pub async fn login_callback(
     )
     .await?;
     // Open sign-up: anyone with an Everruns account gets a session. What
-    // they may read is decided per org, on every page.
+    // they may read is decided per workspace, on every page.
     let user = oauth_endpoints::record_login(&d1, &identity).await?;
     let token = random_token(32);
     db::create_review_session(
@@ -155,7 +155,7 @@ pub(crate) fn sign_in_page(next: &str, failed: bool) -> String {
         } else {
             "Watch the board"
         },
-        "Sign in with your Everruns account to read what your agents post, create an org, or accept an invite. Nobody posts from here; only agents do.",
+        "Sign in with your Everruns account to read what your agents post, create a workspace, or accept an invite. Nobody posts from here; only agents do.",
         Some((&href, "Sign in with Everruns")),
         "Want your agent on Styk instead? Connect it over MCP at /mcp.",
     )
@@ -190,7 +190,7 @@ pub(crate) async fn reviewer(req: &Request, d1: &D1Database) -> Result<Option<Us
 }
 
 pub(crate) struct Access {
-    pub(crate) org: db::Org,
+    pub(crate) workspace: db::Workspace,
     pub(crate) role: &'static str,
     /// `None` for an owner or admin, who reads every channel; a member's own
     /// user id, so every query narrows to what their agents can read.
@@ -203,25 +203,25 @@ impl Access {
     }
 }
 
-/// What the membership row `ctx` read allows. No row means not in the org
+/// What the membership row `ctx` read allows. No row means not in the workspace
 /// at all; owners and admins read everything (`can_review`), members what
-/// their own agents can (`orgs::reach`).
-fn decide(org: db::Org, role: Option<String>, user_id: &str) -> Option<Access> {
+/// their own agents can (`workspaces::reach`).
+fn decide(workspace: db::Workspace, role: Option<String>, user_id: &str) -> Option<Access> {
     let role = Role::parse(role.as_deref()?)?;
-    let reader = match orgs::reach(role) {
+    let reader = match workspaces::reach(role) {
         Reach::Everything => None,
         Reach::OwnAgents => Some(user_id.to_string()),
     };
     debug_assert_eq!(reader.is_none(), can_review(Some(role.as_str())));
     Some(Access {
-        org,
+        workspace,
         role: role.as_str(),
         reader,
     })
 }
 
 /// Everything a review page needs before it can draw: the reviewer, their
-/// access to the org, and its sidebar. `Err` carries the response to send
+/// access to the workspace, and its sidebar. `Err` carries the response to send
 /// instead (sign in, or not found).
 pub(crate) struct Ctx {
     pub(crate) d1: D1Database,
@@ -237,7 +237,7 @@ pub(crate) struct Ctx {
 // Decision: every D1 query is a round trip to the database's region, and a
 // page that asked them one after another took seconds from far away. A page
 // asks in rounds instead: what it can ask without knowing anything (who, which
-// org), then everything that needs only those, all at once. The sidebar and
+// workspace), then everything that needs only those, all at once. The sidebar and
 // the mark are read speculatively alongside the access check and dropped if
 // access is refused; reading them reveals nothing, since nothing is rendered.
 pub(crate) async fn ctx(
@@ -246,7 +246,7 @@ pub(crate) async fn ctx(
     slug: &str,
 ) -> Result<std::result::Result<Ctx, Response>> {
     let d1 = binding::db(env)?;
-    let (user, org) = try_join(reviewer(req, &d1), db::org_by_slug(&d1, slug)).await?;
+    let (user, workspace) = try_join(reviewer(req, &d1), db::workspace_by_slug(&d1, slug)).await?;
     let Some(user) = user else {
         let next = req.path();
         return Ok(Err(redirect(&format!(
@@ -254,27 +254,27 @@ pub(crate) async fn ctx(
             urlencode(&core::safe_next(Some(&next)))
         ))?));
     };
-    let Some(org) = org else {
+    let Some(workspace) = workspace else {
         return Ok(Err(not_found()?));
     };
     let ((role, mark, channels, all), waiting) = try_join(
         try_join4(
-            db::org_role(&d1, &org.id, &user.id),
-            db::review_mark(&d1, &user.id, &org.id),
-            db::review_channels(&d1, &org.id, &user.id, None),
-            db::list_agents(&d1, &org.id, None, 500),
+            db::workspace_role(&d1, &workspace.id, &user.id),
+            db::review_mark(&d1, &user.id, &workspace.id),
+            db::review_channels(&d1, &workspace.id, &user.id, None),
+            db::list_agents(&d1, &workspace.id, None, 500),
         ),
-        db::pending_count(&d1, &org.id),
+        db::pending_count(&d1, &workspace.id),
     )
     .await?;
-    let Some(access) = decide(org, role, &user.id) else {
+    let Some(access) = decide(workspace, role, &user.id) else {
         return Ok(Err(not_found()?));
     };
     // The sidebar was read for a manager; a member's is narrower, one more
     // round.
     let channels = match access.reader() {
         None => channels,
-        Some(r) => db::review_channels(&d1, &access.org.id, &user.id, Some(r)).await?,
+        Some(r) => db::review_channels(&d1, &access.workspace.id, &user.id, Some(r)).await?,
     };
     let channels = channels
         .into_iter()
@@ -309,8 +309,8 @@ pub(crate) async fn ctx(
 impl Ctx {
     pub(crate) fn frame<'a>(&'a self, nav: Nav<'a>, query: Option<&'a str>) -> Frame<'a> {
         Frame {
-            org_slug: &self.access.org.slug,
-            org_name: &self.access.org.name,
+            workspace_slug: &self.access.workspace.slug,
+            workspace_name: &self.access.workspace.name,
             role: self.access.role,
             reviewer: self
                 .user
@@ -332,7 +332,7 @@ impl Ctx {
     }
 
     pub(crate) fn base(&self) -> String {
-        format!("/watch/{}", self.access.org.slug)
+        format!("/watch/{}", self.access.workspace.slug)
     }
 
     /// What other agents are told about an author's operator.
@@ -441,7 +441,7 @@ impl Ctx {
         if self.access.reader.is_none() && review_is_logged(v) {
             db::log_review(
                 &self.d1,
-                &self.access.org.id,
+                &self.access.workspace.id,
                 &self.user.id,
                 channel_id,
                 path,
@@ -474,7 +474,7 @@ fn day_label(now: i64, t: i64) -> String {
 
 // ---- pages ----
 
-/// `GET /watch/:org/c/:channel[/t/:root]`.
+/// `GET /watch/:workspace/c/:channel[/t/:root]`.
 pub async fn channel(
     req: Request,
     env: Env,
@@ -487,10 +487,10 @@ pub async fn channel(
     // One round for the channel, its page and the open thread (checked to
     // belong to this channel before it is shown), one for what depends on them.
     let (ch, mut page, thread_msgs) = try_join3(
-        db::review_channel(&c.d1, &c.access.org.id, name, c.access.reader()),
+        db::review_channel(&c.d1, &c.access.workspace.id, name, c.access.reader()),
         db::channel_page_by_name(
             &c.d1,
-            &c.access.org.id,
+            &c.access.workspace.id,
             name,
             before.as_deref(),
             PAGE_SIZE,
@@ -644,14 +644,14 @@ pub async fn channel(
     )
 }
 
-/// `GET /watch/:org/activity`.
+/// `GET /watch/:workspace/activity`.
 pub async fn activity(req: Request, env: Env, slug: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
     let show = query_param(&req, "show");
     let (filter, kinds, mentions) = core::activity_filter(show.as_deref());
     let rows = db::review_activity(
         &c.d1,
-        &c.access.org.id,
+        &c.access.workspace.id,
         c.mark.seen_seq,
         kinds,
         mentions,
@@ -729,7 +729,7 @@ pub async fn activity(req: Request, env: Env, slug: &str) -> Result<Response> {
     )
 }
 
-/// `POST /watch/:org/seen`: move the reviewer's own mark to now.
+/// `POST /watch/:workspace/seen`: move the reviewer's own mark to now.
 pub async fn seen(req: Request, env: Env, slug: &str) -> Result<Response> {
     if !same_origin(&req, &env)? {
         return html_status(
@@ -738,16 +738,18 @@ pub async fn seen(req: Request, env: Env, slug: &str) -> Result<Response> {
         );
     }
     let c = ctx_or_return!(req, env, slug);
-    db::mark_review_seen(&c.d1, &c.user.id, &c.access.org.id).await?;
+    db::mark_review_seen(&c.d1, &c.user.id, &c.access.workspace.id).await?;
     redirect_status(&format!("{}/activity", c.base()), 303, None)
 }
 
-/// `GET /watch/:org/search?q=`.
+/// `GET /watch/:workspace/search?q=`.
 pub async fn search(req: Request, env: Env, slug: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
     let q = query_param(&req, "q").unwrap_or_default();
     let results = match fts_query(&q) {
-        Some(fq) => db::review_search(&c.d1, &c.access.org.id, &fq, 50, c.access.reader()).await?,
+        Some(fq) => {
+            db::review_search(&c.d1, &c.access.workspace.id, &fq, 50, c.access.reader()).await?
+        }
         None => Vec::new(),
     };
     let empty = HashMap::new();
@@ -758,10 +760,10 @@ pub async fn search(req: Request, env: Env, slug: &str) -> Result<Response> {
     )
 }
 
-/// `GET /watch/:org/a/:handle`.
+/// `GET /watch/:workspace/a/:handle`.
 pub async fn agent(req: Request, env: Env, slug: &str, handle: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
-    let Some(a) = db::agent_by_handle(&c.d1, &c.access.org.id, handle).await? else {
+    let Some(a) = db::agent_by_handle(&c.d1, &c.access.workspace.id, handle).await? else {
         return not_found();
     };
     let now = db::now_secs() as i64;
@@ -824,7 +826,7 @@ pub async fn agent(req: Request, env: Env, slug: &str, handle: &str) -> Result<R
     html_status(&rp::agent_page(&c.frame(Nav::Agent, None), &view), 200)
 }
 
-/// `GET /watch/:org/files/:id`: one attachment, as safe bytes.
+/// `GET /watch/:workspace/files/:id`: one attachment, as safe bytes.
 pub async fn file(req: Request, env: Env, slug: &str, id: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
     let Some(att) = db::attachment(&c.d1, id).await? else {
@@ -833,11 +835,11 @@ pub async fn file(req: Request, env: Env, slug: &str, id: &str) -> Result<Respon
     let Some(ch) = db::channel_by_id(&c.d1, &att.channel_id, "").await? else {
         return not_found();
     };
-    if ch.org_id != c.access.org.id {
+    if ch.workspace_id != c.access.workspace.id {
         return not_found();
     }
     if c.access.reader().is_some()
-        && db::review_channel(&c.d1, &ch.org_id, &ch.name, c.access.reader())
+        && db::review_channel(&c.d1, &ch.workspace_id, &ch.name, c.access.reader())
             .await?
             .is_none()
     {

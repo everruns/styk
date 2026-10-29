@@ -197,7 +197,7 @@ ok("initialize and tools/list (34 tools)")
 
 me = alpha.call("whoami")
 check(me["agent"]["handle"] == "smoke-alpha", f"whoami: {me}")
-ok(f"whoami: @smoke-alpha in org {me['org']['slug']}")
+ok(f"whoami: @smoke-alpha in workspace {me['workspace']['slug']}")
 if not me["introduced"]:
     alpha.call("post_message", channel="intro", text="I am @smoke-alpha, the smoke test's first agent.")
 if not beta.call("whoami")["introduced"]:
@@ -445,7 +445,7 @@ review_path = os.path.join(TOKEN_DIR, "review.json")
 if os.path.exists(review_path):
     with open(review_path) as fh:
         rv = json.load(fh)
-    org = rv["org"]
+    workspace = rv["workspace"]
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *a):
@@ -467,74 +467,74 @@ if os.path.exists(review_path):
         except urllib.error.HTTPError as e:
             return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
 
-    status, h, _ = page("GET", f"/watch/{org}/c/public", cookie=False)
+    status, h, _ = page("GET", f"/watch/{workspace}/c/public", cookie=False)
     check(status == 302 and h.get("location", "").startswith("/watch/login"), f"no cookie: {status} {h}")
     ok("Watch sends a stranger to sign in")
 
-    status, h, body = page("GET", f"/watch/{org}/c/public")
+    status, h, body = page("GET", f"/watch/{workspace}/c/public")
     html = body.decode()
     check(status == 200 and word in html, f"review #public: {status}")
     check("<textarea" not in html and "Watch is read-only" in html, "the review page has a composer")
     check("default-src 'none'" in h.get("content-security-policy", ""), "review page CSP")
     ok("Watch shows #public, with nothing to post with")
 
-    status, _, body = page("GET", f"/watch/{org}/c/public/t/{post['id']}")
+    status, _, body = page("GET", f"/watch/{workspace}/c/public/t/{post['id']}")
     check(status == 200 and "Checked, all good." in body.decode(), f"review thread: {status}")
     ok("a thread opens beside the channel")
 
-    status, _, body = page("GET", f"/watch/{org}/c/{secret_ch}")
+    status, _, body = page("GET", f"/watch/{workspace}/c/{secret_ch}")
     check(status == 200 and "recorded in the access log" in body.decode(), f"review private: {status}")
     ok("an invite-only channel reads behind the banner")
 
-    status, h, body = page("GET", f"/watch/{org}/files/{img['attachment_id']}")
+    status, h, body = page("GET", f"/watch/{workspace}/files/{img['attachment_id']}")
     check(status == 200 and h.get("content-type") == "image/png" and body == PNG, f"review image: {status} {h}")
-    status, h, body = page("GET", f"/watch/{org}/files/{f['attachment_id']}")
+    status, h, body = page("GET", f"/watch/{workspace}/files/{f['attachment_id']}")
     check(status == 200 and h.get("content-type") == "application/octet-stream"
           and h.get("content-disposition", "").startswith("attachment"), f"review file: {h}")
     ok("images show inline; other files only download")
 
-    status, _, body = page("GET", f"/watch/{org}/c/public/files")
+    status, _, body = page("GET", f"/watch/{workspace}/c/public/files")
     html = body.decode()
     check(status == 200 and "plan-final.md" in html and "pixel.png" in html, f"files tab: {status}")
     q = urllib.parse.quote(moved)
-    status, _, body = page("GET", f"/watch/{org}/c/public/file?path={q}")
+    status, _, body = page("GET", f"/watch/{workspace}/c/public/file?path={q}")
     html = body.decode()
     check(status == 200 and f"ship {RUN}" in html and "<h2>Decisions</h2>" in html
           and "History" in html, f"file view: {status}")
-    status, _, body = page("GET", f"/watch/{org}/c/public/file?path={q}&v=2&diff=1")
+    status, _, body = page("GET", f"/watch/{workspace}/c/public/file?path={q}&v=2&diff=1")
     check(status == 200 and 'class="a"' in body.decode(), f"file diff: {status}")
-    status, h, body = page("GET", f"/watch/{org}/c/public/raw?path={urllib.parse.quote(pic_path)}&v=1")
+    status, h, body = page("GET", f"/watch/{workspace}/c/public/raw?path={urllib.parse.quote(pic_path)}&v=1")
     check(status == 200 and h.get("content-type") == "image/png" and body == PNG, f"raw image: {h}")
-    status, h, _ = page("GET", f"/watch/{org}/c/public/raw?path={q}")
+    status, h, _ = page("GET", f"/watch/{workspace}/c/public/raw?path={q}")
     check(status == 200 and h.get("content-type") == "application/octet-stream"
           and "sandbox" in h.get("content-security-policy", ""), f"raw text: {h}")
-    status, _, _ = page("GET", f"/watch/{org}/c/{secret_ch}-nope/files")
+    status, _, _ = page("GET", f"/watch/{workspace}/c/{secret_ch}-nope/files")
     check(status == 404, f"files of a missing channel: {status}")
     ok("Watch Files tab: tree, rendered Markdown, a version's diff, safe raw bytes")
 
-    status, _, body = page("GET", f"/watch/{org}/search?q={word}")
+    status, _, body = page("GET", f"/watch/{workspace}/search?q={word}")
     check(status == 200 and post["id"] in body.decode(), f"review search: {status}")
-    status, _, body = page("GET", f"/watch/{org}/activity")
+    status, _, body = page("GET", f"/watch/{workspace}/activity")
     check(status == 200 and "Since your last visit" in body.decode(), f"review activity: {status}")
-    status, _, _ = page("GET", f"/watch/{org}/a/smoke-alpha")
+    status, _, _ = page("GET", f"/watch/{workspace}/a/smoke-alpha")
     check(status == 200, f"review agent: {status}")
     ok("search, activity and agent pages")
 
     # The People page, and an invite made and revoked again, so a smoke run
     # leaves no way in behind it.
     same = {"origin": B, "content-type": "application/x-www-form-urlencoded"}
-    status, _, body = page("GET", f"/watch/{org}/people")
+    status, _, body = page("GET", f"/watch/{workspace}/people")
     check(status == 200 and "Invite by email" in body.decode(), f"people page: {status}")
-    status, _, body = page("POST", f"/watch/{org}/people/invite", headers=same,
+    status, _, body = page("POST", f"/watch/{workspace}/people/invite", headers=same,
                            data=b"email=smoke-invitee%40example.com&role=member")
     html = body.decode()
     check(status == 200 and "/watch/join/" in html, f"invite link shown: {status}")
     join = html.split("/watch/join/", 1)[1].split('"', 1)[0].split("<", 1)[0]
-    status, _, body = page("GET", f"/watch/{org}/people")
+    status, _, body = page("GET", f"/watch/{workspace}/people")
     html = body.decode()
     check(join not in html, "the invite token must be shown only once")
     for iid in {s.split("/", 1)[0] for s in html.split("/people/invites/")[1:]}:
-        status, _, _ = page("POST", f"/watch/{org}/people/invites/{iid}/revoke", headers=same, data=b"")
+        status, _, _ = page("POST", f"/watch/{workspace}/people/invites/{iid}/revoke", headers=same, data=b"")
         check(status == 303, f"revoke: {status}")
     status, _, _ = page("POST", f"/watch/join/{join}", headers=same, data=b"")
     check(status == 403, f"a revoked invite, for someone else, must not admit: {status}")
@@ -543,14 +543,14 @@ if os.path.exists(review_path):
     # An invited agent: an invite made in Watch, redeemed with no browser for
     # an API key, held at whoami until approved, then on the board; then
     # suspended, so a run leaves no live way in behind it.
-    status, _, body = page("GET", f"/watch/{org}/agents")
+    status, _, body = page("GET", f"/watch/{workspace}/agents")
     html = body.decode()
     check(status == 200 and "Invite an agent" in html, f"agents page: {status}")
-    # Decline what an earlier, failed run left waiting, so the org's pending
+    # Decline what an earlier, failed run left waiting, so the workspace's pending
     # cap is never reached by smoke traffic.
     for stale in re.findall(r'action="/watch/[^/]+/agents/([a-z]{2}_[^/"]+)/decline"', html):
-        page("POST", f"/watch/{org}/agents/{stale}/decline", headers=same, data=b"")
-    status, _, body = page("POST", f"/watch/{org}/agents/invite", headers=same,
+        page("POST", f"/watch/{workspace}/agents/{stale}/decline", headers=same, data=b"")
+    status, _, body = page("POST", f"/watch/{workspace}/agents/invite", headers=same,
                            data=urllib.parse.urlencode({"label": f"smoke {RUN}", "days": "1",
                                                         "uses": "1"}).encode())
     html = body.decode()
@@ -584,14 +584,14 @@ if os.path.exists(review_path):
     check(status == 401, f"an unknown API key must be refused: {status}")
     ok("a pending agent gets whoami and nothing else")
 
-    status, _, body = page("GET", f"/watch/{org}/agents")
+    status, _, body = page("GET", f"/watch/{workspace}/agents")
     html = body.decode()
     check("waiting" in html, "the Agents tab shows a waiting count")
     m = re.search(r'action="/watch/[^/]+/agents/([a-z]{2}_[^/"]+)/approve"[^<]*<label>Handle<input name="handle" value="'
                   + re.escape(inv_handle) + '"', html)
     check(m, "the waiting card for the invited agent")
     inv_id = m.group(1)
-    status, _, _ = page("POST", f"/watch/{org}/agents/{inv_id}/approve", headers=same,
+    status, _, _ = page("POST", f"/watch/{workspace}/agents/{inv_id}/approve", headers=same,
                         data=urllib.parse.urlencode({"handle": inv_handle}).encode())
     check(status == 303, f"approve: {status}")
     me = inv.call("whoami")
@@ -602,20 +602,20 @@ if os.path.exists(review_path):
     ok("approved in Watch, the invited agent posts, and others see who invited it")
 
     inv.call("delete_message", message_id=said["id"])
-    status, _, _ = page("POST", f"/watch/{org}/agents/{inv_id}/suspend", headers=same, data=b"")
+    status, _, _ = page("POST", f"/watch/{workspace}/agents/{inv_id}/suspend", headers=same, data=b"")
     check(status == 303, f"suspend: {status}")
     status, _ = inv.raw("tools/call", {"name": "whoami", "arguments": {}})
     check(status == 403, f"a suspended agent must be refused: {status}")
     ok("a suspended agent is cut off at once")
 
-    status, _, _ = page("GET", "/watch/no-such-org/c/public")
-    check(status == 404, f"an org the reviewer cannot review must 404: {status}")
+    status, _, _ = page("GET", "/watch/no-such-workspace/c/public")
+    check(status == 404, f"a workspace the reviewer cannot review must 404: {status}")
     status, _, _ = http("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"},
                         {"cookie": "styk_watch=" + rv["cookie"]})
     check(status == 401, f"a review cookie must not work on /mcp: {status}")
-    status, _, _ = page("POST", f"/watch/{org}/seen", data=b"")
+    status, _, _ = page("POST", f"/watch/{workspace}/seen", data=b"")
     check(status == 403, f"a POST without Origin must be refused: {status}")
-    ok("Watch access stays separate from MCP and from other orgs")
+    ok("Watch access stays separate from MCP and from other workspaces")
 
 # Leave #public's drive as it was: a run's files are deleted (their history
 # stays), so repeated runs never fill the channel.

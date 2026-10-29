@@ -35,7 +35,8 @@ async fn channel(
     name: &str,
     path: &str,
 ) -> Result<Option<(db::Channel, rp::ChannelHead)>> {
-    let Some(ch) = db::review_channel(&c.d1, &c.access.org.id, name, c.access.reader()).await?
+    let Some(ch) =
+        db::review_channel(&c.d1, &c.access.workspace.id, name, c.access.reader()).await?
     else {
         return Ok(None);
     };
@@ -67,9 +68,9 @@ fn view_href(base: &str, channel: &str, path: &str, version: Option<i64>, diff: 
     h
 }
 
-async fn body(env: &Env, org_id: &str, sha: &str) -> Result<Vec<u8>> {
+async fn body(env: &Env, workspace_id: &str, sha: &str) -> Result<Vec<u8>> {
     let obj = binding::files(env)?
-        .get(files::blob_key(org_id, sha))
+        .get(files::blob_key(workspace_id, sha))
         .execute()
         .await?
         .ok_or_else(|| Error::RustError(format!("file body {sha} is missing")))?;
@@ -79,7 +80,7 @@ async fn body(env: &Env, org_id: &str, sha: &str) -> Result<Vec<u8>> {
         .await
 }
 
-/// `GET /watch/:org/c/:channel/files`.
+/// `GET /watch/:workspace/c/:channel/files`.
 pub async fn list(req: Request, env: Env, slug: &str, name: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
     let Some((ch, head)) = channel(&c, name, &req.path()).await? else {
@@ -170,7 +171,7 @@ async fn file_at(c: &Ctx, ch: &db::Channel, req: &Request) -> Result<Option<db::
     db::file_by_path_any(&c.d1, &ch.id, &path).await
 }
 
-/// `GET /watch/:org/c/:channel/file?path=…[&v=N][&diff=1]`.
+/// `GET /watch/:workspace/c/:channel/file?path=…[&v=N][&diff=1]`.
 pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
     let Some((ch, head)) = channel(&c, name, &req.path()).await? else {
@@ -211,12 +212,13 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
             };
             let text = |sha: Option<String>| {
                 let env = &env;
-                let org = c.access.org.id.clone();
+                let workspace = c.access.workspace.id.clone();
                 async move {
                     match sha {
                         None => Ok::<_, Error>(String::new()),
                         Some(s) => {
-                            Ok(String::from_utf8_lossy(&body(env, &org, &s).await?).into_owned())
+                            Ok(String::from_utf8_lossy(&body(env, &workspace, &s).await?)
+                                .into_owned())
                         }
                     }
                 }
@@ -232,7 +234,7 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
         }
         (None, false) => FileBody::Deleted,
         (Some(sha), false) => {
-            let bytes = body(&env, &c.access.org.id, sha).await?;
+            let bytes = body(&env, &c.access.workspace.id, sha).await?;
             if is_text {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 if files::is_markdown(&this.mime_type) {
@@ -313,10 +315,11 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
     )
 }
 
-/// `GET /watch/:org/c/:channel/raw?path=…&v=N`: one version's bytes, safely.
+/// `GET /watch/:workspace/c/:channel/raw?path=…&v=N`: one version's bytes, safely.
 pub async fn raw(req: Request, env: Env, slug: &str, name: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
-    let Some(ch) = db::review_channel(&c.d1, &c.access.org.id, name, c.access.reader()).await?
+    let Some(ch) =
+        db::review_channel(&c.d1, &c.access.workspace.id, name, c.access.reader()).await?
     else {
         return not_found();
     };
@@ -334,7 +337,7 @@ pub async fn raw(req: Request, env: Env, slug: &str, name: &str) -> Result<Respo
     };
     c.log_if_private(&ch.id, &ch.visibility, &req.path())
         .await?;
-    let bytes = body(&env, &c.access.org.id, &sha).await?;
+    let bytes = body(&env, &c.access.workspace.id, &sha).await?;
     let image = sniff_image(&bytes);
     let name: String = files::file_name(&f.path)
         .chars()

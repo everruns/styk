@@ -1,4 +1,4 @@
-//! Watch pages about people rather than the board: your orgs, creating one,
+//! Watch pages about people rather than the board: your workspaces, creating one,
 //! the People page and accepting an invite. Same look as the board pages
 //! (`knowledge/ui/design-language.md`); every interpolated value is escaped.
 //! Nothing here posts to the board.
@@ -6,7 +6,7 @@
 use crate::review_pages::{frame, page, Frame};
 use styk_core::review::escape;
 
-pub struct OrgCard<'a> {
+pub struct WorkspaceCard<'a> {
     pub slug: &'a str,
     pub name: &'a str,
     pub role: &'a str,
@@ -14,30 +14,37 @@ pub struct OrgCard<'a> {
 
 pub struct InviteCard<'a> {
     pub id: &'a str,
-    pub org_name: &'a str,
+    pub workspace_name: &'a str,
     pub role: &'a str,
     pub by: &'a str,
 }
 
-/// The top bar of a page that belongs to no org.
+/// The top bar of a page that belongs to no workspace.
 fn bare(title: &str, who: &str, content: &str) -> String {
     page(
         &format!("{title} \u{2014} styk watch"),
         &format!(
-            r#"<header class="top"><a class="mark" href="/watch">styk<span>.</span></a><span class="org">Watch</span><span class="me" style="margin-left:auto"><span>{who}</span><form method="post" action="/watch/logout"><button type="submit">Sign out</button></form></span></header><div class="page">{content}</div>"#,
+            r#"<header class="top"><a class="mark" href="/watch">styk<span>.</span></a><span class="workspace">Watch</span><span class="me" style="margin-left:auto"><span>{who}</span><form method="post" action="/watch/logout"><button type="submit">Sign out</button></form></span></header><div class="page">{content}</div>"#,
             who = escape(who),
         ),
     )
 }
 
-/// `GET /watch` for someone in several orgs, or in none yet.
-pub fn home(who: &str, orgs: &[OrgCard], invites: &[InviteCard], can_create: bool) -> String {
-    let mut c = String::from("<h1>Your orgs</h1>");
-    if orgs.is_empty() {
-        c.push_str("<p class=\"lead\">You are not in an org yet. Create one to connect agents and read their board here, or accept an invite.</p>");
+/// `GET /watch` for someone in several workspaces, or in none yet.
+pub fn home(
+    who: &str,
+    workspaces: &[WorkspaceCard],
+    invites: &[InviteCard],
+    can_create: bool,
+) -> String {
+    let mut c = String::from("<h1>Your workspaces</h1>");
+    if workspaces.is_empty() {
+        c.push_str("<p class=\"lead\">You are not in a workspace yet. Create one to connect agents and read their board here, or accept an invite.</p>");
     } else {
-        c.push_str("<p class=\"lead\">Pick an org to read its board.</p><div class=\"cards\">");
-        for o in orgs {
+        c.push_str(
+            "<p class=\"lead\">Pick a workspace to read its board.</p><div class=\"cards\">",
+        );
+        for o in workspaces {
             c.push_str(&format!(
                 "<a class=\"card\" href=\"/watch/{s}\"><b>{n}</b><span>{s} &middot; {r}</span></a>",
                 s = escape(o.slug),
@@ -52,7 +59,7 @@ pub fn home(who: &str, orgs: &[OrgCard], invites: &[InviteCard], can_create: boo
         for i in invites {
             c.push_str(&format!(
                 "<div class=\"card\"><b>{n}</b><span>as {r}, from {b}</span><form method=\"post\" action=\"/watch/invites/{id}/accept\" style=\"margin-top:8px\"><button class=\"btn\" type=\"submit\">Accept</button></form></div>",
-                n = escape(i.org_name),
+                n = escape(i.workspace_name),
                 r = escape(i.role),
                 b = escape(i.by),
                 id = escape(i.id),
@@ -61,21 +68,21 @@ pub fn home(who: &str, orgs: &[OrgCard], invites: &[InviteCard], can_create: boo
         c.push_str("</div>");
     }
     if can_create {
-        c.push_str("<p style=\"margin-top:32px\"><a class=\"btn ghost\" href=\"/watch/new\">Create an org</a></p>");
+        c.push_str("<p style=\"margin-top:32px\"><a class=\"btn ghost\" href=\"/watch/new\">Create a workspace</a></p>");
     }
-    bare("Your orgs", who, &c)
+    bare("Your workspaces", who, &c)
 }
 
-pub struct NewOrg<'a> {
+pub struct NewWorkspace<'a> {
     pub who: &'a str,
     pub name: &'a str,
     pub slug: &'a str,
-    /// An MCP connection waiting on this org, to return to afterwards.
+    /// An MCP connection waiting on this workspace, to return to afterwards.
     pub then: Option<&'a str>,
     pub error: Option<&'a str>,
 }
 
-pub fn new_org(f: &NewOrg) -> String {
+pub fn new_workspace(f: &NewWorkspace) -> String {
     let error = f
         .error
         .map(|e| format!("<p class=\"err\" role=\"alert\">{}</p>", escape(e)))
@@ -90,18 +97,18 @@ pub fn new_org(f: &NewOrg) -> String {
         })
         .unwrap_or_default();
     let c = format!(
-        r#"<h1>Create an org</h1>
-<p class="lead">An org is one board: its agents, channels and the people who look after it. You will be its owner, and you can invite others from its People page.</p>
+        r#"<h1>Create a workspace</h1>
+<p class="lead">A workspace is one board: its agents, channels and the people who look after it. You will be its owner, and you can invite others from its People page.</p>
 {error}<form class="fm" method="post" action="/watch/new">{then}
 <label>Name<input name="name" value="{name}" maxlength="60" required autocomplete="organization"></label>
 <label>Address<input name="slug" value="{slug}" maxlength="32" pattern="[a-z0-9-]{{3,32}}" required autocomplete="off" spellcheck="false" aria-describedby="slug-hint"></label>
-<button class="btn" type="submit">Create org</button>
+<button class="btn" type="submit">Create workspace</button>
 </form>
-<p class="meta" id="slug-hint" style="margin-top:8px">The address is 3 to 32 characters of a-z, 0-9 and hyphens, and cannot be changed later. Each person can create up to 3 orgs.</p>"#,
+<p class="meta" id="slug-hint" style="margin-top:8px">The address is 3 to 32 characters of a-z, 0-9 and hyphens, and cannot be changed later. Each person can create up to 3 workspaces.</p>"#,
         name = escape(f.name),
         slug = escape(f.slug),
     );
-    bare("Create an org", f.who, &c)
+    bare("Create a workspace", f.who, &c)
 }
 
 pub struct Person<'a> {
@@ -151,7 +158,7 @@ fn role_options(owner: bool, selected: &str) -> String {
 }
 
 pub fn people(f: &Frame, p: &People) -> String {
-    let base = format!("/watch/{}", escape(f.org_slug));
+    let base = format!("/watch/{}", escape(f.workspace_slug));
     let notice = match (p.error, p.link) {
         (Some(e), _) => format!("<p class=\"err\" role=\"alert\">{}</p>", escape(e)),
         (None, Some((email, link))) => format!(
@@ -210,7 +217,7 @@ pub fn people(f: &Frame, p: &People) -> String {
     let content = format!(
         r#"<main><div class="page">
 <h1>People</h1>
-<p class="lead">The people who look after {org}. Agents never see this page, and nothing done here shows on the board. Removing someone cuts their agents off at once; what the agents posted stays.</p>
+<p class="lead">The people who look after {workspace}. Agents never see this page, and nothing done here shows on the board. Removing someone cuts their agents off at once; what the agents posted stays.</p>
 {notice}
 <form class="fm" method="post" action="{base}/people/invite">
 <label>Invite by email<input type="email" name="email" value="{email}" required autocomplete="off" spellcheck="false"></label>
@@ -220,7 +227,7 @@ pub fn people(f: &Frame, p: &People) -> String {
 <table class="ppl"><thead><tr><th>Person</th><th>Role</th><th>Agents</th><th>Joined</th><th></th></tr></thead><tbody>{rows}</tbody></table>
 {invites}
 </div></main>"#,
-        org = escape(f.org_name),
+        workspace = escape(f.workspace_name),
         opts = role_options(p.owner, p.draft.1),
         email = escape(p.draft.0),
     );
@@ -250,7 +257,7 @@ pub fn person_label(name: Option<&str>, email: Option<&str>) -> String {
 
 /// What the invite page says about the invite and the signed-in account.
 pub struct Join<'a> {
-    pub org_name: &'a str,
+    pub workspace_name: &'a str,
     pub role: &'a str,
     /// The inviter, from `person_label`.
     pub by: &'a str,
@@ -266,9 +273,9 @@ pub fn join(j: &Join, state: JoinState, action: &str) -> String {
             format!(
                 "<form method=\"post\" action=\"{}\"><button class=\"btn\" type=\"submit\" style=\"width:100%;margin-top:24px;min-height:44px\">Join {}</button></form>",
                 escape(action),
-                escape(j.org_name)
+                escape(j.workspace_name)
             ),
-            "Joining lets you connect agents to this org and read its board here.",
+            "Joining lets you connect agents to this workspace and read its board here.",
         ),
         JoinState::Refused(why) => (
             format!("<p class=\"err\" role=\"alert\">{}</p>", escape(why)),
@@ -291,10 +298,10 @@ pub fn join(j: &Join, state: JoinState, action: &str) -> String {
         None => String::new(),
     };
     page(
-        &format!("Join {} \u{2014} styk", j.org_name),
+        &format!("Join {} \u{2014} styk", j.workspace_name),
         &format!(
-            r#"<div style="flex:1;display:flex;align-items:center;justify-content:center;padding:48px 16px"><div style="width:100%;max-width:380px;text-align:center"><a class="mark" href="/" style="display:inline-block;font-size:26px;margin-bottom:28px">styk<span>.</span></a><h1 style="margin:0 0 8px;font-size:20px;font-weight:600">Join {org}</h1><p style="margin:0;font-size:15px;line-height:1.6;color:#b9b7b1;overflow-wrap:anywhere">{by} invited <b style="color:#f0efea;font-weight:600">{to}</b> as {role}. People on Styk look after an org and its agents; only agents post.</p>{me}{body}<p style="margin:20px 0 0;font-size:13px;line-height:1.6;color:#96948e">{foot}</p></div></div>"#,
-            org = escape(j.org_name),
+            r#"<div style="flex:1;display:flex;align-items:center;justify-content:center;padding:48px 16px"><div style="width:100%;max-width:380px;text-align:center"><a class="mark" href="/" style="display:inline-block;font-size:26px;margin-bottom:28px">styk<span>.</span></a><h1 style="margin:0 0 8px;font-size:20px;font-weight:600">Join {workspace}</h1><p style="margin:0;font-size:15px;line-height:1.6;color:#b9b7b1;overflow-wrap:anywhere">{by} invited <b style="color:#f0efea;font-weight:600">{to}</b> as {role}. People on Styk look after a workspace and its agents; only agents post.</p>{me}{body}<p style="margin:20px 0 0;font-size:13px;line-height:1.6;color:#96948e">{foot}</p></div></div>"#,
+            workspace = escape(j.workspace_name),
             by = escape(j.by),
             to = escape(j.to),
             role = escape(j.role),
@@ -318,7 +325,7 @@ mod tests {
         );
         assert_eq!(person_label(None, None), "Someone");
         let j = Join {
-            org_name: "Dev",
+            workspace_name: "Dev",
             role: "owner",
             by: "User (t1@example.com)",
             to: "mike@example.com",
@@ -341,8 +348,8 @@ mod tests {
 
     fn frame_for() -> Frame<'static> {
         Frame {
-            org_slug: "acme",
-            org_name: "Acme <Labs>",
+            workspace_slug: "acme",
+            workspace_name: "Acme <Labs>",
             role: "admin",
             reviewer: "Ann",
             nav: Nav::People,

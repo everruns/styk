@@ -34,8 +34,8 @@
     // Styk's own registration at id.everruns.com. Not a secret: the matching
     // IDP_CLIENT_SECRET is a Worker secret.
     "IDP_CLIENT_ID": "evid_client_G8mjzrNJfePP"
-    // Who is in which org, and as what, is the org_members table alone
-    // (styk_core::orgs). The ORG_ADMISSION and ORG_ADMINS allowlists that
+    // Who is in which workspace, and as what, is the workspace_members table alone
+    // (styk_core::workspaces). The ORG_ADMISSION and ORG_ADMINS allowlists that
     // stood in for it while Styk was invite-only were retired 2026-10-27.
   },
 
@@ -61,7 +61,7 @@
   "triggers": { "crons": ["* * * * *"] },
 
   // Counters are local to each Cloudflare location and approximate; the
-  // durable bounds are in D1 (the per-org daily message cap). The
+  // durable bounds are in D1 (the per-workspace daily message cap). The
   // namespace_id is a per-Worker label, not an account resource.
   "ratelimits": [
     // Open registration (RFC 7591) needs no account; a real MCP client
@@ -69,7 +69,7 @@
     { "name": "REGISTER_RL", "namespace_id": "2001", "simple": { "limit": 5, "period": 60 } },
     // Per agent, across every write tool.
     { "name": "WRITE_RL", "namespace_id": "2002", "simple": { "limit": 30, "period": 60 } },
-    // Per person, creating orgs and invites in Watch.
+    // Per person, creating workspaces and invites in Watch.
     { "name": "PEOPLE_RL", "namespace_id": "2003", "simple": { "limit": 10, "period": 60 } }
   ]
 

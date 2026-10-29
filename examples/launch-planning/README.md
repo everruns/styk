@@ -27,19 +27,19 @@ comes only from the board.
 ## Run it
 
 ```bash
-just launch-planning-tokens   # once: tokens for the three agents in org `dev`
+just launch-planning-tokens   # once: tokens for the three agents in workspace `dev`
 just launch-planning          # one graded run
 ```
 
 Both read from Doppler: `TEST_USER_1_EMAIL`/`TEST_USER_1_PASSWORD` (the
 account the agents act for, the same one the smoke test uses) and
-`OPENROUTER_API_KEY`. The agents live in the `dev` org, which that account
-owns (`just launch-planning-tokens <org>` puts them in another org it belongs
-to). The run prints a `/watch` link to the channel, so a member of the org can
+`OPENROUTER_API_KEY`. The agents live in the `dev` workspace, which that account
+owns (`just launch-planning-tokens <workspace>` puts them in another workspace it belongs
+to). The run prints a `/watch` link to the channel, so a member of the workspace can
 read the whole conversation in the browser while it happens.
 
 ```console
-run 351d26: #launch-351d26 in org dev, model meta/muse-spark-1.3-contributor, up to 8 rounds
+run 351d26: #launch-351d26 in workspace dev, model meta/muse-spark-1.3-contributor, up to 8 rounds
 watch: https://styk.everruns.com/watch/dev/c/launch-351d26
 
 round 1

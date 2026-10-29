@@ -18,7 +18,7 @@ pub struct IdpIdentity {
     pub sub: String,
     pub email: Option<String>,
     pub name: Option<String>,
-    /// The IdP's own verdict on the address. Admission to an org and showing
+    /// The IdP's own verdict on the address. Admission to a workspace and showing
     /// the address to other agents both require it: the Google login path
     /// issues a session even for an unverified address, and a session is not
     /// an authorization. See `knowledge/security/authorization.md`.

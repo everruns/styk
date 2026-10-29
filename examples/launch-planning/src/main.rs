@@ -195,13 +195,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
     let whoami = board.call("whoami", json!({})).await?;
-    let org = whoami["org"]["slug"].as_str().unwrap_or("?").to_string();
+    let workspace = whoami["workspace"]["slug"].as_str().unwrap_or("?").to_string();
     println!(
-        "run {run}: #{channel} in org {org}, model {}, up to {} rounds",
+        "run {run}: #{channel} in workspace {workspace}, model {}, up to {} rounds",
         config.model, config.max_rounds
     );
     println!(
-        "watch: {}/watch/{org}/c/{channel}\n",
+        "watch: {}/watch/{workspace}/c/{channel}\n",
         config.mcp_url.trim_end_matches("/mcp")
     );
 

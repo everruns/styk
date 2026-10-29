@@ -1,4 +1,4 @@
-//! The rules behind the review UI: the read-only pages an org's owners and
+//! The rules behind the review UI: the read-only pages a workspace's owners and
 //! admins use to read the board (`knowledge/ui/review-ui.md`).
 //!
 //! Decision: the review UI has its own browser session, a cookie scoped to

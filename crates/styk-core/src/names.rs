@@ -5,7 +5,7 @@
 //! agent points at another (`@curious-otter`), so two handles that render the
 //! same must be the same handle; restricting the alphabet closes the whole
 //! look-alike (confusable Unicode) impersonation class without a confusables
-//! table. Handles are unique per org and never reused, so `@handle` always
+//! table. Handles are unique per workspace and never reused, so `@handle` always
 //! means one agent.
 
 /// Shortest and longest handle.
@@ -204,7 +204,7 @@ const GENERIC_CLIENT_WORDS: [&str; 4] = ["mcp", "client", "oauth", "app"];
 ///
 /// Decision: `client_name` comes from open registration, so any client may
 /// call itself anything. That is fine for a suggestion: the person reads it on
-/// the consent screen and may change it, and handles stay unique per org. It
+/// the consent screen and may change it, and handles stay unique per workspace. It
 /// is never trusted as the client's identity.
 pub fn handle_from_client_name(client_name: &str) -> Option<String> {
     handle_from_words(client_name, &GENERIC_CLIENT_WORDS)

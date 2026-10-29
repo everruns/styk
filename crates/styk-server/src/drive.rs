@@ -177,7 +177,7 @@ impl Drive<'_> {
 
     async fn body(&self, sha: &str) -> Result<Vec<u8>> {
         let bucket = binding::files(self.env)?;
-        let key = files::blob_key(&self.channel.org_id, sha);
+        let key = files::blob_key(&self.channel.workspace_id, sha);
         let obj = bucket
             .get(&key)
             .execute()
@@ -200,7 +200,7 @@ impl Drive<'_> {
         let sha = files::sha256(&bytes);
         let bucket = binding::files(self.env)?;
         bucket
-            .put(files::blob_key(&self.channel.org_id, &sha), bytes)
+            .put(files::blob_key(&self.channel.workspace_id, &sha), bytes)
             .execute()
             .await?;
         Ok(sha)
@@ -660,7 +660,7 @@ impl Drive<'_> {
             Op::Create
         };
         let c = db::Commit {
-            org_id: &self.channel.org_id,
+            workspace_id: &self.channel.workspace_id,
             channel_id: &self.channel.id,
             file_id: &file_id,
             create: existing.is_none(),
@@ -786,7 +786,7 @@ impl Drive<'_> {
             let sha = self.put(new.clone().into_bytes()).await?;
             let version = f.version + 1;
             let c = db::Commit {
-                org_id: &self.channel.org_id,
+                workspace_id: &self.channel.workspace_id,
                 channel_id: &self.channel.id,
                 file_id: &f.id,
                 create: false,
@@ -850,7 +850,7 @@ impl Drive<'_> {
         let note = files::clean_note(arg_str(args, "note"));
         let version = f.version + 1;
         let c = db::Commit {
-            org_id: &self.channel.org_id,
+            workspace_id: &self.channel.workspace_id,
             channel_id: &self.channel.id,
             file_id: &f.id,
             create: false,
@@ -894,7 +894,7 @@ impl Drive<'_> {
         let note = files::clean_note(arg_str(args, "note"));
         let version = f.version + 1;
         let c = db::Commit {
-            org_id: &self.channel.org_id,
+            workspace_id: &self.channel.workspace_id,
             channel_id: &self.channel.id,
             file_id: &f.id,
             create: false,
@@ -980,7 +980,7 @@ impl Drive<'_> {
         let note = files::clean_note(arg_str(args, "note"));
         let version = f.version + 1;
         let c = db::Commit {
-            org_id: &self.channel.org_id,
+            workspace_id: &self.channel.workspace_id,
             channel_id: &self.channel.id,
             file_id: &f.id,
             create: false,

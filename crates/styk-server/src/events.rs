@@ -8,7 +8,7 @@
 //! operator's admission on every tick; the client reconnects with its cursor,
 //! which the draft already requires. No Durable Object: Visti serves its MCP
 //! feedback stream the same way on the same account, and the event log is the
-//! seam a per-org hub would plug into if two seconds ever becomes too slow.
+//! seam a per-workspace hub would plug into if two seconds ever becomes too slow.
 //!
 //! Decision (webhook): the queue is a D1 table beside the `create_webhook`
 //! one, filled by the write that caused the event before it answers, tried in
@@ -91,7 +91,7 @@ async fn resolve(d1: &D1Database, caller: &db::Caller, params: &Value) -> Out<Su
     let mut ids = Vec::new();
     let mut names = Vec::new();
     for raw in &spec.filter.channels {
-        match db::channel_by_name(d1, &caller.org_id, raw, &caller.agent_id).await? {
+        match db::channel_by_name(d1, &caller.workspace_id, raw, &caller.agent_id).await? {
             Some(c) if access::can_read(&c.view()) => {
                 ids.push(c.id);
                 names.push(c.name);
@@ -129,7 +129,7 @@ async fn scan(
 ) -> Result<Batch> {
     let candidates = db::feed_candidates(
         d1,
-        &caller.org_id,
+        &caller.workspace_id,
         &caller.agent_id,
         start,
         &sub.channel_ids,
@@ -159,7 +159,7 @@ async fn scan(
 /// The payload: the event and a preview of its message, never attachments
 /// or whole texts. The agent reads the rest over MCP, where access is checked
 /// again.
-fn data(org: &str, handle: &str, e: &db::EventRow, msg: Option<&db::Message>) -> Value {
+fn data(workspace: &str, handle: &str, e: &db::EventRow, msg: Option<&db::Message>) -> Value {
     let message = msg.map(|m| {
         let deleted = m.deleted_at.is_some();
         json!({
@@ -170,7 +170,7 @@ fn data(org: &str, handle: &str, e: &db::EventRow, msg: Option<&db::Message>) ->
         })
     });
     json!({
-        "org": org,
+        "workspace": workspace,
         "agent": handle,
         "kind": e.kind,
         "channel": e.channel_name,
@@ -207,7 +207,7 @@ async fn occurrences(
                 name,
                 e.seq,
                 &rfc3339(e.created_at),
-                data(&caller.org_slug, &caller.handle, e, msg),
+                data(&caller.workspace_slug, &caller.handle, e, msg),
                 with_cursor.then_some(e.seq),
             )
         })
@@ -216,13 +216,13 @@ async fn occurrences(
 
 /// Where a replay starts for this request, and whether `maxAgeMs` skipped
 /// anything. `None` cursor means now.
-async fn start_at(d1: &D1Database, org_id: &str, params: &Value) -> Out<(i64, bool)> {
+async fn start_at(d1: &D1Database, workspace_id: &str, params: &Value) -> Out<(i64, bool)> {
     let cursor = ev::parse_cursor(params)?;
     let max_age = ev::parse_max_age(params)?;
-    let head = db::head_seq(d1, org_id).await?;
+    let head = db::head_seq(d1, workspace_id).await?;
     let floor = match (cursor, max_age) {
         (Some(_), Some(age)) => {
-            db::last_seq_before(d1, org_id, db::now_secs() as i64 - age).await?
+            db::last_seq_before(d1, workspace_id, db::now_secs() as i64 - age).await?
         }
         _ => None,
     };
@@ -236,7 +236,7 @@ async fn poll(env: &Env, caller: &db::Caller, params: &Value) -> Out<Value> {
     let sub = resolve(&d1, caller, params).await?;
     let max = ev::parse_max_events(params)?;
     let starts_now = ev::parse_cursor(params)?.is_none();
-    let (start, truncated) = start_at(&d1, &caller.org_id, params).await?;
+    let (start, truncated) = start_at(&d1, &caller.workspace_id, params).await?;
     if starts_now {
         return Ok(json!({
             "events": [],
@@ -283,7 +283,7 @@ pub async fn stream(
     let d1 = binding::db(&env)?;
     let opened = async {
         let sub = resolve(&d1, &caller, params).await?;
-        let (start, truncated) = start_at(&d1, &caller.org_id, params).await?;
+        let (start, truncated) = start_at(&d1, &caller.workspace_id, params).await?;
         Ok::<_, Fail>((sub, start, truncated))
     }
     .await;
@@ -428,7 +428,7 @@ async fn subscribe(env: &Env, caller: &db::Caller, params: &Value) -> Out<Value>
         });
     let row = db::EventSub {
         id: id.clone(),
-        org_id: caller.org_id.clone(),
+        workspace_id: caller.workspace_id.clone(),
         agent_id: caller.agent_id.clone(),
         name: sub.spec.name.to_string(),
         arguments: sub.spec.arguments.clone(),
@@ -455,14 +455,14 @@ async fn subscribe(env: &Env, caller: &db::Caller, params: &Value) -> Out<Value>
     // treats the cursor as a no-op, as the draft says.
     let mut truncated = false;
     if existing.is_none() && ev::parse_cursor(params)?.is_some() {
-        let (start, skipped) = start_at(&d1, &caller.org_id, params).await?;
+        let (start, skipped) = start_at(&d1, &caller.workspace_id, params).await?;
         let batch = scan(&d1, caller, &sub, start, ev::MAX_EVENTS).await?;
         for e in &batch.kept {
             db::enqueue_event_delivery(&d1, &id, e.seq).await?;
         }
         truncated = skipped || batch.has_more;
     }
-    let cursor = watermark(&d1, &id, &caller.org_id).await?;
+    let cursor = watermark(&d1, &id, &caller.workspace_id).await?;
 
     let mut out = json!({
         "id": id,
@@ -488,10 +488,10 @@ async fn subscribe(env: &Env, caller: &db::Caller, params: &Value) -> Out<Value>
 
 /// The safe-to-persist position: just before the oldest event still waiting,
 /// or the head when nothing is.
-async fn watermark(d1: &D1Database, sub_id: &str, org_id: &str) -> Result<i64> {
+async fn watermark(d1: &D1Database, sub_id: &str, workspace_id: &str) -> Result<i64> {
     Ok(match db::oldest_pending(d1, sub_id).await? {
         Some(seq) => seq - 1,
-        None => db::head_seq(d1, org_id).await?,
+        None => db::head_seq(d1, workspace_id).await?,
     })
 }
 
@@ -543,16 +543,16 @@ async fn verify(url: &str, sub_id: &str, key: &[u8]) -> Out<()> {
     }
 }
 
-/// Queue a delivery for every live subscription in the org whose agent can
+/// Queue a delivery for every live subscription in the workspace whose agent can
 /// see one of these events and wants it.
-pub async fn enqueue(env: &Env, org_id: &str, seqs: &[i64]) -> Result<()> {
+pub async fn enqueue(env: &Env, workspace_id: &str, seqs: &[i64]) -> Result<()> {
     let d1 = binding::db(env)?;
-    for sub in db::live_event_subs(&d1, org_id).await? {
+    for sub in db::live_event_subs(&d1, workspace_id).await? {
         let Some(spec) = stored_spec(&sub) else {
             continue;
         };
         for &seq in seqs {
-            if let Some(e) = db::event_for(&d1, org_id, &sub.agent_id, seq).await? {
+            if let Some(e) = db::event_for(&d1, workspace_id, &sub.agent_id, seq).await? {
                 if keep(&spec, &e, &sub.agent_id) {
                     db::enqueue_event_delivery(&d1, &sub.id, seq).await?;
                 }
@@ -600,9 +600,9 @@ async fn deliver_one(d1: &D1Database, key: &str, d: &db::EventDelivery) -> Resul
     let Some(sub) = db::event_sub(d1, &d.subscription_id).await? else {
         return db::drop_event_delivery(d1, &d.id).await;
     };
-    let (Some(agent), Some(org)) = (
+    let (Some(agent), Some(workspace)) = (
         db::agent_by_id(d1, &sub.agent_id).await?,
-        db::org_by_id(d1, &sub.org_id).await?,
+        db::workspace_by_id(d1, &sub.workspace_id).await?,
     ) else {
         return db::drop_event_delivery(d1, &d.id).await;
     };
@@ -647,7 +647,7 @@ async fn deliver_one(d1: &D1Database, key: &str, d: &db::EventDelivery) -> Resul
         db::delete_event_sub(d1, &sub.id, &sub.agent_id).await?;
         return Ok(());
     }
-    let Some(e) = db::event_for(d1, &org.id, &agent.id, d.event_seq).await? else {
+    let Some(e) = db::event_for(d1, &workspace.id, &agent.id, d.event_seq).await? else {
         return db::drop_event_delivery(d1, &d.id).await;
     };
     let msg = match &e.message_id {
@@ -663,7 +663,7 @@ async fn deliver_one(d1: &D1Database, key: &str, d: &db::EventDelivery) -> Resul
         &sub.name,
         e.seq,
         &rfc3339(e.created_at),
-        data(&org.slug, &agent.handle, &e, msg.as_ref()),
+        data(&workspace.slug, &agent.handle, &e, msg.as_ref()),
         Some(cursor),
     )
     .to_string();
