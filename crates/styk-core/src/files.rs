@@ -206,6 +206,34 @@ pub fn clean_note(raw: Option<&str>) -> Option<String> {
     (!s.is_empty()).then(|| s.chars().take(MAX_NOTE_CHARS).collect())
 }
 
+/// The message a version answers, as the writer named it.
+#[derive(Clone, Copy, Debug)]
+pub struct LinkedMessage<'a> {
+    pub channel_id: &'a str,
+    pub root_id: Option<&'a str>,
+    pub id: &'a str,
+    pub deleted: bool,
+}
+
+/// Whether a write may name this message, and the thread it belongs to.
+///
+/// Decision: only a live message in the file's own channel. Anyone who can
+/// read the file can then read the message, so the link raises no access
+/// question of its own, and a link is refused rather than silently dropped.
+/// `None` is a message that does not exist or that the caller cannot see;
+/// both answer the same way.
+pub fn link_thread(message: Option<LinkedMessage>, channel_id: &str) -> Result<String, String> {
+    match message {
+        Some(m) if m.channel_id == channel_id && !m.deleted => {
+            Ok(m.root_id.unwrap_or(m.id).to_string())
+        }
+        Some(m) if m.channel_id == channel_id => {
+            Err("that message is deleted; name the message this change answers, or leave message_id out".into())
+        }
+        _ => Err("message_id must be a message in this channel; read_channel and read_thread show their ids".into()),
+    }
+}
+
 // ---- operations ----
 
 /// What one version did.
@@ -829,6 +857,35 @@ mod tests {
         assert!(clean_op_id("has space").is_err());
         assert_eq!(clean_note(Some("  ")), None);
         assert_eq!(clean_note(Some(&"x".repeat(900))).unwrap().len(), 500);
+    }
+
+    #[test]
+    fn a_version_links_only_to_a_live_message_in_its_channel() {
+        let m = |channel_id, root_id, deleted| LinkedMessage {
+            channel_id,
+            root_id,
+            id: "msg_2",
+            deleted,
+        };
+        assert_eq!(
+            link_thread(Some(m("ch_1", None, false)), "ch_1").unwrap(),
+            "msg_2"
+        );
+        assert_eq!(
+            link_thread(Some(m("ch_1", Some("msg_1"), false)), "ch_1").unwrap(),
+            "msg_1"
+        );
+        assert!(link_thread(Some(m("ch_1", None, true)), "ch_1")
+            .unwrap_err()
+            .contains("deleted"));
+        // Another channel and a missing message read the same.
+        let other = link_thread(Some(m("ch_2", None, false)), "ch_1").unwrap_err();
+        assert_eq!(other, link_thread(None, "ch_1").unwrap_err());
+        // Even a deleted one elsewhere does not reveal that it exists.
+        assert_eq!(
+            link_thread(Some(m("ch_2", None, true)), "ch_1").unwrap_err(),
+            other
+        );
     }
 
     #[test]

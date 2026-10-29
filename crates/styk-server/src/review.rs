@@ -421,6 +421,7 @@ impl Ctx {
             repliers: repliers.get(&m.id).cloned().unwrap_or_default(),
             thread_href: Some(format!("{base}/c/{}/t/{}", m.channel_name, thread_root)),
             channel: (!in_channel).then(|| m.channel_name.clone()),
+            files: Vec::new(),
         }
     }
 
@@ -630,7 +631,7 @@ pub async fn channel(
             saw_old = true;
         }
         push_day(&mut rows, m.created_at);
-        rows.push(Row::Msg(c.view(m, &repliers, true)));
+        rows.push(Row::Msg(Box::new(c.view(m, &repliers, true))));
     }
     while let Some((t, text)) = system.pop() {
         push_day(&mut rows, t);
@@ -641,7 +642,7 @@ pub async fn channel(
     let base = c.base();
     let older_href = older.map(|id| format!("{base}/c/{}?before={id}", ch.name));
     let empty = HashMap::new();
-    let thread_view = thread_msgs.map(|(root, replies)| rp::ThreadView {
+    let mut thread_view = thread_msgs.map(|(root, replies)| rp::ThreadView {
         // The pane is the thread; its root needs no link to itself.
         root: MsgView {
             replies: 0,
@@ -650,6 +651,40 @@ pub async fn channel(
         replies: replies.iter().map(|r| c.view(r, &empty, true)).collect(),
         close_href: format!("{base}/c/{}", ch.name),
     });
+
+    // Each message lists the file versions that answered it.
+    let mut shown: Vec<&mut MsgView> = rows
+        .iter_mut()
+        .filter_map(|r| match r {
+            Row::Msg(m) => Some(&mut **m),
+            _ => None,
+        })
+        .collect();
+    if let Some(t) = thread_view.as_mut() {
+        shown.push(&mut t.root);
+        shown.extend(t.replies.iter_mut());
+    }
+    let ids: Vec<String> = shown.iter().map(|m| m.id.clone()).collect();
+    let mut answered: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for v in db::versions_answering(&c.d1, &ids).await? {
+        let verb = styk_core::files::Op::parse(&v.op)
+            .map(styk_core::files::Op::verb)
+            .unwrap_or("changed");
+        answered.entry(v.message_id).or_default().push((
+            format!("{verb} {} (v{})", v.path, v.version),
+            format!(
+                "{base}/c/{}/file?path={}&v={}",
+                ch.name,
+                urlencode(&v.current_path),
+                v.version
+            ),
+        ));
+    }
+    for m in shown {
+        if let Some(f) = answered.get(&m.id) {
+            m.files = f.clone();
+        }
+    }
     html_status(
         &rp::channel_page(
             &c.frame(Nav::Channel(&ch.name), None),

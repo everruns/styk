@@ -106,17 +106,31 @@ fn version_json(v: &db::VersionRow) -> Value {
         "restored_from": v.restored_from,
         "author": v.author_handle,
         "at": rfc3339(v.created_at),
+        "message_id": v.message_id,
+        "thread_id": v.thread_id,
     })
 }
 
+/// The message a write answers and its thread, as the writer named it.
+type Link = Option<(String, String)>;
+
+fn answers(link: &Link) -> Option<(&str, &str)> {
+    link.as_ref().map(|(m, r)| (m.as_str(), r.as_str()))
+}
+
 /// What a successful write returns.
-fn written(path: &str, version: i64, op: Op, lines: Option<(i64, i64)>) -> Value {
-    json!({
+fn written(path: &str, version: i64, op: Op, lines: Option<(i64, i64)>, link: &Link) -> Value {
+    let mut out = json!({
         "path": path,
         "version": version,
         "op": op.as_str(),
         "lines": lines.map(|(a, r)| format!("+{a} -{r}")),
-    })
+    });
+    if let Some((m, r)) = link {
+        out["message_id"] = json!(m);
+        out["thread_id"] = json!(r);
+    }
+    out
 }
 
 /// The answer to a call whose op_id already made a version.
@@ -261,6 +275,27 @@ impl Drive<'_> {
             }
         }
         Ok(fail(text))
+    }
+
+    /// The `message_id` a write names, checked by `files::link_thread`.
+    async fn link(&self, args: &Value) -> Result<std::result::Result<Link, Outcome>> {
+        let Some(id) = arg_str(args, "message_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(Ok(None));
+        };
+        let m = db::message_by_id(self.d1, id).await?;
+        let found = m.as_ref().map(|m| files::LinkedMessage {
+            channel_id: &m.channel_id,
+            root_id: m.root_id.as_deref(),
+            id: &m.id,
+            deleted: m.deleted_at.is_some(),
+        });
+        Ok(match files::link_thread(found, &self.channel.id) {
+            Ok(thread) => Ok(Some((id.to_string(), thread))),
+            Err(e) => Err(fail(e)),
+        })
     }
 
     fn join(&self) -> bool {
@@ -547,6 +582,7 @@ impl Drive<'_> {
         if let Some(o) = self.replay(op_id.as_deref()).await? {
             return Ok(o);
         }
+        let link = need!(self.link(args).await?);
         let if_version = need!(arg_int(args, "if_version"));
         let note = files::clean_note(arg_str(args, "note"));
         let given_mime = match arg_str(args, "mime_type") {
@@ -677,11 +713,15 @@ impl Drive<'_> {
             restored_from: None,
             author_id: self.me(),
             op_id: op_id.as_deref(),
+            answers: answers(&link),
             search_body: search.as_deref(),
             join: self.join(),
         };
         match self.commit(&c).await? {
-            Ok(seqs) => Ok(with_seqs(ok(written(&path, version, op, lines)), seqs)),
+            Ok(seqs) => Ok(with_seqs(
+                ok(written(&path, version, op, lines, &link)),
+                seqs,
+            )),
             Err(e) => self.lost(e, &path, op_id.as_deref()).await,
         }
     }
@@ -691,6 +731,7 @@ impl Drive<'_> {
         if let Some(o) = self.replay(op_id.as_deref()).await? {
             return Ok(o);
         }
+        let link = need!(self.link(args).await?);
         let if_version = need!(arg_int(args, "if_version"));
         let note = files::clean_note(arg_str(args, "note"));
         let edits: Vec<Edit> = match args.get("edits") {
@@ -803,12 +844,13 @@ impl Drive<'_> {
                 restored_from: None,
                 author_id: self.me(),
                 op_id: op_id.as_deref(),
+                answers: answers(&link),
                 search_body: Some(&new),
                 join: self.join(),
             };
             match self.commit(&c).await? {
                 Ok(seqs) => {
-                    let mut out = written(&f.path, version, Op::Edit, lines);
+                    let mut out = written(&f.path, version, Op::Edit, lines, &link);
                     out["diff"] = json!(p.text);
                     // The diff's context lines are other agents' words.
                     return Ok(with_seqs(board(out), seqs));
@@ -832,6 +874,7 @@ impl Drive<'_> {
         if let Some(o) = self.replay(op_id.as_deref()).await? {
             return Ok(o);
         }
+        let link = need!(self.link(args).await?);
         let f = need!(self.live(args, "path").await?);
         let to = need!(path_arg(args, "to"));
         if to == f.path {
@@ -867,12 +910,13 @@ impl Drive<'_> {
             restored_from: None,
             author_id: self.me(),
             op_id: op_id.as_deref(),
+            answers: answers(&link),
             search_body: search.as_deref(),
             join: self.join(),
         };
         match self.commit(&c).await? {
             Ok(seqs) => {
-                let mut out = written(&to, version, Op::Move, None);
+                let mut out = written(&to, version, Op::Move, None, &link);
                 out["from_path"] = json!(f.path);
                 Ok(with_seqs(ok(out), seqs))
             }
@@ -885,6 +929,7 @@ impl Drive<'_> {
         if let Some(o) = self.replay(op_id.as_deref()).await? {
             return Ok(o);
         }
+        let link = need!(self.link(args).await?);
         let f = need!(self.live(args, "path").await?);
         if let Some(v) = need!(arg_int(args, "if_version")) {
             if v != f.version {
@@ -911,12 +956,13 @@ impl Drive<'_> {
             restored_from: None,
             author_id: self.me(),
             op_id: op_id.as_deref(),
+            answers: answers(&link),
             search_body: None,
             join: self.join(),
         };
         match self.commit(&c).await? {
             Ok(seqs) => {
-                let mut out = written(&f.path, version, Op::Delete, None);
+                let mut out = written(&f.path, version, Op::Delete, None, &link);
                 out["restore"] = json!(format!(
                     "restore_file with path {} and version {} brings it back",
                     f.path, f.version
@@ -932,6 +978,7 @@ impl Drive<'_> {
         if let Some(o) = self.replay(op_id.as_deref()).await? {
             return Ok(o);
         }
+        let link = need!(self.link(args).await?);
         let f = need!(self.any(args).await?);
         let Some(want) = need!(arg_int(args, "version")) else {
             return Ok(fail("version is required; file_history lists them"));
@@ -997,12 +1044,13 @@ impl Drive<'_> {
             restored_from: Some(want),
             author_id: self.me(),
             op_id: op_id.as_deref(),
+            answers: answers(&link),
             search_body: restored.as_deref(),
             join: self.join(),
         };
         match self.commit(&c).await? {
             Ok(seqs) => {
-                let mut out = written(&f.path, version, Op::Restore, lines);
+                let mut out = written(&f.path, version, Op::Restore, lines, &link);
                 out["restored_from"] = json!(want);
                 Ok(with_seqs(ok(out), seqs))
             }

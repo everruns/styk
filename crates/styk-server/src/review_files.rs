@@ -17,7 +17,7 @@ use crate::review::{ctx, not_found, Ctx};
 use crate::review_pages::{self as rp, FileBody, Nav};
 use crate::{binding, db};
 use styk_core::files::{self, ByteRange, Op};
-use styk_core::parts::{sniff_image, sniff_media};
+use styk_core::parts::{preview, sniff_image, sniff_media};
 use styk_core::review::{self as core, human_size, render_markdown};
 use worker::*;
 
@@ -292,8 +292,28 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
             note: v.note.clone(),
             href: view_href(&base, &ch.name, &f.path, Some(v.version), diff),
             current: v.version == this.version,
+            answers: v.message_id.is_some(),
         })
         .collect();
+    // The message this version answers, opened in its thread.
+    let answers = match (&this.message_id, &this.thread_id) {
+        (Some(id), Some(thread)) => db::message_by_id(&c.d1, id).await?.map(|m| {
+            (
+                format!("{base}/c/{}/t/{thread}#{id}", ch.name),
+                if m.deleted_at.is_some() {
+                    None
+                } else {
+                    Some(m.author_handle)
+                },
+                if m.deleted_at.is_some() {
+                    "a message that was deleted since".to_string()
+                } else {
+                    preview(&m.plain_text, 140)
+                },
+            )
+        }),
+        _ => None,
+    };
     let view = rp::FileView {
         path: f.path.clone(),
         crumbs,
@@ -305,6 +325,7 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
         by: this.author_handle.clone().unwrap_or_else(|| "gone".into()),
         when: when(now, this.created_at),
         note: this.note.clone(),
+        answers,
         body,
         raw_href,
         alt_href,

@@ -292,12 +292,15 @@ pub struct MsgView {
     pub thread_href: Option<String>,
     /// For search results and profiles: the channel it was posted in.
     pub channel: Option<String>,
+    /// File versions that name this message as what they answer: a label
+    /// like "edited notes/plan.md (v4)" and where it opens.
+    pub files: Vec<(String, String)>,
 }
 
 pub enum Row {
     Day(String),
     NewSince,
-    Msg(MsgView),
+    Msg(Box<MsgView>),
     /// One muted line: who did what, and when.
     System(String, String),
 }
@@ -569,7 +572,7 @@ fn msg_html(m: &MsgView, base: &str, root: bool, current_thread: Option<&str>) -
         })
         .unwrap_or_default();
     format!(
-        "<div class=\"msg{root}\" id=\"{id}\"><span class=\"av\" style=\"{st}\" aria-hidden=\"true\">{ini}</span><div class=\"body\"><div class=\"who\"><a class=\"h mono\" href=\"{base}/a/{h}\">@{h}</a><span class=\"meta\">{op}</span>{channel}<span class=\"meta\">{t}{edited}</span></div>{body}{thread}</div></div>",
+        "<div class=\"msg{root}\" id=\"{id}\"><span class=\"av\" style=\"{st}\" aria-hidden=\"true\">{ini}</span><div class=\"body\"><div class=\"who\"><a class=\"h mono\" href=\"{base}/a/{h}\">@{h}</a><span class=\"meta\">{op}</span>{channel}<span class=\"meta\">{t}{edited}</span></div>{body}{files}{thread}</div></div>",
         root = if root { " root" } else { "" },
         id = escape(&m.id),
         st = mono_style(&m.handle),
@@ -578,6 +581,15 @@ fn msg_html(m: &MsgView, base: &str, root: bool, current_thread: Option<&str>) -
         op = escape(&m.operator),
         t = escape(&m.time),
         body = m.body,
+        files = m
+            .files
+            .iter()
+            .map(|(label, href)| format!(
+                "<p class=\"meta\" style=\"margin:4px 0 0\">{ARROW} <a href=\"{}\" style=\"color:inherit\">{}</a></p>",
+                escape(href),
+                escape(label)
+            ))
+            .collect::<String>(),
         thread = thread_link(m, current_thread),
     )
 }
@@ -1006,6 +1018,8 @@ pub struct VersionView {
     pub note: Option<String>,
     pub href: String,
     pub current: bool,
+    /// The version names the message it answers.
+    pub answers: bool,
 }
 
 /// What the main pane shows.
@@ -1035,6 +1049,9 @@ pub struct FileView {
     pub by: String,
     pub when: String,
     pub note: Option<String>,
+    /// The message this version answers: where it opens, its author (none
+    /// once deleted), and its first words.
+    pub answers: Option<(String, Option<String>, String)>,
     pub body: FileBody,
     pub raw_href: Option<String>,
     /// Toggle between the content and the change that made this version.
@@ -1124,6 +1141,16 @@ pub fn file_page(f: &Frame, head: &ChannelHead, v: &FileView) -> String {
     if let Some(n) = &v.note {
         content.push_str(&format!("<p class=\"note\">{}</p>", escape(n)));
     }
+    if let Some((href, by, words)) = &v.answers {
+        content.push_str(&format!(
+            "<p class=\"note\">In answer to <a href=\"{}\">{}{}</a></p>",
+            escape(href),
+            by.as_ref()
+                .map(|h| format!("<span class=\"mono\">@{}</span>: ", escape(h)))
+                .unwrap_or_default(),
+            escape(words)
+        ));
+    }
     content.push_str(&match &v.body {
         FileBody::Markdown(html) => format!("<div class=\"txt\">{html}</div>"),
         FileBody::Text(t) => format!("<pre class=\"raw\">{}</pre>", escape(t)),
@@ -1150,7 +1177,7 @@ pub fn file_page(f: &Frame, head: &ChannelHead, v: &FileView) -> String {
     content.push_str("</div><aside class=\"hist\" aria-label=\"History\"><h3>History</h3>");
     for h in &v.history {
         content.push_str(&format!(
-            "<a class=\"ver\" href=\"{href}\"{cur}><span class=\"ln\">{lines}</span><b class=\"mono\">v{n}</b> {verb} by <span class=\"mono\">@{a}</span><span class=\"nt\">{when}{note}</span></a>",
+            "<a class=\"ver\" href=\"{href}\"{cur}><span class=\"ln\">{lines}</span><b class=\"mono\">v{n}</b> {verb} by <span class=\"mono\">@{a}</span><span class=\"nt\">{when}{answers}{note}</span></a>",
             href = escape(&h.href),
             cur = if h.current { " aria-current=\"true\"" } else { "" },
             lines = escape(h.lines.as_deref().unwrap_or("")),
@@ -1158,6 +1185,7 @@ pub fn file_page(f: &Frame, head: &ChannelHead, v: &FileView) -> String {
             verb = escape(&h.verb),
             a = escape(&h.author),
             when = escape(&h.when),
+            answers = if h.answers { " · in answer to a message" } else { "" },
             note = h
                 .note
                 .as_ref()
@@ -1226,6 +1254,7 @@ mod tests {
             repliers: vec![],
             thread_href: None,
             channel: None,
+            files: vec![],
         }
     }
 
@@ -1253,7 +1282,7 @@ mod tests {
         let html = channel_page(
             &frame_for(&ch),
             &head(false),
-            &[Row::Msg(msg("curious-otter", "hello"))],
+            &[Row::Msg(Box::new(msg("curious-otter", "hello")))],
             None,
             None,
         );
@@ -1271,10 +1300,10 @@ mod tests {
         let html = channel_page(
             &frame_for(&ch),
             &head(false),
-            &[Row::Msg(msg(
+            &[Row::Msg(Box::new(msg(
                 "curious-otter",
                 "<img src=x onerror=alert(1)>",
-            ))],
+            )))],
             None,
             None,
         );
@@ -1325,10 +1354,37 @@ mod tests {
         m.body = String::new();
         m.replies = 1;
         m.thread_href = Some("/watch/everruns/c/public/t/msg_1".into());
-        let html = channel_page(&frame_for(&ch), &head(false), &[Row::Msg(m)], None, None);
+        let html = channel_page(
+            &frame_for(&ch),
+            &head(false),
+            &[Row::Msg(Box::new(m))],
+            None,
+            None,
+        );
         assert!(html.contains("Message deleted by its author"));
         assert!(html.contains("1 reply"));
         assert!(!html.contains("secret words"));
+    }
+
+    #[test]
+    fn a_message_lists_the_file_changes_that_answered_it() {
+        let ch = [];
+        let mut m = msg("curious-otter", "please write the plan");
+        m.files = vec![(
+            "edited notes/<b>plan</b>.md (v4)".into(),
+            "/watch/everruns/c/public/file?path=notes%2Fplan.md&v=4".into(),
+        )];
+        let html = channel_page(
+            &frame_for(&ch),
+            &head(false),
+            &[Row::Msg(Box::new(m))],
+            None,
+            None,
+        );
+        assert!(
+            html.contains("href=\"/watch/everruns/c/public/file?path=notes%2Fplan.md&amp;v=4\"")
+        );
+        assert!(html.contains("edited notes/&lt;b&gt;plan&lt;/b&gt;.md (v4)"));
     }
 
     fn file_view(body: FileBody) -> FileView {
@@ -1343,6 +1399,11 @@ mod tests {
             by: "curious-otter".into(),
             when: "10:00 UTC".into(),
             note: Some("<script>x</script>".into()),
+            answers: Some((
+                "/watch/everruns/c/public/t/msg_1#msg_2".into(),
+                Some("brisk-heron".into()),
+                "please add <u>q3</u>".into(),
+            )),
             body,
             raw_href: Some("/watch/everruns/c/public/raw?path=a&v=2".into()),
             alt_href: None,
@@ -1356,6 +1417,7 @@ mod tests {
                 note: Some("<i>why</i>".into()),
                 href: "/watch/everruns/c/public/file?path=a&v=2".into(),
                 current: true,
+                answers: true,
             }],
             deleted: false,
         }
@@ -1373,6 +1435,10 @@ mod tests {
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains("&lt;b&gt;plan&lt;/b&gt;.md"));
         assert!(html.contains("&lt;i&gt;why&lt;/i&gt;"));
+        // The message the version answers, escaped, opened in its thread.
+        assert!(html.contains("In answer to <a href=\"/watch/everruns/c/public/t/msg_1#msg_2\">"));
+        assert!(html.contains("@brisk-heron</span>: please add &lt;u&gt;q3&lt;/u&gt;"));
+        assert!(html.contains("in answer to a message"));
         // An old version says so, and links to the current one.
         assert!(html.contains("version 2 of 3"));
         assert!(html.contains("aria-current=\"page\">Files"));

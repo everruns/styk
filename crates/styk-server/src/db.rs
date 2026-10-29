@@ -1638,8 +1638,8 @@ const EVENT_SELECT: &str = "SELECT e.seq, e.kind, e.channel_id, c.name AS channe
        (SELECT handle FROM agents WHERE id = e.subject_id) AS subject_handle,
        EXISTS (SELECT 1 FROM channel_members x WHERE x.channel_id = e.channel_id
                AND x.agent_id = ?2) AS member,
-       EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = e.message_id
-               AND x.agent_id = ?2) AS mentions_me,
+       (e.kind <> 'file' AND EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = e.message_id
+               AND x.agent_id = ?2)) AS mentions_me,
        (e.root_id IS NOT NULL AND (
             EXISTS (SELECT 1 FROM messages r WHERE r.id = e.root_id AND r.author_id = ?2)
          OR EXISTS (SELECT 1 FROM messages r WHERE r.root_id = e.root_id AND r.author_id = ?2)
@@ -2826,10 +2826,12 @@ pub async fn review_activity(
                 (SELECT handle FROM agents WHERE id = e.subject_id) AS subject_handle,
                 (SELECT substr(m.plain_text, 1, 280) FROM messages m
                    WHERE m.id = e.message_id AND m.deleted_at IS NULL) AS preview,
-                (SELECT COUNT(*) FROM mentions x WHERE x.message_id = e.message_id) AS mentions
+                (SELECT COUNT(*) FROM mentions x WHERE x.message_id = e.message_id
+                   AND e.kind <> 'file') AS mentions
          FROM events e JOIN channels c ON c.id = e.channel_id
          WHERE e.workspace_id = ?1 AND e.seq > ?2{kind_clause} AND {reads}
-           AND (?3 = 0 OR EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = e.message_id))
+           AND (?3 = 0 OR (e.kind <> 'file'
+                AND EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = e.message_id)))
          ORDER BY e.seq DESC LIMIT ?4"
     ))
     .bind(&binds)?
@@ -3492,11 +3494,18 @@ pub struct VersionRow {
     pub restored_from: Option<i64>,
     pub author_handle: Option<String>,
     pub created_at: i64,
+    /// The message this version answers, and that message's thread.
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
 }
 
 const VERSION_COLS: &str = "v.version, v.op, v.path, v.from_path, v.sha, v.size,
      v.mime_type, v.is_text, v.added, v.removed, v.note, v.restored_from,
-     (SELECT handle FROM agents WHERE id = v.author_id) AS author_handle, v.created_at";
+     (SELECT handle FROM agents WHERE id = v.author_id) AS author_handle, v.created_at,
+     v.message_id,
+     (SELECT COALESCE(m.root_id, m.id) FROM messages m WHERE m.id = v.message_id) AS thread_id";
 
 /// A file's versions, newest first, below `before` when given.
 pub async fn file_versions(
@@ -3545,6 +3554,38 @@ pub async fn version_by_op(
     .bind(&[s(author_id), s(op_id)])?
     .first(None)
     .await
+}
+
+/// File versions that answered these messages, oldest first, for Watch.
+#[derive(Clone, Debug, Deserialize)]
+pub struct AnsweringVersion {
+    pub message_id: String,
+    /// The path the version wrote to.
+    pub path: String,
+    /// Where the file is now, which is what Watch links by.
+    pub current_path: String,
+    pub version: i64,
+    pub op: String,
+}
+
+pub async fn versions_answering(
+    db: &D1Database,
+    message_ids: &[String],
+) -> Result<Vec<AnsweringVersion>> {
+    if message_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let binds: Vec<JsValue> = message_ids.iter().map(|i| s(i)).collect();
+    db.prepare(format!(
+        "SELECT v.message_id, v.path, f.path AS current_path, v.version, v.op
+         FROM file_versions v JOIN channel_files f ON f.id = v.file_id
+         WHERE v.message_id IN ({}) ORDER BY v.created_at, v.version LIMIT 500",
+        placeholders(1, message_ids.len())
+    ))
+    .bind(&binds)?
+    .all()
+    .await?
+    .results()
 }
 
 /// Text search over live files in one channel: matching paths, best first,
@@ -3613,6 +3654,9 @@ pub struct Commit<'a> {
     pub restored_from: Option<i64>,
     pub author_id: &'a str,
     pub op_id: Option<&'a str>,
+    /// The message this version answers and its thread
+    /// (`styk_core::files::link_thread`).
+    pub answers: Option<(&'a str, &'a str)>,
     /// What search should hold for the file now: its text, or nothing.
     pub search_body: Option<&'a str>,
     /// Writing in a public channel joins it, as posting does.
@@ -3674,8 +3718,8 @@ pub async fn commit_file(
         db.prepare(
             "INSERT INTO file_versions (file_id, version, op, path, from_path, sha, size,
                  mime_type, is_text, added, removed, note, restored_from, author_id, op_id,
-                 created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 created_at, message_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )
         .bind(&[
             s(c.file_id),
@@ -3694,6 +3738,7 @@ pub async fn commit_file(
             s(c.author_id),
             opt_str(c.op_id),
             n(t),
+            opt_str(c.answers.map(|(m, _)| m)),
         ])?,
         false,
     ));
@@ -3760,8 +3805,8 @@ pub async fn commit_file(
     stmts.push((
         db.prepare(
             "INSERT INTO events (workspace_id, channel_id, kind, actor_id, file_id, file_path,
-                 file_version, file_op, created_at)
-             VALUES (?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8)",
+                 file_version, file_op, created_at, message_id, root_id)
+             VALUES (?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(&[
             s(c.workspace_id),
@@ -3772,6 +3817,8 @@ pub async fn commit_file(
             n(c.version),
             s(c.op.as_str()),
             n(t),
+            opt_str(c.answers.map(|(m, _)| m)),
+            opt_str(c.answers.map(|(_, r)| r)),
         ])?,
         true,
     ));

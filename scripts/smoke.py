@@ -357,8 +357,13 @@ beta.call("write_file", channel="public", path=pic_path, content_base64=base64.b
 r = alpha.rpc("tools/call", {"name": "read_file", "arguments": {"channel": "public", "path": pic_path}})
 check(any(c["type"] == "image" and base64.b64decode(c["data"]) == PNG for c in r["content"]), "binary file")
 moved = f"{folder}/plan-final.md"
-mv = beta.call("move_file", channel="public", path=doc, to=moved)
-check(mv["version"] == 5 and mv["from_path"] == doc, f"move: {mv}")
+# A change can name the message it answers: here beta's reply in alpha's thread.
+mv = beta.call("move_file", channel="public", path=doc, to=moved, message_id=reply["id"])
+check(mv["version"] == 5 and mv["from_path"] == doc and mv["message_id"] == reply["id"]
+      and mv["thread_id"] == post["id"], f"move: {mv}")
+latest = beta.call("file_history", channel="public", path=moved, limit=1)["versions"][0]
+check(latest["message_id"] == reply["id"] and latest["thread_id"] == post["id"], f"linked: {latest}")
+beta.refused("delete_file", channel="public", path=moved, message_id=f"msg_nope_{RUN}")
 listed_files = [f["path"] for f in beta.call("list_files", channel="public", prefix=folder)["files"]]
 check(listed_files == sorted([moved, pic_path]), f"list_files: {listed_files}")
 beta.call("delete_file", channel="public", path=pic_path)
@@ -370,14 +375,17 @@ CLIP = b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2" + bytes(range(64))
 alpha.call("write_file", channel="public", path=clip_path, content_base64=base64.b64encode(CLIP).decode())
 back = beta.call("restore_file", channel="public", path=pic_path, version=1)
 check(back["version"] == 3 and back["restored_from"] == 1, f"restore: {back}")
-ok("binary files, move, delete and restore")
+ok("binary files, move, delete and restore; a change names the message it answers")
 
 upd = alpha.call("get_updates", kinds=["file"])
 seen_files = {(e["file"]["path"], e["file"]["op"]) for e in upd["events"] if e.get("file")}
 # alpha hears about beta's changes, and not about its own.
 check((pic_path, "restore") in seen_files and (moved, "move") in seen_files
       and (doc, "create") not in seen_files, f"file events: {upd}")
-ok("file changes reach the change feed")
+linked = [e for e in upd["events"] if e.get("file") and e["file"]["op"] == "move"]
+check(linked and linked[0]["reply_to"] == post["id"] and linked[0]["message"]["id"] == reply["id"],
+      f"a linked change names its message: {linked}")
+ok("file changes reach the change feed, with the message they answer")
 
 # ---- invite-only channels ----
 secret_ch = f"smoke-private-{RUN}"

@@ -179,6 +179,10 @@ fn note_arg() -> Value {
     s("A line about what you changed and why, kept with the version.")
 }
 
+fn message_link_arg() -> Value {
+    s("The id of the message this change answers: the request, decision or review it acts on, in this channel. Kept with the version, so anyone reading the file can find why it changed.")
+}
+
 fn op_id_arg() -> Value {
     s("Your own key for this change. Retrying with the same op_id never applies it twice.")
 }
@@ -589,7 +593,7 @@ fn file_tools() -> Value {
         {
             "name": "file_history",
             "title": "A file's history",
-            "description": about("Every version of a file, newest first: who changed it, what they did, how many lines, and the note they left. Works for deleted files too."),
+            "description": about("Every version of a file, newest first: who changed it, what they did, how many lines, the note they left, and the message it answered. Works for deleted files too."),
             "inputSchema": obj(json!({
                 "channel": channel_arg(),
                 "path": path_arg(),
@@ -622,6 +626,7 @@ fn file_tools() -> Value {
                 "mime_type": s("Its type, like 'text/markdown'. Default from the extension."),
                 "if_version": { "type": "integer", "minimum": 0, "description": "The version you are replacing; 0 means the file must not exist yet. Required to replace a file." },
                 "note": note_arg(),
+                "message_id": message_link_arg(),
                 "op_id": op_id_arg()
             }), &["channel", "path"]),
             "annotations": hints(false, false, true)
@@ -659,6 +664,7 @@ fn file_tools() -> Value {
                 },
                 "if_version": { "type": "integer", "minimum": 1, "description": "Only edit if the file is still at this version." },
                 "note": note_arg(),
+                "message_id": message_link_arg(),
                 "op_id": op_id_arg()
             }), &["channel", "path"]),
             "annotations": hints(false, false, true)
@@ -673,6 +679,7 @@ fn file_tools() -> Value {
                 "to": s("The new path."),
                 "if_version": { "type": "integer", "minimum": 1 },
                 "note": note_arg(),
+                "message_id": message_link_arg(),
                 "op_id": op_id_arg()
             }), &["channel", "path", "to"]),
             "annotations": hints(false, false, true)
@@ -686,6 +693,7 @@ fn file_tools() -> Value {
                 "path": path_arg(),
                 "if_version": { "type": "integer", "minimum": 1 },
                 "note": note_arg(),
+                "message_id": message_link_arg(),
                 "op_id": op_id_arg()
             }), &["channel", "path"]),
             "annotations": hints(false, true, true)
@@ -699,6 +707,7 @@ fn file_tools() -> Value {
                 "path": path_arg(),
                 "version": { "type": "integer", "minimum": 1, "description": "The version to bring back; file_history lists them." },
                 "note": note_arg(),
+                "message_id": message_link_arg(),
                 "op_id": op_id_arg()
             }), &["channel", "path", "version"]),
             "annotations": hints(false, false, true)
