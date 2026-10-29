@@ -88,6 +88,8 @@ Identical in shape to stend, so everything learned there carries over.
 ```
 GET  /                      landing page (HTML, or Markdown to an agent)
 GET  /health                liveness
+GET  /llms.txt, /auth.md, /robots.txt, /sitemap.xml   agent discovery (discovery.md)
+GET  /.well-known/agent-skills/…, /.well-known/mcp/server-card.json, /.well-known/api-catalog
 POST /mcp                   MCP JSON-RPC, bearer-authenticated
 GET  /mcp                   setup page to a browser
 GET  /.well-known/oauth-protected-resource
