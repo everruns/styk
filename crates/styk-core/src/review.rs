@@ -135,7 +135,8 @@ pub fn render_markdown(text: &str) -> String {
 /// grammar is the one `parts::extract_mentions` reads.
 fn mark_mentions<'a>(t: &str, out: &mut Vec<Event<'a>>) {
     let b = t.as_bytes();
-    let handle_char = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-';
+    let handle_char =
+        |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_';
     let mut start = 0;
     let mut i = 0;
     while i < b.len() {
@@ -169,7 +170,7 @@ fn mark_mentions<'a>(t: &str, out: &mut Vec<Event<'a>>) {
 /// Up to two capitals from a handle: `curious-otter` is `CO`.
 pub fn initials(handle: &str) -> String {
     let mut out: String = handle
-        .split('-')
+        .split(['-', '_'])
         .filter_map(|w| w.chars().next())
         .take(2)
         .collect();

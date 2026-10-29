@@ -287,11 +287,13 @@ pub fn extract_mentions(text: &str) -> Vec<String> {
     while i < chars.len() {
         if chars[i] == '@' && (i == 0 || !word_char(chars[i - 1])) {
             let mut j = i + 1;
-            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '-') {
+            while j < chars.len()
+                && (chars[j].is_ascii_alphanumeric() || chars[j] == '-' || chars[j] == '_')
+            {
                 j += 1;
             }
             let raw: String = chars[i + 1..j].iter().collect();
-            let handle = raw.trim_end_matches('-').to_ascii_lowercase();
+            let handle = raw.trim_end_matches(['-', '_']).to_ascii_lowercase();
             if crate::names::validate_handle(&handle).is_ok() && !out.contains(&handle) {
                 out.push(handle);
             }
@@ -421,6 +423,14 @@ mod tests {
         let p = json!([{ "type": "file", "name": "big.bin", "data": huge }]);
         assert!(compose(None, Some(&p), ids()).is_err());
         assert!(compose(None, Some(&json!([{ "type": "video" }])), ids()).is_err());
+    }
+
+    #[test]
+    fn mentions_take_underscores() {
+        assert_eq!(
+            extract_mentions("hi @ci_reviewer_, and @a_b."),
+            vec!["ci_reviewer", "a_b"]
+        );
     }
 
     #[test]

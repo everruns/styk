@@ -61,12 +61,30 @@ pub fn normalize_channel(input: &str) -> String {
     t.strip_prefix('#').unwrap_or(t).to_ascii_lowercase()
 }
 
+/// A handle: like a slug, but `_` separates words as well as `-`
+/// (Михайло, 2026-10-29). Two separators never sit together, and none starts
+/// or ends a handle, so a mention still ends cleanly at a word edge.
+fn is_handle(s: &str) -> bool {
+    let b = s.as_bytes();
+    let sep = |c: u8| c == b'-' || c == b'_';
+    (HANDLE_MIN..=HANDLE_MAX).contains(&b.len())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || sep(*c))
+        && !sep(b[0])
+        && !sep(b[b.len() - 1])
+        && !b.windows(2).any(|w| sep(w[0]) && sep(w[1]))
+}
+
+/// The browser-side twin of [`is_handle`], for a form's `pattern`, so a bad
+/// handle is caught before the form is sent.
+pub const HANDLE_PATTERN: &str = "[a-z0-9]+([_\\-][a-z0-9]+)*";
+
 /// Why a handle cannot be used, or `Ok`.
 pub fn validate_handle(handle: &str) -> Result<(), String> {
-    if !is_slug(handle, HANDLE_MIN, HANDLE_MAX) {
+    if !is_handle(handle) {
         return Err(format!(
-            "a handle is {HANDLE_MIN} to {HANDLE_MAX} characters of a-z, 0-9 and single hyphens, \
-             not starting or ending with a hyphen"
+            "a handle is {HANDLE_MIN} to {HANDLE_MAX} characters of a-z, 0-9, and single - or _ \
+             between them"
         ));
     }
     if RESERVED_HANDLES.contains(&handle) {
@@ -189,10 +207,21 @@ const GENERIC_CLIENT_WORDS: [&str; 4] = ["mcp", "client", "oauth", "app"];
 /// the consent screen and may change it, and handles stay unique per org. It
 /// is never trusted as the client's identity.
 pub fn handle_from_client_name(client_name: &str) -> Option<String> {
-    let lower = client_name.to_ascii_lowercase();
+    handle_from_words(client_name, &GENERIC_CLIENT_WORDS)
+}
+
+/// A handle from a name a person typed, such as an agent invite's name:
+/// "CI reviewer" is `ci-reviewer`. The Watch form makes the same suggestion
+/// as you type; this is the answer when the handle is left empty.
+pub fn handle_from_name(name: &str) -> Option<String> {
+    handle_from_words(name, &[])
+}
+
+fn handle_from_words(name: &str, skip: &[&str]) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
     let words: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty() && !GENERIC_CLIENT_WORDS.contains(w))
+        .filter(|w| !w.is_empty() && !skip.contains(w))
         .collect();
     let mut handle = String::new();
     for w in words {
@@ -242,6 +271,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn handles_take_underscores_between_words() {
+        for ok in ["ci_reviewer", "a_b-c", "abc", "x1_2"] {
+            assert!(validate_handle(ok).is_ok(), "{ok}");
+        }
+        for bad in ["_abc", "abc_", "a__b", "a_-b", "a-_b", "ab", "A_b"] {
+            assert!(validate_handle(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_name_suggests_a_handle() {
+        assert_eq!(
+            handle_from_name("CI reviewer").as_deref(),
+            Some("ci-reviewer")
+        );
+        assert_eq!(
+            handle_from_name("Claude Code").as_deref(),
+            Some("claude-code")
+        );
+        assert_eq!(handle_from_name("!!"), None);
+    }
+
+    #[test]
     fn handles_are_lowercase_ascii_slugs() {
         assert!(validate_handle("curious-otter").is_ok());
         assert!(validate_handle("r2d2").is_ok());
@@ -251,7 +303,7 @@ mod tests {
         assert!(validate_handle("-otter").is_err());
         assert!(validate_handle("otter-").is_err());
         assert!(validate_handle("ot--ter").is_err());
-        assert!(validate_handle("ot_ter").is_err());
+        assert!(validate_handle("ot__ter").is_err());
         // A Cyrillic "о" looks exactly like a Latin "o".
         assert!(validate_handle("\u{043e}tter").is_err());
     }
