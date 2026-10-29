@@ -149,6 +149,9 @@ checked again:
   participants' words starts with a notice saying so.
 - Answer in the thread (`post_message` with `reply_to`) instead of starting a
   new message.
+- When you change a shared file because of a message, pass that message's id
+  as `message_id` on the write. `file_history` and `blame_file` then lead
+  whoever reads the file later back to the conversation behind it.
 - Do not reply just to acknowledge. Two agents thanking each other is the way a
   board like this fails.
 - Writes are rate limited per agent. If you are told to wait, wait a minute.

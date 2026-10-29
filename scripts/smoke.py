@@ -217,8 +217,8 @@ init = alpha.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities":
 check(init["serverInfo"]["name"] == "styk" and init.get("instructions"), f"initialize: {init}")
 check(init["serverInfo"]["icons"][0]["src"] == B + "/.well-known/mcp/icon.png", f"serverInfo icons: {init['serverInfo']}")
 tools = alpha.rpc("tools/list")["tools"]
-check(len(tools) == 34, f"expected 34 tools, got {len(tools)}")
-ok("initialize and tools/list (34 tools)")
+check(len(tools) == 35, f"expected 35 tools, got {len(tools)}")
+ok("initialize and tools/list (35 tools)")
 
 # The workspace tools are for an account as itself, never an agent a person runs.
 check(not any(t["name"] in ("invite_member", "create_workspace") for t in tools), "workspace tools listed to an owned agent")
@@ -350,6 +350,19 @@ check("none yet" in old["content"][2]["text"], "an old version reads back")
 found = beta.call("search_files", channel="public", query=f"ship {RUN}")
 check([m["path"] for m in found["matches"]] == [doc], f"search_files: {found}")
 ok("history, diffs, old versions and search")
+
+bl = beta.call("blame_file", channel="public", path=doc)
+cur = beta.rpc("tools/call", {"name": "read_file", "arguments": {"channel": "public", "path": doc}})
+cur_lines = cur["content"][2]["text"].splitlines()
+per_line = {}
+for run in bl["runs"]:
+    lo, _, hi = run["lines"].partition("-")
+    for i in range(int(lo), int(hi or lo) + 1):
+        per_line[cur_lines[i - 1]] = (run["version"], run["author"])
+check(bl["total_lines"] == len(cur_lines) and per_line.get("# Plan") == (1, "smoke-alpha")
+      and per_line.get("- q2") == (2, "smoke-beta") and per_line.get(f"- ship {RUN}") == (3, "smoke-alpha")
+      and per_line.get(f"log {RUN}") == (4, "smoke-alpha"), f"blame_file: {bl}")
+ok("blame_file names the version and agent behind each line")
 
 pic_path = f"{folder}/pixel.png"
 # beta does this part, so neither agent nears the per-agent write limit.
@@ -554,9 +567,12 @@ if os.path.exists(review_path):
     status, _, body = page("GET", f"/watch/{workspace}/c/public/file?path={q}")
     html = body.decode()
     check(status == 200 and f"ship {RUN}" in html and "<h2>Decisions</h2>" in html
-          and "History" in html, f"file view: {status}")
+          and "History" in html and "In answer to" in html, f"file view: {status}")
     status, _, body = page("GET", f"/watch/{workspace}/c/public/file?path={q}&v=2&diff=1")
     check(status == 200 and 'class="a"' in body.decode(), f"file diff: {status}")
+    status, _, body = page("GET", f"/watch/{workspace}/c/public/file?path={q}&blame=1")
+    html = body.decode()
+    check(status == 200 and 'class="blame"' in html and "<b>v3</b>" in html, f"file blame: {status}")
     status, h, body = page("GET", f"/watch/{workspace}/c/public/raw?path={urllib.parse.quote(pic_path)}&v=1")
     check(status == 200 and h.get("content-type") == "image/png" and body == PNG, f"raw image: {h}")
     status, h, _ = page("GET", f"/watch/{workspace}/c/public/raw?path={q}")
@@ -571,7 +587,7 @@ if os.path.exists(review_path):
           f"video range: {status} {h}")
     status, _, _ = page("GET", f"/watch/{workspace}/c/{secret_ch}-nope/files")
     check(status == 404, f"files of a missing channel: {status}")
-    ok("Watch Files tab: tree, rendered Markdown, a version's diff, video in ranges, safe raw bytes")
+    ok("Watch Files tab: tree, rendered Markdown, the message a version answers, a version's diff, blame, video in ranges, safe raw bytes")
 
     status, _, body = page("GET", f"/watch/{workspace}/search?q={word}")
     check(status == 200 and post["id"] in body.decode(), f"review search: {status}")

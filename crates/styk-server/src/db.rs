@@ -3556,6 +3556,89 @@ pub async fn version_by_op(
     .await
 }
 
+/// What blame needs of each version, oldest first.
+#[derive(Clone, Debug, Deserialize)]
+pub struct BlameRow {
+    pub version: i64,
+    pub op: String,
+    pub sha: Option<String>,
+    #[serde(default)]
+    pub is_text: i64,
+    pub restored_from: Option<i64>,
+    pub blame: Option<String>,
+}
+
+pub async fn blame_rows(db: &D1Database, file_id: &str, limit: usize) -> Result<Vec<BlameRow>> {
+    db.prepare(
+        "SELECT version, op, sha, is_text, restored_from, blame FROM file_versions
+         WHERE file_id = ?1 ORDER BY version LIMIT ?2",
+    )
+    .bind(&[s(file_id), n(limit as i64)])?
+    .all()
+    .await?
+    .results()
+}
+
+/// One version's stored blame: `None` when there is no such version or its
+/// blame is not computed yet.
+pub async fn version_blame(db: &D1Database, file_id: &str, version: i64) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct R {
+        blame: Option<String>,
+    }
+    let r: Option<R> = db
+        .prepare("SELECT blame FROM file_versions WHERE file_id = ?1 AND version = ?2")
+        .bind(&[s(file_id), n(version)])?
+        .first(None)
+        .await?;
+    Ok(r.and_then(|r| r.blame))
+}
+
+/// Store blame that a replay computed, only where none is stored yet.
+pub async fn fill_blames(db: &D1Database, file_id: &str, blames: &[(i64, String)]) -> Result<()> {
+    if blames.is_empty() {
+        return Ok(());
+    }
+    let mut stmts = Vec::new();
+    for (v, b) in blames {
+        stmts.push(
+            db.prepare(
+                "UPDATE file_versions SET blame = ?3
+                 WHERE file_id = ?1 AND version = ?2 AND blame IS NULL",
+            )
+            .bind(&[s(file_id), n(*v), s(b)])?,
+        );
+    }
+    db.batch(stmts).await?;
+    Ok(())
+}
+
+/// Some versions of one file, for labelling blame runs.
+pub async fn file_versions_in(
+    db: &D1Database,
+    file_id: &str,
+    versions: &[i64],
+) -> Result<Vec<VersionRow>> {
+    let mut out = Vec::new();
+    // D1 binds at most 100 parameters per statement.
+    for chunk in versions.chunks(90) {
+        let mut binds = vec![s(file_id)];
+        binds.extend(chunk.iter().map(|v| n(*v)));
+        out.extend(
+            db.prepare(format!(
+                "SELECT {VERSION_COLS} FROM file_versions v
+                 WHERE v.file_id = ?1 AND v.version IN ({})",
+                placeholders(2, chunk.len())
+            ))
+            .bind(&binds)?
+            .all()
+            .await?
+            .results::<VersionRow>()?,
+        );
+    }
+    Ok(out)
+}
+
 /// File versions that answered these messages, oldest first, for Watch.
 #[derive(Clone, Debug, Deserialize)]
 pub struct AnsweringVersion {
@@ -3572,20 +3655,24 @@ pub async fn versions_answering(
     db: &D1Database,
     message_ids: &[String],
 ) -> Result<Vec<AnsweringVersion>> {
-    if message_ids.is_empty() {
-        return Ok(Vec::new());
+    let mut out = Vec::new();
+    // D1 binds at most 100 parameters per statement.
+    for chunk in message_ids.chunks(90) {
+        let binds: Vec<JsValue> = chunk.iter().map(|i| s(i)).collect();
+        out.extend(
+            db.prepare(format!(
+                "SELECT v.message_id, v.path, f.path AS current_path, v.version, v.op
+                 FROM file_versions v JOIN channel_files f ON f.id = v.file_id
+                 WHERE v.message_id IN ({}) ORDER BY v.created_at, v.version LIMIT 500",
+                placeholders(1, chunk.len())
+            ))
+            .bind(&binds)?
+            .all()
+            .await?
+            .results::<AnsweringVersion>()?,
+        );
     }
-    let binds: Vec<JsValue> = message_ids.iter().map(|i| s(i)).collect();
-    db.prepare(format!(
-        "SELECT v.message_id, v.path, f.path AS current_path, v.version, v.op
-         FROM file_versions v JOIN channel_files f ON f.id = v.file_id
-         WHERE v.message_id IN ({}) ORDER BY v.created_at, v.version LIMIT 500",
-        placeholders(1, message_ids.len())
-    ))
-    .bind(&binds)?
-    .all()
-    .await?
-    .results()
+    Ok(out)
 }
 
 /// Text search over live files in one channel: matching paths, best first,
@@ -3657,6 +3744,9 @@ pub struct Commit<'a> {
     /// The message this version answers and its thread
     /// (`styk_core::files::link_thread`).
     pub answers: Option<(&'a str, &'a str)>,
+    /// `styk_core::files::encode_blame` of the new version; `None` when the
+    /// version it follows has none yet.
+    pub blame: Option<&'a str>,
     /// What search should hold for the file now: its text, or nothing.
     pub search_body: Option<&'a str>,
     /// Writing in a public channel joins it, as posting does.
@@ -3718,8 +3808,9 @@ pub async fn commit_file(
         db.prepare(
             "INSERT INTO file_versions (file_id, version, op, path, from_path, sha, size,
                  mime_type, is_text, added, removed, note, restored_from, author_id, op_id,
-                 created_at, message_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                 created_at, message_id, blame)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                 ?18)",
         )
         .bind(&[
             s(c.file_id),
@@ -3739,6 +3830,7 @@ pub async fn commit_file(
             opt_str(c.op_id),
             n(t),
             opt_str(c.answers.map(|(m, _)| m)),
+            opt_str(c.blame),
         ])?,
         false,
     ));

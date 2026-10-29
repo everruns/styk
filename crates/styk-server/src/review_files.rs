@@ -185,6 +185,7 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(f.version);
     let diff = query_param(&req, "diff").is_some();
+    let blame = !diff && query_param(&req, "blame").is_some();
     let history = db::file_versions(&c.d1, &f.id, None, 100).await?;
     let this = match history.iter().find(|v| v.version == want) {
         Some(v) => v.clone(),
@@ -234,6 +235,51 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
             }
         }
         (None, false) => FileBody::Deleted,
+        (Some(sha), false) if blame && is_text => {
+            let text = String::from_utf8_lossy(&body(&env, &c.access.workspace.id, sha).await?)
+                .into_owned();
+            match crate::drive::blame_of(&env, &c.d1, &c.access.workspace.id, &f.id, this.version)
+                .await?
+            {
+                None => FileBody::Text(text),
+                Some(b) => {
+                    let mut wanted: Vec<i64> =
+                        b.iter().map(|(v, _)| *v).filter(|v| *v > 0).collect();
+                    wanted.sort_unstable();
+                    wanted.dedup();
+                    let meta: std::collections::HashMap<i64, db::VersionRow> =
+                        db::file_versions_in(&c.d1, &f.id, &wanted)
+                            .await?
+                            .into_iter()
+                            .map(|v| (v.version, v))
+                            .collect();
+                    let lines: Vec<&str> = text.lines().collect();
+                    let mut at = 0;
+                    let mut blocks = Vec::new();
+                    for (v, n) in b {
+                        let end = (at + n).min(lines.len());
+                        let m = meta.get(&v);
+                        blocks.push(rp::BlameBlock {
+                            version: v,
+                            author: m.and_then(|m| m.author_handle.clone()),
+                            when: m.map(|m| when(now, m.created_at)),
+                            note: m.and_then(|m| m.note.clone()),
+                            href: view_href(&base, &ch.name, &f.path, Some(v), true),
+                            message_href: m.and_then(|m| match (&m.message_id, &m.thread_id) {
+                                (Some(id), Some(t)) => {
+                                    Some(format!("{base}/c/{}/t/{t}#{id}", ch.name))
+                                }
+                                _ => None,
+                            }),
+                            first_line: at + 1,
+                            text: lines[at.min(end)..end].join("\n"),
+                        });
+                        at = end;
+                    }
+                    FileBody::Blame(blocks)
+                }
+            }
+        }
         (Some(sha), false) => {
             let bytes = body(&env, &c.access.workspace.id, sha).await?;
             if is_text {
@@ -252,7 +298,7 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
             }
         }
     };
-    let alt_href = match (diff, this.sha.is_some() || diff) {
+    let alt_href = match (diff || blame, this.sha.is_some() || diff) {
         (true, _) => Some((
             view_href(&base, &ch.name, &f.path, Some(this.version), false),
             "Show the file",
@@ -329,6 +375,8 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
         body,
         raw_href,
         alt_href,
+        blame_href: (is_text && this.sha.is_some() && !diff && !blame)
+            .then(|| view_href(&base, &ch.name, &f.path, Some(this.version), false) + "&blame=1"),
         latest_href: view_href(&base, &ch.name, &f.path, None, false),
         history: history_views,
         deleted: f.deleted_at.is_some(),

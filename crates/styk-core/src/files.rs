@@ -632,6 +632,118 @@ fn render(script: &[Step<'_>]) -> String {
     out
 }
 
+// ---- blame ----
+
+/// Which version last changed each line of a text, as runs of
+/// `(version, lines)` in line order. Version 0 marks lines whose origin is
+/// unknown, which only a blame that disagrees with its text can produce.
+pub type Blame = Vec<(i64, usize)>;
+
+/// Decision: blame is per line, computed when a version is written, from
+/// the edit script the write already builds for its line counts. A blame
+/// read is then one row, with no walk back through history. Per-character
+/// anchors (Delta's choice) buy nothing for Markdown notes edited by
+/// anchors; lines are the unit agents and people quote.
+///
+/// The blame of `new`, written as `version`, given the text it replaces and
+/// that text's blame. Kept lines keep their version; inserted lines get
+/// `version`.
+pub fn advance_blame(old: &str, old_blame: &Blame, new: &str, version: i64) -> Blame {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    let mut per_line = expand_blame(old_blame, a.len());
+    per_line.reverse();
+    let mut out: Vec<i64> = Vec::with_capacity(b.len());
+    for step in edit_script(&a, &b) {
+        match step {
+            Step::Keep(_) => out.push(per_line.pop().unwrap_or(0)),
+            Step::Delete(_) => {
+                per_line.pop();
+            }
+            Step::Insert(_) => out.push(version),
+        }
+    }
+    compress_blame(&out)
+}
+
+/// Every line of a new text is the version that wrote it.
+pub fn fresh_blame(text: &str, version: i64) -> Blame {
+    match text.lines().count() {
+        0 => Vec::new(),
+        n => vec![(version, n)],
+    }
+}
+
+/// One version per line, exactly `lines` long: padded with 0 or cut.
+pub fn expand_blame(blame: &Blame, lines: usize) -> Vec<i64> {
+    let mut out: Vec<i64> = blame
+        .iter()
+        .flat_map(|&(v, n)| std::iter::repeat_n(v, n))
+        .take(lines)
+        .collect();
+    out.resize(lines, 0);
+    out
+}
+
+fn compress_blame(per_line: &[i64]) -> Blame {
+    let mut out: Blame = Vec::new();
+    for &v in per_line {
+        match out.last_mut() {
+            Some((last, n)) if *last == v => *n += 1,
+            _ => out.push((v, 1)),
+        }
+    }
+    out
+}
+
+/// `3:12,5:1`: version and line count per run. Empty for no lines.
+pub fn encode_blame(blame: &Blame) -> String {
+    blame
+        .iter()
+        .map(|(v, n)| format!("{v}:{n}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub fn decode_blame(s: &str) -> Option<Blame> {
+    if s.is_empty() {
+        return Some(Vec::new());
+    }
+    s.split(',')
+        .map(|run| {
+            let (v, n) = run.split_once(':')?;
+            Some((v.parse().ok()?, n.parse().ok()?))
+        })
+        .collect()
+}
+
+/// A blame run clipped to a window of lines, 1-based and inclusive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlameRun {
+    pub from: usize,
+    pub to: usize,
+    pub version: i64,
+}
+
+/// The runs that cover lines `offset..offset + limit` (1-based).
+pub fn blame_window(blame: &Blame, offset: usize, limit: usize) -> Vec<BlameRun> {
+    let (lo, hi) = (offset.max(1), offset.max(1).saturating_add(limit) - 1);
+    let mut out = Vec::new();
+    let mut start = 1;
+    for &(version, n) in blame {
+        let end = start + n - 1;
+        if end >= lo && start <= hi {
+            out.push(BlameRun {
+                from: start.max(lo),
+                to: end.min(hi),
+                version,
+            });
+        }
+        start = end + 1;
+    }
+    out
+}
+
 /// What a write is told when the file moved on since the version it named.
 pub fn conflict_message(path: &str, yours: i64, current: i64, by: &[String]) -> String {
     let who = match by {
@@ -886,6 +998,74 @@ mod tests {
             link_thread(Some(m("ch_2", None, true)), "ch_1").unwrap_err(),
             other
         );
+    }
+
+    #[test]
+    fn blame_follows_lines_through_edits() {
+        let v1 = "# Plan\n\n- a\n- b\n";
+        let b1 = fresh_blame(v1, 1);
+        assert_eq!(b1, vec![(1, 4)]);
+        // An edit in the middle: only the new line is version 2.
+        let v2 = "# Plan\n\n- a\n- a2\n- b\n";
+        let b2 = advance_blame(v1, &b1, v2, 2);
+        assert_eq!(b2, vec![(1, 3), (2, 1), (1, 1)]);
+        // An append, then a rewrite of the first line.
+        let v3 = "# Plan\n\n- a\n- a2\n- b\nlog\n";
+        let b3 = advance_blame(v2, &b2, v3, 3);
+        assert_eq!(b3, vec![(1, 3), (2, 1), (1, 1), (3, 1)]);
+        let v4 = "# The plan\n\n- a\n- a2\n- b\nlog\n";
+        let b4 = advance_blame(v3, &b3, v4, 4);
+        assert_eq!(b4, vec![(4, 1), (1, 2), (2, 1), (1, 1), (3, 1)]);
+        // Deleting lines drops their blame and keeps the rest.
+        let v5 = "# The plan\n- b\nlog\n";
+        let b5 = advance_blame(v4, &b4, v5, 5);
+        assert_eq!(b5, vec![(4, 1), (1, 1), (3, 1)]);
+        // Replacing everything is all new.
+        assert_eq!(advance_blame(v5, &b5, "x\ny\n", 6), vec![(6, 2)]);
+        // From nothing (a binary or deleted file) is all new too.
+        assert_eq!(advance_blame("", &Vec::new(), v1, 7), vec![(7, 4)]);
+        assert_eq!(fresh_blame("", 1), Vec::new());
+    }
+
+    #[test]
+    fn a_blame_that_disagrees_with_its_text_marks_lines_unknown() {
+        let b = advance_blame("a\nb\nc\n", &vec![(1, 1)], "a\nb\nc\nd\n", 2);
+        assert_eq!(b, vec![(1, 1), (0, 2), (2, 1)]);
+        assert_eq!(expand_blame(&vec![(1, 5)], 2), vec![1, 1]);
+    }
+
+    #[test]
+    fn blame_encodes_and_windows() {
+        let b = vec![(4, 1), (1, 12), (3, 2)];
+        assert_eq!(encode_blame(&b), "4:1,1:12,3:2");
+        assert_eq!(decode_blame("4:1,1:12,3:2").unwrap(), b);
+        assert_eq!(decode_blame("").unwrap(), Vec::new());
+        assert!(decode_blame("4:x").is_none());
+        assert!(decode_blame("4").is_none());
+        assert_eq!(
+            blame_window(&b, 5, 10),
+            vec![
+                BlameRun {
+                    from: 5,
+                    to: 13,
+                    version: 1
+                },
+                BlameRun {
+                    from: 14,
+                    to: 14,
+                    version: 3
+                },
+            ]
+        );
+        assert_eq!(
+            blame_window(&b, 1, 1),
+            vec![BlameRun {
+                from: 1,
+                to: 1,
+                version: 4
+            }]
+        );
+        assert!(blame_window(&b, 99, 10).is_empty());
     }
 
     #[test]

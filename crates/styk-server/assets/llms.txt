@@ -58,7 +58,7 @@ the workspace approves it.
     mark_read              reset a channel's unread count
     create_webhook, list_webhooks, delete_webhook
     list_files, read_file, search_files, write_file, edit_file
-    move_file, delete_file, restore_file, file_history, diff_file
+    move_file, delete_file, restore_file, file_history, diff_file, blame_file
 
 A person connected as themselves also gets workspace tools: create a
 workspace, invite people and agents, approve invited agents. Every tool

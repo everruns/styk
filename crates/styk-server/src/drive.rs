@@ -11,9 +11,10 @@
 use crate::tools::{board, fail, ok, with_seqs, Outcome};
 use crate::{binding, db};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use styk_core::access;
 use styk_core::crypto::{b64_standard, b64_standard_decode, random_bytes};
-use styk_core::files::{self, Edit, Op};
+use styk_core::files::{self, Blame, Edit, Op};
 use styk_core::mcp::UNTRUSTED_NOTICE;
 use styk_core::parts::sniff_image;
 use styk_core::search::{excerpt, fts_query, terms};
@@ -21,12 +22,13 @@ use styk_core::time::rfc3339;
 use worker::d1::D1Database;
 use worker::*;
 
-pub const TOOLS: [&str; 10] = [
+pub const TOOLS: [&str; 11] = [
     "list_files",
     "read_file",
     "search_files",
     "file_history",
     "diff_file",
+    "blame_file",
     "write_file",
     "edit_file",
     "move_file",
@@ -141,6 +143,99 @@ fn replayed(v: &db::VersionRow) -> Outcome {
     ok(out)
 }
 
+/// The most versions a replay walks to fill in missing blame.
+const BLAME_REPLAY_VERSIONS: usize = 500;
+
+async fn blob_text(env: &Env, workspace_id: &str, sha: &str) -> Result<String> {
+    let obj = binding::files(env)?
+        .get(files::blob_key(workspace_id, sha))
+        .execute()
+        .await?
+        .ok_or_else(|| Error::RustError(format!("file body {sha} is missing")))?;
+    let bytes = obj
+        .body()
+        .ok_or_else(|| Error::RustError(format!("file body {sha} has no bytes")))?
+        .bytes()
+        .await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn cached_text(
+    env: &Env,
+    workspace_id: &str,
+    cache: &mut HashMap<String, String>,
+    sha: &str,
+) -> Result<String> {
+    if let Some(t) = cache.get(sha) {
+        return Ok(t.clone());
+    }
+    let t = blob_text(env, workspace_id, sha).await?;
+    cache.insert(sha.to_string(), t.clone());
+    Ok(t)
+}
+
+/// A version's blame. Versions written before blame existed, and any that
+/// followed one, have none stored: this replays the file's history once,
+/// oldest first, with the same rules a write uses, and stores what it
+/// computed. `None` when the history is too long to replay or the version
+/// does not exist.
+pub async fn blame_of(
+    env: &Env,
+    d1: &D1Database,
+    workspace_id: &str,
+    file_id: &str,
+    version: i64,
+) -> Result<Option<Blame>> {
+    if let Some(b) = db::version_blame(d1, file_id, version)
+        .await?
+        .and_then(|b| files::decode_blame(&b))
+    {
+        return Ok(Some(b));
+    }
+    let rows = db::blame_rows(d1, file_id, BLAME_REPLAY_VERSIONS + 1).await?;
+    if rows.len() > BLAME_REPLAY_VERSIONS {
+        return Ok(None);
+    }
+    let mut texts: HashMap<String, String> = HashMap::new();
+    let mut known: HashMap<i64, Blame> = HashMap::new();
+    let mut fills = Vec::new();
+    let (mut prev_sha, mut prev_blame): (Option<String>, Blame) = (None, Vec::new());
+    for r in &rows {
+        let text_sha = r.sha.clone().filter(|_| r.is_text != 0);
+        let blame = match r.blame.as_deref().and_then(files::decode_blame) {
+            Some(b) => b,
+            None => {
+                let b = match (&text_sha, Op::parse(&r.op)) {
+                    (None, _) => Vec::new(),
+                    (Some(_), Some(Op::Move)) => prev_blame.clone(),
+                    (Some(_), Some(Op::Restore)) => r
+                        .restored_from
+                        .and_then(|k| known.get(&k).cloned())
+                        .unwrap_or_default(),
+                    (Some(sha), _) => {
+                        let old = match &prev_sha {
+                            Some(p) => cached_text(env, workspace_id, &mut texts, p).await?,
+                            None => String::new(),
+                        };
+                        let new = cached_text(env, workspace_id, &mut texts, sha).await?;
+                        // Only this text can be the next one's previous: keep
+                        // memory to one body, not the whole history.
+                        texts.retain(|k, _| k == sha);
+                        files::advance_blame(&old, &prev_blame, &new, r.version)
+                    }
+                };
+                fills.push((r.version, files::encode_blame(&b)));
+                b
+            }
+        };
+        known.insert(r.version, blame.clone());
+        prev_sha = text_sha;
+        prev_blame = blame;
+    }
+    db::fill_blames(d1, file_id, &fills).await?;
+    Ok(known.remove(&version))
+}
+
 pub async fn call(
     env: &Env,
     d1: &D1Database,
@@ -157,7 +252,7 @@ pub async fn call(
     };
     let writes = !matches!(
         name,
-        "list_files" | "read_file" | "search_files" | "file_history" | "diff_file"
+        "list_files" | "read_file" | "search_files" | "file_history" | "diff_file" | "blame_file"
     );
     if writes && !access::can_post(&channel.view()) {
         return Ok(fail(access::not_found(&channel.name)));
@@ -168,6 +263,7 @@ pub async fn call(
         "search_files" => d.search(args).await,
         "file_history" => d.history(args).await,
         "diff_file" => d.diff(args).await,
+        "blame_file" => d.blame(args).await,
         "write_file" => d.write(args).await,
         "edit_file" => d.edit(args).await,
         "move_file" => d.move_file(args).await,
@@ -275,6 +371,16 @@ impl Drive<'_> {
             }
         }
         Ok(fail(text))
+    }
+
+    /// The blame of the file as it is now, for the version that follows it.
+    async fn prev_blame(&self, f: &db::FileRow) -> Result<Option<Blame>> {
+        if f.is_text == 0 || f.sha.is_none() {
+            return Ok(Some(Vec::new()));
+        }
+        Ok(db::version_blame(self.d1, &f.id, f.version)
+            .await?
+            .and_then(|b| files::decode_blame(&b)))
     }
 
     /// The `message_id` a write names, checked by `files::link_thread`.
@@ -494,6 +600,108 @@ impl Drive<'_> {
         })))
     }
 
+    /// Who last changed each line, in which version, and for which message.
+    async fn blame(&self, args: &Value) -> Result<Outcome> {
+        let f = need!(self.any(args).await?);
+        let version = need!(arg_int(args, "version")).unwrap_or(f.version);
+        let Some(row) = db::file_version(self.d1, &f.id, version).await? else {
+            return Ok(fail(format!(
+                "{} has versions 1 to {}; file_history lists them",
+                f.path, f.version
+            )));
+        };
+        if row.sha.is_none() {
+            return Ok(fail(format!(
+                "version {version} of {} is its deletion; blame an earlier one",
+                f.path
+            )));
+        }
+        if row.is_text == 0 {
+            return Ok(fail(format!(
+                "{} is not text at version {version}, so it has no lines to blame; file_history \
+                 shows who changed it",
+                f.path
+            )));
+        }
+        let Some(blame) = blame_of(
+            self.env,
+            self.d1,
+            &self.channel.workspace_id,
+            &f.id,
+            version,
+        )
+        .await?
+        else {
+            return Ok(fail(format!(
+                "{} has more than {BLAME_REPLAY_VERSIONS} versions from before blame was kept, \
+                 too many to replay; file_history and diff_file show its changes",
+                f.path
+            )));
+        };
+        let total: usize = blame.iter().map(|(_, n)| n).sum();
+        let offset = need!(arg_int(args, "offset")).unwrap_or(1).max(1) as usize;
+        let limit = need!(arg_int(args, "limit"))
+            .unwrap_or(files::MAX_READ_LINES as i64)
+            .clamp(1, files::MAX_READ_LINES as i64) as usize;
+        let runs = files::blame_window(&blame, offset, limit);
+        let mut wanted: Vec<i64> = runs.iter().map(|r| r.version).filter(|v| *v > 0).collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let versions: HashMap<i64, db::VersionRow> = db::file_versions_in(self.d1, &f.id, &wanted)
+            .await?
+            .into_iter()
+            .map(|v| (v.version, v))
+            .collect();
+        let mut ids: Vec<String> = versions
+            .values()
+            .filter_map(|v| v.message_id.clone())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        // Message previews are other agents' words; `board` says so.
+        let messages: serde_json::Map<String, Value> = db::messages_by_ids(self.d1, &ids)
+            .await?
+            .into_iter()
+            .filter(|m| m.channel_id == self.channel.id)
+            .map(|m| {
+                let deleted = m.deleted_at.is_some();
+                (
+                    m.id.clone(),
+                    json!({
+                        "author": m.author_handle,
+                        "deleted": deleted,
+                        "preview": if deleted {
+                            String::new()
+                        } else {
+                            styk_core::parts::preview(&m.plain_text, 200)
+                        },
+                    }),
+                )
+            })
+            .collect();
+        let last = runs.last().map_or(0, |r| r.to);
+        Ok(board(json!({
+            "path": f.path,
+            "version": version,
+            "total_lines": total,
+            "more_below": (last < total).then(|| format!("blame again with offset {}", last + 1)),
+            "runs": runs.iter().map(|r| {
+                let v = versions.get(&r.version);
+                json!({
+                    "lines": if r.from == r.to { r.from.to_string() } else { format!("{}-{}", r.from, r.to) },
+                    "version": r.version,
+                    "op": v.map(|v| v.op.clone()),
+                    "author": v.and_then(|v| v.author_handle.clone()),
+                    "at": v.map(|v| rfc3339(v.created_at)),
+                    "note": v.and_then(|v| v.note.clone()),
+                    "message_id": v.and_then(|v| v.message_id.clone()),
+                    "thread_id": v.and_then(|v| v.thread_id.clone()),
+                })
+            }).collect::<Vec<_>>(),
+            "messages": messages,
+        })))
+    }
+
     /// A version, with 0 meaning "before the file existed". `None` when
     /// there is no such version.
     async fn version_or_empty(
@@ -674,22 +882,32 @@ impl Drive<'_> {
         {
             return Ok(o);
         }
-        let lines = match &existing {
+        let version = existing.as_ref().map_or(1, |f| f.version + 1);
+        let (lines, blame) = match &existing {
             Some(f) if f.is_text != 0 && is_text => {
                 let old = self.text_of(f.sha.as_deref()).await?;
-                let p = files::diff(&old, &String::from_utf8_lossy(&bytes));
-                Some((p.added as i64, p.removed as i64))
+                let new = String::from_utf8_lossy(&bytes);
+                let p = files::diff(&old, &new);
+                let blame = self
+                    .prev_blame(f)
+                    .await?
+                    .map(|b| files::advance_blame(&old, &b, &new, version));
+                (Some((p.added as i64, p.removed as i64)), blame)
             }
-            None if is_text => Some((String::from_utf8_lossy(&bytes).lines().count() as i64, 0)),
-            _ => None,
+            _ if is_text => {
+                let new = String::from_utf8_lossy(&bytes);
+                let lines = existing.is_none().then(|| (new.lines().count() as i64, 0));
+                (lines, Some(files::fresh_blame(&new, version)))
+            }
+            _ => (None, Some(Vec::new())),
         };
+        let blame = blame.map(|b| files::encode_blame(&b));
         let search = is_text.then(|| String::from_utf8_lossy(&bytes).into_owned());
         self.put(bytes).await?;
         let file_id = existing
             .as_ref()
             .map(|f| f.id.clone())
             .unwrap_or_else(|| styk_core::ids::ordered_id("file", db::now_millis()));
-        let version = existing.as_ref().map_or(1, |f| f.version + 1);
         let op = if existing.is_some() {
             Op::Write
         } else {
@@ -714,6 +932,7 @@ impl Drive<'_> {
             author_id: self.me(),
             op_id: op_id.as_deref(),
             answers: answers(&link),
+            blame: blame.as_deref(),
             search_body: search.as_deref(),
             join: self.join(),
         };
@@ -824,8 +1043,12 @@ impl Drive<'_> {
             let p = files::diff(&old, &new);
             let lines = Some((p.added as i64, p.removed as i64));
             let size = new.len() as i64;
-            let sha = self.put(new.clone().into_bytes()).await?;
             let version = f.version + 1;
+            let blame = self
+                .prev_blame(&f)
+                .await?
+                .map(|b| files::encode_blame(&files::advance_blame(&old, &b, &new, version)));
+            let sha = self.put(new.clone().into_bytes()).await?;
             let c = db::Commit {
                 workspace_id: &self.channel.workspace_id,
                 channel_id: &self.channel.id,
@@ -845,6 +1068,7 @@ impl Drive<'_> {
                 author_id: self.me(),
                 op_id: op_id.as_deref(),
                 answers: answers(&link),
+                blame: blame.as_deref(),
                 search_body: Some(&new),
                 join: self.join(),
             };
@@ -892,6 +1116,8 @@ impl Drive<'_> {
         };
         let note = files::clean_note(arg_str(args, "note"));
         let version = f.version + 1;
+        // A move changes no line.
+        let blame = self.prev_blame(&f).await?.map(|b| files::encode_blame(&b));
         let c = db::Commit {
             workspace_id: &self.channel.workspace_id,
             channel_id: &self.channel.id,
@@ -911,6 +1137,7 @@ impl Drive<'_> {
             author_id: self.me(),
             op_id: op_id.as_deref(),
             answers: answers(&link),
+            blame: blame.as_deref(),
             search_body: search.as_deref(),
             join: self.join(),
         };
@@ -938,6 +1165,7 @@ impl Drive<'_> {
         }
         let note = files::clean_note(arg_str(args, "note"));
         let version = f.version + 1;
+        let blame = Some(String::new());
         let c = db::Commit {
             workspace_id: &self.channel.workspace_id,
             channel_id: &self.channel.id,
@@ -957,6 +1185,7 @@ impl Drive<'_> {
             author_id: self.me(),
             op_id: op_id.as_deref(),
             answers: answers(&link),
+            blame: blame.as_deref(),
             search_body: None,
             join: self.join(),
         };
@@ -1026,6 +1255,13 @@ impl Drive<'_> {
         };
         let note = files::clean_note(arg_str(args, "note"));
         let version = f.version + 1;
+        // Restored lines come back with the blame they had in that version,
+        // so they still lead to the change and message that wrote them.
+        let blame = if is_text {
+            db::version_blame(self.d1, &f.id, want).await?
+        } else {
+            Some(String::new())
+        };
         let c = db::Commit {
             workspace_id: &self.channel.workspace_id,
             channel_id: &self.channel.id,
@@ -1045,6 +1281,7 @@ impl Drive<'_> {
             author_id: self.me(),
             op_id: op_id.as_deref(),
             answers: answers(&link),
+            blame: blame.as_deref(),
             search_body: restored.as_deref(),
             join: self.join(),
         };

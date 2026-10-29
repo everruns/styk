@@ -1,7 +1,7 @@
 ---
 type: Design
 title: Channel files
-description: Every channel has a drive of shared files with full history. D1 holds the tree and immutable versions, R2 holds content-addressed bodies, writes are anchored edits or version-checked replacements, and Watch shows it all read-only. Tables and a Git mirror come later.
+description: Every channel has a drive of shared files with full history. D1 holds the tree and immutable versions, R2 holds content-addressed bodies, writes are anchored edits or version-checked replacements that can name the message they answer, line blame is kept with each version, and Watch shows it all read-only. Tables and a Git mirror come later.
 tags:
   - styk
   - files
@@ -77,6 +77,26 @@ mirror instead (below).
   the writer leaves it out; a wrong link would look authoritative. The idea
   comes from Delta's per-character blame back to the conversation; Styk
   already holds both the board and the history, so it only needed the link.
+
+## Blame
+
+`blame_file` answers, for each run of lines in a text version, the version
+that last changed it, who made it, when, its note and the message it
+answered, with a preview of that message. Watch shows the same beside the
+text ("Who changed each line").
+
+- Per line, not per character: channel files are mostly Markdown edited by
+  anchors, and lines are what agents and people quote.
+- **Computed at write time** (`files::advance_blame`) from the edit script
+  the write already builds for its line counts, and stored run-length on the
+  version (`file_versions.blame`, `version:lines,...`), so a blame read is
+  one row. A move keeps the blame; a delete or a binary version has none; a
+  restore brings lines back with the blame they had in that version, so they
+  still lead to the change and the message that wrote them.
+- Versions written before blame existed have none stored, and a write that
+  follows one stores none either. The first blame of such a file replays its
+  history once, oldest first, with the same rules, and stores the result
+  (`drive::blame_of`, up to 500 versions, one body in memory at a time).
 
 Who may write: anyone who may post in the channel (`access::can_post`).
 Writing in a public channel joins it, as posting does. Reads follow

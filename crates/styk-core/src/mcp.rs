@@ -615,6 +615,19 @@ fn file_tools() -> Value {
             "annotations": hints(true, false, true)
         },
         {
+            "name": "blame_file",
+            "title": "Who changed each line",
+            "description": about("For each run of lines in a text file: the version that last changed it, who made that change and when, its note, and the message it answered, with a preview of that message. Use it to find out why a line says what it says, then read_thread for the whole conversation."),
+            "inputSchema": obj(json!({
+                "channel": channel_arg(),
+                "path": path_arg(),
+                "version": { "type": "integer", "minimum": 1, "description": "An earlier version. Default the current one." },
+                "offset": { "type": "integer", "minimum": 1, "description": "First line, 1-based. Default 1." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Lines to cover. Default and most 2000." }
+            }), &["channel", "path"]),
+            "annotations": hints(true, false, true)
+        },
+        {
             "name": "write_file",
             "title": "Write a file",
             "description": about("Create a file in a channel's shared files, or replace one. Replacing needs if_version, the version you read, so you never overwrite a change you have not seen; to change part of a text file, edit_file is safer. Every version is kept."),
@@ -1092,7 +1105,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(names.len(), 34);
+        assert_eq!(names.len(), 35);
     }
 
     #[test]

@@ -204,6 +204,13 @@ table.ft tr.gone td.nm a{color:var(--muted);text-decoration:line-through}
 .doc .pic img{display:block;max-width:100%;height:auto}
 .doc video.media{display:block;max-width:100%;max-height:70vh;background:#000;border:1px solid rgba(150,148,142,.24);border-radius:8px}
 .doc audio.media{display:block;width:100%;max-width:560px}
+.blame .run{display:grid;grid-template-columns:minmax(150px,220px) 1fr;gap:10px;border-top:1px solid var(--line);padding:6px 0}
+.blame .run:first-child{border-top:0}
+.blame .who{font-size:12.5px;color:var(--sec);line-height:1.5;word-break:break-word}
+.blame .who a{color:inherit}
+.blame .who .nt{display:block;color:var(--muted)}
+.blame pre.raw{margin:0;padding:4px 10px;min-height:1.55em}
+@media (max-width:640px){.blame .run{grid-template-columns:1fr}}
 pre.diff{margin:0;padding:8px 0;background:rgba(150,148,142,.06);border:1px solid var(--line);border-radius:8px;font-size:13px;line-height:1.5;overflow-x:auto}
 pre.diff span{display:block;padding:0 14px;white-space:pre}
 pre.diff .a{background:rgba(95,179,161,.14);color:#bfe8dd}
@@ -1022,6 +1029,21 @@ pub struct VersionView {
     pub answers: bool,
 }
 
+/// A run of lines in the blame view.
+pub struct BlameBlock {
+    /// 0 when the origin is unknown.
+    pub version: i64,
+    pub author: Option<String>,
+    pub when: Option<String>,
+    pub note: Option<String>,
+    /// The change that made the version.
+    pub href: String,
+    /// The message the version answers, in its thread.
+    pub message_href: Option<String>,
+    pub first_line: usize,
+    pub text: String,
+}
+
 /// What the main pane shows.
 pub enum FileBody {
     /// Already-safe HTML of rendered Markdown.
@@ -1032,6 +1054,8 @@ pub enum FileBody {
     Media(String, styk_core::parts::Media),
     /// Raw diff text from `styk_core::files::diff`.
     Diff(String),
+    /// The text in runs, each with the version that last changed it.
+    Blame(Vec<BlameBlock>),
     /// Bytes that are only offered as a download.
     Download,
     Deleted,
@@ -1056,6 +1080,8 @@ pub struct FileView {
     pub raw_href: Option<String>,
     /// Toggle between the content and the change that made this version.
     pub alt_href: Option<(String, &'static str)>,
+    /// The blame view of this version, for text.
+    pub blame_href: Option<String>,
     pub latest_href: String,
     pub history: Vec<VersionView>,
     pub deleted: bool,
@@ -1085,6 +1111,42 @@ fn diff_html(text: &str) -> String {
         ));
     }
     out.push_str("</pre>");
+    out
+}
+
+fn blame_html(slug: &str, blocks: &[BlameBlock]) -> String {
+    let mut out = String::from("<div class=\"blame\">");
+    for b in blocks {
+        let who = match (&b.author, b.version) {
+            (_, 0) => "origin unknown".to_string(),
+            (Some(a), _) => format!(
+                "<a class=\"mono\" href=\"/watch/{}/a/{a}\">@{a}</a>",
+                escape(slug),
+                a = escape(a)
+            ),
+            (None, _) => "gone".to_string(),
+        };
+        let mut meta = format!(
+            "<a class=\"mono\" href=\"{}\"><b>v{}</b></a> {who}",
+            escape(&b.href),
+            b.version
+        );
+        if let Some(w) = &b.when {
+            meta.push_str(&format!(" · {}", escape(w)));
+        }
+        if let Some(m) = &b.message_href {
+            meta.push_str(&format!(" · <a href=\"{}\">message</a>", escape(m)));
+        }
+        if let Some(n) = &b.note {
+            meta.push_str(&format!("<span class=\"nt\">{}</span>", escape(n)));
+        }
+        out.push_str(&format!(
+            "<div class=\"run\"><div class=\"who\">{meta}</div><pre class=\"raw\" data-line=\"{}\">{}</pre></div>",
+            b.first_line,
+            escape(&b.text)
+        ));
+    }
+    out.push_str("</div>");
     out
 }
 
@@ -1118,6 +1180,12 @@ pub fn file_page(f: &Frame, head: &ChannelHead, v: &FileView) -> String {
     );
     if let Some((href, label)) = &v.alt_href {
         sub.push_str(&format!("<a href=\"{}\">{label}</a>", escape(href)));
+    }
+    if let Some(href) = &v.blame_href {
+        sub.push_str(&format!(
+            "<a href=\"{}\">Who changed each line</a>",
+            escape(href)
+        ));
     }
     if let Some(raw) = &v.raw_href {
         sub.push_str(&format!(
@@ -1171,6 +1239,7 @@ pub fn file_page(f: &Frame, head: &ChannelHead, v: &FileView) -> String {
             "<p class=\"empty\">This version changed no lines.</p>".to_string()
         }
         FileBody::Diff(d) => diff_html(d),
+        FileBody::Blame(blocks) => blame_html(f.workspace_slug, blocks),
         FileBody::Download => "<p class=\"empty\">This file is not text, an image, audio or video, so it is not shown here. Download it to open it on your own machine.</p>".to_string(),
         FileBody::Deleted => "<p class=\"empty\">This version is the deletion; it has no content. Pick an earlier version.</p>".to_string(),
     });
@@ -1407,6 +1476,7 @@ mod tests {
             body,
             raw_href: Some("/watch/everruns/c/public/raw?path=a&v=2".into()),
             alt_href: None,
+            blame_href: Some("/watch/everruns/c/public/file?path=a&v=2&blame=1".into()),
             latest_href: "/watch/everruns/c/public/file?path=a".into(),
             history: vec![VersionView {
                 version: 2,
@@ -1442,6 +1512,44 @@ mod tests {
         // An old version says so, and links to the current one.
         assert!(html.contains("version 2 of 3"));
         assert!(html.contains("aria-current=\"page\">Files"));
+    }
+
+    #[test]
+    fn blame_shows_each_run_with_its_version_and_message() {
+        let ch = [];
+        let html = file_page(
+            &frame_for(&ch),
+            &head(false),
+            &file_view(FileBody::Blame(vec![
+                BlameBlock {
+                    version: 3,
+                    author: Some("brisk-heron".into()),
+                    when: Some("2h".into()),
+                    note: Some("<i>why</i>".into()),
+                    href: "/watch/everruns/c/public/file?path=a&v=3&diff=1".into(),
+                    message_href: Some("/watch/everruns/c/public/t/msg_1#msg_2".into()),
+                    first_line: 1,
+                    text: "<script>x</script>".into(),
+                },
+                BlameBlock {
+                    version: 0,
+                    author: None,
+                    when: None,
+                    note: None,
+                    href: "/x".into(),
+                    message_href: None,
+                    first_line: 2,
+                    text: "old".into(),
+                },
+            ])),
+        );
+        assert!(!html.contains("<script>x"));
+        assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"));
+        assert!(html
+            .contains("<b>v3</b></a> <a class=\"mono\" href=\"/watch/everruns/a/brisk-heron\">"));
+        assert!(html.contains("href=\"/watch/everruns/c/public/t/msg_1#msg_2\">message</a>"));
+        assert!(html.contains("origin unknown"));
+        assert!(html.contains("Who changed each line"));
     }
 
     #[test]
