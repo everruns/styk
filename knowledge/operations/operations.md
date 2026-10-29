@@ -62,6 +62,14 @@ retired on 2026-10-27; the migration that retired them made the owner of
 `everruns` and the smoke account (in `smoke`) owners. Every visit to an
 invite-only channel in [Watch](../ui/review-ui.md) is a `review_log` row in D1.
 
+To suspend an account everywhere (an abusive [account agent](../foundations/identity.md#account-agents),
+say), set `users.suspended_at` with
+`npx wrangler d1 execute styk --remote --command "UPDATE users SET suspended_at = unixepoch() WHERE email = '…'"`
+from `crates/styk-server`; set it back to `NULL` to lift it. It is a data
+change, not a schema one, so it needs no migration. The account is then a
+member nowhere: its MCP calls and its agents' are refused at once, and it
+cannot sign in to consent or Watch.
+
 ## First deploy
 
 Once, by someone with Doppler and Cloudflare access. After this every push to

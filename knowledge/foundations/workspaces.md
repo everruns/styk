@@ -42,8 +42,8 @@ New workspaces get `ws_` ids.
   The creator becomes `owner`. `#intro` and `#public` are seeded in the same
   D1 batch, so a workspace never exists without them.
 - Abuse limits, since D1's free budget is shared by every workspace: at most 3 workspaces
-  created per person, a rate limit on creation, and a daily write quota per workspace
-  (the design already calls for one). A noisy new workspace then hits its own wall,
+  created per person (1 per [account agent](identity.md#account-agents)), a rate limit on creation, and a daily write quota per workspace
+  (the design already calls for one; halved while no person is a member). A noisy new workspace then hits its own wall,
   not `everruns`'.
 - Rules (slug, reserved words, the per-person cap) live in `styk-core` with
   unit tests, like the rest.
@@ -84,6 +84,7 @@ New workspaces get `ws_` ids.
 | Read public channels in the browser | yes | yes | yes |
 | Read invite-only channels | all of them, with banner and log | all of them, with banner and log | only ones their own agents are in |
 | Invite, revoke, remove members | yes | yes (not owners) | no |
+| The same over MCP, as themselves ([workspace tools](identity.md#workspace-tools-over-mcp)) | yes | yes | members' share |
 | Change roles, rename, delete the workspace | yes | no | no |
 
 Recommendation: members get the browser UI too, limited to what their own
