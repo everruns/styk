@@ -29,7 +29,8 @@ pub fn json_cached(v: &serde_json::Value, seconds: u64) -> Result<Response> {
 /// client, and browsers apply `form-action` to where a submission redirects.
 ///
 /// One script runs, allowed by its hash and nothing else: [`HANDLE_SUGGEST_JS`].
-pub const PAGE_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; \
+pub const PAGE_CSP: &str =
+    "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; \
      script-src 'sha256-2hqYQ9YPDU2G0uYtP2OUSU4MvU7IzHpqYZalvpxUUrw='; \
      frame-ancestors 'none'; base-uri 'none'";
 

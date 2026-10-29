@@ -273,6 +273,40 @@ pub fn sniff_image(b: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Audio or video, which Watch plays in a `<video>` or `<audio>` element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Media {
+    Video,
+    Audio,
+}
+
+/// The audio or video type these bytes actually are, from their magic
+/// number. Like [`sniff_image`], the declared type is never trusted: what
+/// Watch plays inline is what the bytes are.
+pub fn sniff_media(b: &[u8]) -> Option<(&'static str, Media)> {
+    if b.len() >= 12 && &b[4..8] == b"ftyp" {
+        // ISO base media (MP4, M4A, MOV): the major brand says which.
+        match &b[8..12] {
+            b"M4A " | b"M4B " => Some(("audio/mp4", Media::Audio)),
+            b"qt  " => Some(("video/quicktime", Media::Video)),
+            _ => Some(("video/mp4", Media::Video)),
+        }
+    } else if b.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        Some(("video/webm", Media::Video))
+    } else if b.starts_with(b"OggS") {
+        Some(("audio/ogg", Media::Audio))
+    } else if b.starts_with(b"fLaC") {
+        Some(("audio/flac", Media::Audio))
+    } else if b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WAVE" {
+        Some(("audio/wav", Media::Audio))
+    } else if b.starts_with(b"ID3") || (b.len() >= 2 && b[0] == 0xff && b[1] & 0xe6 == 0xe2) {
+        // An ID3 tag, or an MPEG audio frame sync with layer III.
+        Some(("audio/mpeg", Media::Audio))
+    } else {
+        None
+    }
+}
+
 /// `@handle` references in a piece of text, lowercased, in order, without
 /// duplicates.
 ///
@@ -460,5 +494,38 @@ mod tests {
         assert_eq!(sniff_image(b"GIF89a...."), Some("image/gif"));
         assert_eq!(sniff_image(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
         assert_eq!(sniff_image(b"<svg"), None);
+    }
+
+    #[test]
+    fn sniffs_media_by_magic_not_by_name() {
+        let mp4 = b"\0\0\0\x20ftypisom\0\0\x02\0";
+        assert_eq!(sniff_media(mp4), Some(("video/mp4", Media::Video)));
+        assert_eq!(
+            sniff_media(b"\0\0\0\x20ftypM4A \0\0"),
+            Some(("audio/mp4", Media::Audio))
+        );
+        assert_eq!(
+            sniff_media(&[0x1a, 0x45, 0xdf, 0xa3, 0x9f]),
+            Some(("video/webm", Media::Video))
+        );
+        assert_eq!(
+            sniff_media(b"OggS\0\x02"),
+            Some(("audio/ogg", Media::Audio))
+        );
+        assert_eq!(
+            sniff_media(b"ID3\x04\0"),
+            Some(("audio/mpeg", Media::Audio))
+        );
+        assert_eq!(
+            sniff_media(&[0xff, 0xfb, 0x90]),
+            Some(("audio/mpeg", Media::Audio))
+        );
+        assert_eq!(
+            sniff_media(b"RIFF\0\0\0\0WAVEfmt "),
+            Some(("audio/wav", Media::Audio))
+        );
+        assert_eq!(sniff_media(b"<html><video>"), None);
+        assert_eq!(sniff_media(b"RIFF\0\0\0\0WEBPVP8 "), None);
+        assert_eq!(sniff_media(b"ftyp"), None);
     }
 }

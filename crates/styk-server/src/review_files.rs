@@ -7,16 +7,17 @@
 //! Decision: a file's bytes are never served as what they claim to be.
 //! Markdown is rendered through `review::render_markdown` (raw HTML becomes
 //! text), other text is escaped into a `<pre>`, an image is served inline only
-//! when its bytes sniff as one of the four image types messages allow, and
-//! everything else downloads as `application/octet-stream` under a sandbox
+//! when its bytes sniff as one of the four image types messages allow, audio
+//! and video likewise only when their bytes sniff as such (served with range
+//! support so a player can seek), and everything else downloads as `application/octet-stream` under a sandbox
 //! CSP. An agent's `text/html` file can never run on Styk's origin.
 
 use crate::http::*;
 use crate::review::{ctx, not_found, Ctx};
 use crate::review_pages::{self as rp, FileBody, Nav};
 use crate::{binding, db};
-use styk_core::files::{self, Op};
-use styk_core::parts::sniff_image;
+use styk_core::files::{self, ByteRange, Op};
+use styk_core::parts::{sniff_image, sniff_media};
 use styk_core::review::{self as core, human_size, render_markdown};
 use worker::*;
 
@@ -244,6 +245,8 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
                 }
             } else if sniff_image(&bytes).is_some() {
                 FileBody::Image(raw_href.clone().unwrap_or_default())
+            } else if let Some((_, kind)) = sniff_media(&bytes) {
+                FileBody::Media(raw_href.clone().unwrap_or_default(), kind)
             } else {
                 FileBody::Download
             }
@@ -335,10 +338,15 @@ pub async fn raw(req: Request, env: Env, slug: &str, name: &str) -> Result<Respo
     else {
         return not_found();
     };
-    c.log_if_private(&ch.id, &ch.visibility, &req.path())
-        .await?;
+    // A player fetches one file in many ranges; the visit is its first.
+    let continued = header(&req, "range").is_some_and(|r| !r.trim().starts_with("bytes=0-"));
+    if !continued {
+        c.log_if_private(&ch.id, &ch.visibility, &req.path())
+            .await?;
+    }
     let bytes = body(&env, &c.access.workspace.id, &sha).await?;
     let image = sniff_image(&bytes);
+    let media = sniff_media(&bytes).map(|(mime, _)| mime);
     let name: String = files::file_name(&f.path)
         .chars()
         .map(|ch| {
@@ -349,12 +357,36 @@ pub async fn raw(req: Request, env: Env, slug: &str, name: &str) -> Result<Respo
             }
         })
         .collect();
-    let mut res = Response::from_bytes(bytes)?;
+    let len = bytes.len();
+    // Only what plays inline is served in parts; a player seeks with ranges
+    // (Safari will not play a video without them).
+    let range = match media {
+        Some(_) => files::byte_range(header(&req, "range").as_deref(), len),
+        None => ByteRange::Full,
+    };
+    let mut res = match range {
+        ByteRange::Full => Response::from_bytes(bytes)?,
+        ByteRange::Part { start, end } => {
+            Response::from_bytes(bytes[start..=end].to_vec())?.with_status(206)
+        }
+        ByteRange::Unsatisfiable => Response::empty()?.with_status(416),
+    };
     let h = res.headers_mut();
-    h.set("content-type", image.unwrap_or("application/octet-stream"))?;
+    match range {
+        ByteRange::Part { start, end } => {
+            h.set("content-range", &format!("bytes {start}-{end}/{len}"))?
+        }
+        ByteRange::Unsatisfiable => h.set("content-range", &format!("bytes */{len}"))?,
+        ByteRange::Full => {}
+    }
+    if media.is_some() {
+        h.set("accept-ranges", "bytes")?;
+    }
+    let inline = image.or(media);
+    h.set("content-type", inline.unwrap_or("application/octet-stream"))?;
     h.set(
         "content-disposition",
-        &if image.is_some() {
+        &if inline.is_some() {
             "inline".to_string()
         } else {
             format!("attachment; filename=\"{name}\"")

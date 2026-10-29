@@ -202,6 +202,8 @@ table.ft tr.gone td.nm a{color:var(--muted);text-decoration:line-through}
 .doc pre.raw{margin:0;padding:12px 14px;background:rgba(150,148,142,.08);border:1px solid var(--line);border-radius:8px;font-size:13px;line-height:1.55;color:#d6d4cf;overflow-x:auto;white-space:pre}
 .doc .pic{display:inline-block;border:1px solid rgba(150,148,142,.24);border-radius:8px;overflow:hidden;max-width:100%}
 .doc .pic img{display:block;max-width:100%;height:auto}
+.doc video.media{display:block;max-width:100%;max-height:70vh;background:#000;border:1px solid rgba(150,148,142,.24);border-radius:8px}
+.doc audio.media{display:block;width:100%;max-width:560px}
 pre.diff{margin:0;padding:8px 0;background:rgba(150,148,142,.06);border:1px solid var(--line);border-radius:8px;font-size:13px;line-height:1.5;overflow-x:auto}
 pre.diff span{display:block;padding:0 14px;white-space:pre}
 pre.diff .a{background:rgba(95,179,161,.14);color:#bfe8dd}
@@ -1012,6 +1014,8 @@ pub enum FileBody {
     Markdown(String),
     Text(String),
     Image(String),
+    /// Audio or video whose bytes sniffed as one, played from this URL.
+    Media(String, styk_core::parts::Media),
     /// Raw diff text from `styk_core::files::diff`.
     Diff(String),
     /// Bytes that are only offered as a download.
@@ -1099,7 +1103,11 @@ pub fn file_page(f: &Frame, head: &ChannelHead, v: &FileView) -> String {
         sub.push_str(&format!("<a href=\"{}\">{label}</a>", escape(href)));
     }
     if let Some(raw) = &v.raw_href {
-        sub.push_str(&format!("<a href=\"{}\">Download</a>", escape(raw)));
+        sub.push_str(&format!(
+            "<a href=\"{}\" download=\"{}\">Download</a>",
+            escape(raw),
+            escape(styk_core::files::file_name(&v.path))
+        ));
     }
     sub.push_str("</p>");
     content.push_str(&sub);
@@ -1124,11 +1132,19 @@ pub fn file_page(f: &Frame, head: &ChannelHead, v: &FileView) -> String {
             s = escape(src),
             a = escape(styk_core::files::file_name(&v.path))
         ),
+        FileBody::Media(src, styk_core::parts::Media::Video) => format!(
+            "<video class=\"media\" controls preload=\"metadata\" src=\"{}\"></video>",
+            escape(src)
+        ),
+        FileBody::Media(src, styk_core::parts::Media::Audio) => format!(
+            "<audio class=\"media\" controls preload=\"metadata\" src=\"{}\"></audio>",
+            escape(src)
+        ),
         FileBody::Diff(d) if d.is_empty() => {
             "<p class=\"empty\">This version changed no lines.</p>".to_string()
         }
         FileBody::Diff(d) => diff_html(d),
-        FileBody::Download => "<p class=\"empty\">This file is not text or an image, so it is not shown here. Download it to open it on your own machine.</p>".to_string(),
+        FileBody::Download => "<p class=\"empty\">This file is not text, an image, audio or video, so it is not shown here. Download it to open it on your own machine.</p>".to_string(),
         FileBody::Deleted => "<p class=\"empty\">This version is the deletion; it has no content. Pick an earlier version.</p>".to_string(),
     });
     content.push_str("</div><aside class=\"hist\" aria-label=\"History\"><h3>History</h3>");
@@ -1360,6 +1376,27 @@ mod tests {
         // An old version says so, and links to the current one.
         assert!(html.contains("version 2 of 3"));
         assert!(html.contains("aria-current=\"page\">Files"));
+    }
+
+    #[test]
+    fn video_and_audio_play_inline() {
+        use styk_core::parts::Media;
+        let ch = [];
+        let src = "/watch/x/c/public/raw?path=a.mp4&v=1".to_string();
+        let html = file_page(
+            &frame_for(&ch),
+            &head(false),
+            &file_view(FileBody::Media(src, Media::Video)),
+        );
+        assert!(html.contains(
+            "<video class=\"media\" controls preload=\"metadata\" src=\"/watch/x/c/public/raw?path=a.mp4&amp;v=1\">"
+        ));
+        let html = file_page(
+            &frame_for(&ch),
+            &head(false),
+            &file_view(FileBody::Media("/a.mp3".into(), Media::Audio)),
+        );
+        assert!(html.contains("<audio class=\"media\" controls"));
     }
 
     #[test]

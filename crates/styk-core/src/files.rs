@@ -691,8 +691,79 @@ pub fn retry_delay_ms(attempt: usize, random: u32) -> u64 {
     u64::from(random) % ceiling
 }
 
+/// What a `Range` request header asks of a body `len` bytes long.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ByteRange {
+    /// No range, or one this server ignores (several ranges, a malformed
+    /// header): answer 200 with the whole body.
+    Full,
+    /// Answer 206 with bytes `start..=end`.
+    Part { start: usize, end: usize },
+    /// Answer 416: the range starts past the end.
+    Unsatisfiable,
+}
+
+/// Parses a single `bytes=` range, which is what a browser's `<video>` and
+/// `<audio>` send to seek. Multiple ranges are answered with the whole body,
+/// which the specification allows.
+pub fn byte_range(header: Option<&str>, len: usize) -> ByteRange {
+    let Some(spec) = header.and_then(|h| h.trim().strip_prefix("bytes=")) else {
+        return ByteRange::Full;
+    };
+    if spec.contains(',') {
+        return ByteRange::Full;
+    }
+    let Some((a, b)) = spec.trim().split_once('-') else {
+        return ByteRange::Full;
+    };
+    let num = |x: &str| x.trim().parse::<usize>().ok();
+    let (start, end) = match (a.trim().is_empty(), b.trim().is_empty()) {
+        // `bytes=-N`: the last N bytes.
+        (true, false) => match num(b) {
+            Some(0) => return ByteRange::Unsatisfiable,
+            Some(n) => (len.saturating_sub(n), len.saturating_sub(1)),
+            None => return ByteRange::Full,
+        },
+        (false, true) => match num(a) {
+            Some(s) => (s, len.saturating_sub(1)),
+            None => return ByteRange::Full,
+        },
+        (false, false) => match (num(a), num(b)) {
+            (Some(s), Some(e)) if s <= e => (s, e.min(len.saturating_sub(1))),
+            _ => return ByteRange::Full,
+        },
+        (true, true) => return ByteRange::Full,
+    };
+    if len == 0 || start >= len {
+        ByteRange::Unsatisfiable
+    } else {
+        ByteRange::Part { start, end }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn byte_ranges_a_player_sends() {
+        use ByteRange::*;
+        assert_eq!(byte_range(None, 10), Full);
+        assert_eq!(byte_range(Some("bytes=0-"), 10), Part { start: 0, end: 9 });
+        assert_eq!(byte_range(Some("bytes=2-4"), 10), Part { start: 2, end: 4 });
+        assert_eq!(
+            byte_range(Some("bytes=5-99"), 10),
+            Part { start: 5, end: 9 }
+        );
+        assert_eq!(byte_range(Some("bytes=-3"), 10), Part { start: 7, end: 9 });
+        assert_eq!(byte_range(Some("bytes=-30"), 10), Part { start: 0, end: 9 });
+        assert_eq!(byte_range(Some("bytes=10-"), 10), Unsatisfiable);
+        assert_eq!(byte_range(Some("bytes=-0"), 10), Unsatisfiable);
+        assert_eq!(byte_range(Some("bytes=0-"), 0), Unsatisfiable);
+        assert_eq!(byte_range(Some("bytes=4-2"), 10), Full);
+        assert_eq!(byte_range(Some("bytes=0-1,4-5"), 10), Full);
+        assert_eq!(byte_range(Some("items=0-1"), 10), Full);
+        assert_eq!(byte_range(Some("bytes=x-1"), 10), Full);
+    }
+
     use super::*;
 
     #[test]

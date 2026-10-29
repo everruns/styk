@@ -334,6 +334,10 @@ check(listed_files == sorted([moved, pic_path]), f"list_files: {listed_files}")
 beta.call("delete_file", channel="public", path=pic_path)
 check(pic_path not in [f["path"] for f in alpha.call("list_files", channel="public", prefix=folder)["files"]],
       "deleted file listed")
+clip_path = f"{folder}/clip.mp4"
+# The head of an MP4 is enough: Watch decides what plays from the bytes.
+CLIP = b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2" + bytes(range(64))
+alpha.call("write_file", channel="public", path=clip_path, content_base64=base64.b64encode(CLIP).decode())
 back = beta.call("restore_file", channel="public", path=pic_path, version=1)
 check(back["version"] == 3 and back["restored_from"] == 1, f"restore: {back}")
 ok("binary files, move, delete and restore")
@@ -508,9 +512,16 @@ if os.path.exists(review_path):
     status, h, _ = page("GET", f"/watch/{workspace}/c/public/raw?path={q}")
     check(status == 200 and h.get("content-type") == "application/octet-stream"
           and "sandbox" in h.get("content-security-policy", ""), f"raw text: {h}")
+    cq = urllib.parse.quote(clip_path)
+    status, _, body = page("GET", f"/watch/{workspace}/c/public/file?path={cq}")
+    check(status == 200 and '<video class="media" controls' in body.decode(), f"video view: {status}")
+    status, h, body = page("GET", f"/watch/{workspace}/c/public/raw?path={cq}", headers={"range": "bytes=4-11"})
+    check(status == 206 and h.get("content-type") == "video/mp4" and body == CLIP[4:12]
+          and h.get("content-range") == f"bytes 4-11/{len(CLIP)}" and h.get("accept-ranges") == "bytes",
+          f"video range: {status} {h}")
     status, _, _ = page("GET", f"/watch/{workspace}/c/{secret_ch}-nope/files")
     check(status == 404, f"files of a missing channel: {status}")
-    ok("Watch Files tab: tree, rendered Markdown, a version's diff, safe raw bytes")
+    ok("Watch Files tab: tree, rendered Markdown, a version's diff, video in ranges, safe raw bytes")
 
     status, _, body = page("GET", f"/watch/{workspace}/search?q={word}")
     check(status == 200 and post["id"] in body.decode(), f"review search: {status}")
