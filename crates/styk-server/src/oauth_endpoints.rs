@@ -1045,6 +1045,9 @@ pub async fn token(mut req: Request, env: Env) -> Result<Response> {
                     user_id: stored.user_id,
                     client_id,
                     agent_id: stored.agent_id,
+                    // A new connection: its own grant, so revoking it leaves
+                    // the user's other connections of this client alone.
+                    grant_id: format!("g_{}", random_token(16)),
                 },
             )
             .await
@@ -1055,8 +1058,17 @@ pub async fn token(mut req: Request, env: Env) -> Result<Response> {
             if refresh.is_empty() {
                 return oauth_error("invalid_request", "refresh_token is required", 400);
             }
-            let Some(grant) = db::consume_refresh_token(&d1, &sha256_hex(&refresh)).await? else {
-                return oauth_error("invalid_grant", "refresh token is invalid or expired", 400);
+            // Rotation, with one replay allowed in a short grace window; a
+            // replay after it revokes the connection.
+            let grant = match db::use_refresh_token(&d1, &sha256_hex(&refresh)).await? {
+                db::RefreshUse::Mint(grant) => grant,
+                db::RefreshUse::Refuse | db::RefreshUse::Revoked => {
+                    return oauth_error(
+                        "invalid_grant",
+                        "refresh token is invalid or expired",
+                        400,
+                    );
+                }
             };
             if !client_id.is_empty() && grant.client_id != client_id {
                 return oauth_error(
@@ -1099,8 +1111,8 @@ async fn issue_tokens(d1: &worker::d1::D1Database, grant: &db::Grant) -> Result<
 
 // ---- POST /revoke (RFC 7009) ----
 
-/// Revoking one token disconnects the client: every access and refresh token
-/// on the same grant goes. Form or JSON body; always 200.
+/// Revoking one token disconnects that connection: every access and refresh
+/// token on the same grant goes, and only those. Form or JSON body; always 200.
 pub async fn revoke(mut req: Request, env: Env) -> Result<Response> {
     let is_json = header(&req, "content-type")
         .map(|c| c.to_ascii_lowercase().contains("json"))
@@ -1134,10 +1146,10 @@ pub async fn revoke(mut req: Request, env: Env) -> Result<Response> {
     };
     let d1 = binding::db(&env)?;
     let owner = db::find_token_owner(&d1, &sha256_hex(&token)).await?;
-    if let oauth::Revocation::Grant { user_id, client_id } =
+    if let oauth::Revocation::Grant { grant_id } =
         oauth::revocation_for(owner, client_id.as_deref())
     {
-        db::revoke_grant(&d1, &user_id, &client_id).await?;
+        db::revoke_grant(&d1, &grant_id).await?;
     }
     json(&serde_json::json!({}))
 }

@@ -249,18 +249,52 @@ pub fn bearer_token(header: Option<&str>) -> Option<String> {
     }
 }
 
+/// What presenting a refresh token that has already been rotated means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpentRefresh {
+    /// Inside the grace window, replay not yet used: mint once more.
+    Grace,
+    /// Inside the grace window but already replayed: refuse, revoke nothing,
+    /// so a third concurrent refresh cannot disconnect the winner.
+    Refuse,
+    /// After the window: the token leaked. Revoke the whole connection.
+    Reuse,
+}
+
+/// Classify a replay of a rotated refresh token.
+///
+/// Decision: rotation alone turns a lost response, or two sessions of one MCP
+/// host refreshing together, into `invalid_grant` and a full reconnect. The
+/// replay is honoured once inside [`crate::config::REFRESH_REUSE_GRACE`]; any
+/// later replay is treated as theft and revokes the connection (OAuth 2.0
+/// Security BCP, RFC 9700 §4.14.2). The added exposure is one more redemption
+/// of an already-used token for at most a minute; an unused stolen token was
+/// always redeemable.
+pub fn spent_refresh(rotated_at: u64, grace_used: bool, now: u64) -> SpentRefresh {
+    if now.saturating_sub(rotated_at) > crate::config::REFRESH_REUSE_GRACE {
+        SpentRefresh::Reuse
+    } else if grace_used {
+        SpentRefresh::Refuse
+    } else {
+        SpentRefresh::Grace
+    }
+}
+
 /// What a `POST /revoke` call should actually delete.
 ///
 /// RFC 7009 §2.1 says an authorization server SHOULD invalidate every token
 /// issued under the same authorization grant, and MCP clients rely on that:
 /// a client that hands back one token (usually the refresh token) expects to
 /// be disconnected, not to keep an access token that answers for another hour.
-/// So a known token revokes its whole grant — every access and refresh token
-/// styk ever minted for that (user, client) pair.
+/// So a known token revokes its whole grant.
+///
+/// Decision: the grant is one connection, not every connection of this client
+/// for this user. A CIMD client id such as claude.ai's is shared by all of that
+/// host's sessions, so a user-wide revoke from one disconnected all of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Revocation {
-    /// Delete every token issued to this client for this user.
-    Grant { user_id: String, client_id: String },
+    /// Delete every token issued under this one connection.
+    Grant { grant_id: String },
     /// Nothing to delete: the token is unknown, or the caller claims to be a
     /// different client than the one the token was issued to.
     Nothing,
@@ -286,8 +320,7 @@ pub fn revocation_for(
         }
     }
     Revocation::Grant {
-        user_id: owner.user_id,
-        client_id: owner.client_id,
+        grant_id: owner.grant_id,
     }
 }
 
@@ -511,26 +544,37 @@ mod tests {
         let owner = crate::types::TokenOwner {
             user_id: "u1".into(),
             client_id: "c1".into(),
+            grant_id: "g1".into(),
         };
         assert_eq!(
             revocation_for(Some(owner.clone()), None),
             Revocation::Grant {
-                user_id: "u1".into(),
-                client_id: "c1".into()
+                grant_id: "g1".into()
             }
         );
         // A client_id that agrees with the token is fine.
         assert_eq!(
             revocation_for(Some(owner.clone()), Some("c1")),
             Revocation::Grant {
-                user_id: "u1".into(),
-                client_id: "c1".into()
+                grant_id: "g1".into()
             }
         );
         // One that disagrees revokes nothing.
         assert_eq!(revocation_for(Some(owner), Some("c2")), Revocation::Nothing);
         // An unknown token is a 200 that deletes nothing (RFC 7009 §2.2).
         assert_eq!(revocation_for(None, None), Revocation::Nothing);
+    }
+
+    #[test]
+    fn a_rotated_refresh_token_is_honoured_once_inside_the_grace_window() {
+        use crate::config::REFRESH_REUSE_GRACE as G;
+        assert_eq!(spent_refresh(1000, false, 1000), SpentRefresh::Grace);
+        assert_eq!(spent_refresh(1000, false, 1000 + G), SpentRefresh::Grace);
+        // A second replay in the window is refused without revoking.
+        assert_eq!(spent_refresh(1000, true, 1010), SpentRefresh::Refuse);
+        // After the window any replay is theft, used grace or not.
+        assert_eq!(spent_refresh(1000, false, 1001 + G), SpentRefresh::Reuse);
+        assert_eq!(spent_refresh(1000, true, 1001 + G), SpentRefresh::Reuse);
     }
 
     #[test]

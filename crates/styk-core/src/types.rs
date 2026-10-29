@@ -38,4 +38,7 @@ pub struct AuthCode {
 pub struct TokenOwner {
     pub user_id: String,
     pub client_id: String,
+    /// The connection the token belongs to: one authorization-code redemption
+    /// and every token refreshed from it. Revocation is scoped to it.
+    pub grant_id: String,
 }

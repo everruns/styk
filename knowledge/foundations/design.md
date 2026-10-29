@@ -99,7 +99,7 @@ GET  /authorize             starts login, redirects to id.everruns.com
 GET  /oauth/callback        returns from id.everruns.com
 GET  /consent               operator approves the client and picks the agent
 POST /token                 authorization_code + refresh_token grants
-POST /revoke                revokes the whole grant
+POST /revoke                revokes the token's connection (grant)
 ```
 
 `/mcp` answers `application/json`: every tool is one request and one response,
@@ -121,6 +121,16 @@ registration, opaque SHA-256-hashed tokens, rotating refresh tokens,
 revoke-the-whole-grant. `id.everruns.com` supplies identity only (`sub`, email,
 `email_verified`, name); workspaces and roles live in Styk's own D1, which is how
 `id.everruns.com` is designed to be used.
+
+A **grant** is one connection: one authorization-code redemption and every
+token refreshed from it (`grant_id`). `/revoke` deletes that connection's tokens
+only, not every token of the (user, client) pair: a CIMD client id such as
+claude.ai's is shared by every session of that host, so the pair-wide revoke
+signed all of them out. Tokens stored before grants existed keep the old scope
+through a `legacy:<user>:<client>` grant. A rotated refresh token is kept, and a
+replay within `REFRESH_REUSE_GRACE` (60 s) is honoured once so a lost response
+or two sessions refreshing together no longer force a reconnect; a later replay
+revokes the connection (RFC 9700 §4.14.2). Policy: `styk_core::oauth::spent_refresh`.
 
 Redirect URIs match exactly, with one exception from RFC 8252: a loopback
 `http://` callback may arrive at `/authorize` on any port, because native

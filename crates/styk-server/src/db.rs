@@ -2422,13 +2422,20 @@ pub async fn consume_code(db: &D1Database, code_hash: &str) -> Result<Option<Aut
 
 // ---- tokens ----
 
-/// A grant's full identity: whose, which client, acting as which agent.
+/// A grant's full identity: whose, which client, acting as which agent, and
+/// which connection (one authorization-code redemption and every token
+/// refreshed from it).
 #[derive(Clone, Debug, Deserialize)]
 pub struct Grant {
     pub user_id: String,
     pub client_id: String,
     pub agent_id: String,
+    pub grant_id: String,
 }
+
+/// The grant-id expression for a token row: tokens stored before grants were
+/// recorded keep the old (user, client) scope.
+const GRANT_OF_ROW: &str = "COALESCE(grant_id, 'legacy:' || user_id || ':' || client_id)";
 
 pub async fn insert_tokens(
     db: &D1Database,
@@ -2440,8 +2447,8 @@ pub async fn insert_tokens(
 ) -> Result<()> {
     db.batch(vec![
         db.prepare(
-            "INSERT INTO access_tokens (token_hash, user_id, client_id, agent_id, expires_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO access_tokens (token_hash, user_id, client_id, agent_id, expires_at, created_at, grant_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
         .bind(&[
             s(access_hash),
@@ -2450,10 +2457,11 @@ pub async fn insert_tokens(
             s(&g.agent_id),
             n(access_expires as i64),
             n(now()),
+            s(&g.grant_id),
         ])?,
         db.prepare(
-            "INSERT INTO refresh_tokens (token_hash, user_id, client_id, agent_id, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO refresh_tokens (token_hash, user_id, client_id, agent_id, expires_at, grant_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )
         .bind(&[
             s(refresh_hash),
@@ -2461,21 +2469,88 @@ pub async fn insert_tokens(
             s(&g.client_id),
             s(&g.agent_id),
             n(refresh_expires as i64),
+            s(&g.grant_id),
         ])?,
     ])
     .await?;
     Ok(())
 }
 
-/// Consume a refresh token (rotation: it is deleted as it is read).
-pub async fn consume_refresh_token(db: &D1Database, token_hash: &str) -> Result<Option<Grant>> {
-    db.prepare(
-        "DELETE FROM refresh_tokens WHERE token_hash = ?1 AND expires_at > ?2
-         RETURNING user_id, client_id, agent_id",
-    )
-    .bind(&[s(token_hash), n(now())])?
-    .first(None)
-    .await
+/// What presenting a refresh token resolved to.
+pub enum RefreshUse {
+    /// Mint the next pair on this grant: a first use, or the one grace replay.
+    Mint(Grant),
+    /// Refuse without revoking anything.
+    Refuse,
+    /// A rotated token replayed after the grace window: the grant was revoked.
+    Revoked,
+}
+
+/// Refresh tokens rotate: presenting one marks it rotated and the caller
+/// issues the next. Each step is one conditional UPDATE, so concurrent
+/// requests cannot both win the same step. Policy:
+/// [`styk_core::oauth::spent_refresh`].
+pub async fn use_refresh_token(db: &D1Database, token_hash: &str) -> Result<RefreshUse> {
+    use styk_core::config::REFRESH_REUSE_GRACE;
+    use styk_core::oauth::{spent_refresh, SpentRefresh};
+    let t = now();
+    let first: Option<Grant> = db
+        .prepare(format!(
+            "UPDATE refresh_tokens SET rotated_at = ?2
+             WHERE token_hash = ?1 AND expires_at > ?2 AND rotated_at IS NULL
+             RETURNING user_id, client_id, agent_id, {GRANT_OF_ROW} AS grant_id"
+        ))
+        .bind(&[s(token_hash), n(t)])?
+        .first(None)
+        .await?;
+    if let Some(g) = first {
+        return Ok(RefreshUse::Mint(g));
+    }
+    let grace: Option<Grant> = db
+        .prepare(format!(
+            "UPDATE refresh_tokens SET grace_used = 1
+             WHERE token_hash = ?1 AND expires_at > ?2 AND rotated_at IS NOT NULL
+               AND rotated_at >= ?3 AND grace_used = 0
+             RETURNING user_id, client_id, agent_id, {GRANT_OF_ROW} AS grant_id"
+        ))
+        .bind(&[s(token_hash), n(t), n(t - REFRESH_REUSE_GRACE as i64)])?
+        .first(None)
+        .await?;
+    if let Some(g) = grace {
+        return Ok(RefreshUse::Mint(g));
+    }
+
+    #[derive(Deserialize)]
+    struct Spent {
+        grant_id: String,
+        rotated_at: Option<i64>,
+        grace_used: i64,
+    }
+    let spent: Option<Spent> = db
+        .prepare(format!(
+            "SELECT {GRANT_OF_ROW} AS grant_id, rotated_at, grace_used FROM refresh_tokens
+             WHERE token_hash = ?1"
+        ))
+        .bind(&[s(token_hash)])?
+        .first(None)
+        .await?;
+    let Some(spent) = spent else {
+        return Ok(RefreshUse::Refuse);
+    };
+    let Some(rotated_at) = spent.rotated_at else {
+        return Ok(RefreshUse::Refuse); // expired, never used
+    };
+    match spent_refresh(
+        rotated_at.max(0) as u64,
+        spent.grace_used != 0,
+        t.max(0) as u64,
+    ) {
+        SpentRefresh::Reuse => {
+            revoke_grant(db, &spent.grant_id).await?;
+            Ok(RefreshUse::Revoked)
+        }
+        SpentRefresh::Grace | SpentRefresh::Refuse => Ok(RefreshUse::Refuse),
+    }
 }
 
 /// Who a presented token belongs to, access or refresh, expired or not.
@@ -2484,33 +2559,40 @@ pub async fn find_token_owner(db: &D1Database, token_hash: &str) -> Result<Optio
     struct TokenRow {
         user_id: String,
         client_id: String,
+        grant_id: String,
     }
     let row: Option<TokenRow> = db
-        .prepare(
-            "SELECT user_id, client_id FROM access_tokens WHERE token_hash = ?1
+        .prepare(format!(
+            "SELECT user_id, client_id, {GRANT_OF_ROW} AS grant_id FROM access_tokens
+             WHERE token_hash = ?1
              UNION ALL
-             SELECT user_id, client_id FROM refresh_tokens WHERE token_hash = ?1
-             LIMIT 1",
-        )
+             SELECT user_id, client_id, {GRANT_OF_ROW} AS grant_id FROM refresh_tokens
+             WHERE token_hash = ?1
+             LIMIT 1"
+        ))
         .bind(&[s(token_hash)])?
         .first(None)
         .await?;
     Ok(row.map(|r| TokenOwner {
         user_id: r.user_id,
         client_id: r.client_id,
+        grant_id: r.grant_id,
     }))
 }
 
-/// Revoke a whole authorization grant: every token for this (user, client),
-/// plus any code still in flight.
-pub async fn revoke_grant(db: &D1Database, user_id: &str, client_id: &str) -> Result<()> {
+/// Revoke one connection: every access and refresh token issued under this
+/// grant. Other connections of the same client for the same user are left
+/// alone; an authorization code belongs to no connection yet and expires.
+pub async fn revoke_grant(db: &D1Database, grant_id: &str) -> Result<()> {
     db.batch(vec![
-        db.prepare("DELETE FROM access_tokens WHERE user_id = ?1 AND client_id = ?2")
-            .bind(&[s(user_id), s(client_id)])?,
-        db.prepare("DELETE FROM refresh_tokens WHERE user_id = ?1 AND client_id = ?2")
-            .bind(&[s(user_id), s(client_id)])?,
-        db.prepare("DELETE FROM oauth_codes WHERE user_id = ?1 AND client_id = ?2")
-            .bind(&[s(user_id), s(client_id)])?,
+        db.prepare(format!(
+            "DELETE FROM access_tokens WHERE {GRANT_OF_ROW} = ?1"
+        ))
+        .bind(&[s(grant_id)])?,
+        db.prepare(format!(
+            "DELETE FROM refresh_tokens WHERE {GRANT_OF_ROW} = ?1"
+        ))
+        .bind(&[s(grant_id)])?,
     ])
     .await?;
     Ok(())
