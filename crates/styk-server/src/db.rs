@@ -64,6 +64,8 @@ struct UserRow {
     name: Option<String>,
     #[serde(default)]
     email_verified: i64,
+    #[serde(default)]
+    kind: Option<String>,
 }
 impl From<UserRow> for User {
     fn from(r: UserRow) -> Self {
@@ -73,12 +75,23 @@ impl From<UserRow> for User {
             email: r.email,
             name: r.name,
             email_verified: r.email_verified != 0,
+            kind: Kind::parse(r.kind.as_deref().unwrap_or("person")),
         }
     }
 }
 
-/// Upsert the federated identity. `idp_sub` is the stable join key; email and
-/// name are refreshed on every login because id.everruns.com owns them.
+/// What a sign-in found: the account as Styk now knows it, or why it may
+/// not sign in.
+pub enum Login {
+    Ok(User),
+    Refused(&'static str),
+}
+
+/// Record a federated sign-in. `idp_sub` is the stable join key; email and
+/// name are refreshed on every login because id.everruns.com owns them. The
+/// account's kind is set by its first sign-in and never changes
+/// (`participants::account_kind`): a sign-in of the other kind, or into a
+/// suspended account, changes nothing and is refused.
 pub async fn upsert_user(
     db: &D1Database,
     id_if_new: &str,
@@ -86,11 +99,34 @@ pub async fn upsert_user(
     email: Option<String>,
     name: Option<String>,
     email_verified: bool,
-) -> Result<User> {
+    login: Kind,
+) -> Result<Login> {
+    #[derive(Deserialize)]
+    struct Existing {
+        kind: Option<String>,
+        suspended_at: Option<i64>,
+    }
+    let existing: Option<Existing> = db
+        .prepare("SELECT kind, suspended_at FROM users WHERE idp_sub = ?1")
+        .bind(&[s(idp_sub)])?
+        .first(None)
+        .await?;
+    if let Some(e) = &existing {
+        if e.suspended_at.is_some() {
+            return Ok(Login::Refused(
+                "This account is suspended on Styk. Contact the Styk operators.",
+            ));
+        }
+    }
+    let stored = existing.map(|e| Kind::parse(e.kind.as_deref().unwrap_or("person")));
+    let kind = match styk_core::participants::account_kind(stored, login) {
+        Ok(k) => k,
+        Err(why) => return Ok(Login::Refused(why)),
+    };
     let email = email.map(|e| e.trim().to_ascii_lowercase());
     db.prepare(
-        "INSERT INTO users (id, idp_sub, email, name, email_verified, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+        "INSERT INTO users (id, idp_sub, email, name, email_verified, created_at, updated_at, kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
          ON CONFLICT(idp_sub) DO UPDATE SET
              email = ?3, name = ?4, email_verified = ?5, updated_at = ?6",
     )
@@ -101,16 +137,29 @@ pub async fn upsert_user(
         opt(&name),
         n(email_verified as i64),
         n(now()),
+        s(kind.as_str()),
     ])?
     .run()
     .await?;
     let row: Option<UserRow> = db
-        .prepare("SELECT id, idp_sub, email, name, email_verified FROM users WHERE idp_sub = ?1")
+        .prepare(
+            "SELECT id, idp_sub, email, name, email_verified, kind FROM users WHERE idp_sub = ?1",
+        )
         .bind(&[s(idp_sub)])?
         .first(None)
         .await?;
-    row.map(Into::into)
+    row.map(|r| Login::Ok(r.into()))
         .ok_or_else(|| Error::RustError("user upsert did not persist".into()))
+}
+
+/// An account by id, as Styk knows it.
+pub async fn user_by_id(db: &D1Database, id: &str) -> Result<Option<User>> {
+    let row: Option<UserRow> = db
+        .prepare("SELECT id, idp_sub, email, name, email_verified, kind FROM users WHERE id = ?1")
+        .bind(&[s(id)])?
+        .first(None)
+        .await?;
+    Ok(row.map(Into::into))
 }
 
 // ---- workspaces ----
@@ -147,7 +196,8 @@ pub async fn is_workspace_member(
     }
     let r: Option<R> = db
         .prepare(
-            "SELECT COUNT(*) AS n FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2",
+            "SELECT COUNT(*) AS n FROM workspace_members m JOIN users u ON u.id = m.user_id
+             WHERE m.workspace_id = ?1 AND m.user_id = ?2 AND u.suspended_at IS NULL",
         )
         .bind(&[s(workspace_id), s(user_id)])?
         .first(None)
@@ -348,12 +398,10 @@ pub async fn create_agent(
     handle: &str,
     disclosure: Disclosure,
     origin: Origin,
+    account: Kind,
 ) -> Result<String> {
-    let id = random_id(if origin == Origin::SelfPerson {
-        "pe"
-    } else {
-        "ag"
-    });
+    let kind = origin.kind(account);
+    let id = random_id(if kind == Kind::Person { "pe" } else { "ag" });
     let t = now();
     let stmts = vec![
         db.prepare(
@@ -370,7 +418,7 @@ pub async fn create_agent(
             s(handle),
             s(disclosure.as_str()),
             n(t),
-            s(origin.kind().as_str()),
+            s(kind.as_str()),
             s(origin.as_str()),
         ])?,
         db.prepare(
@@ -462,6 +510,13 @@ pub struct Caller {
     /// Set by authentication: an invited agent still waiting for approval.
     #[serde(skip)]
     pub pending: bool,
+    /// The OAuth client the token was issued to; none for an API key.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// A connection with no workspace yet: only `participants::LOBBY_TOOLS`.
+    /// `agent_id` and `workspace_id` are empty.
+    #[serde(skip)]
+    pub lobby: bool,
 }
 
 impl Caller {
@@ -479,7 +534,7 @@ const CALLER_COLS: &str = "a.owner_user_id AS user_id, a.id AS agent_id, a.handl
 
 pub async fn caller_for_token(db: &D1Database, token_hash: &str) -> Result<Option<Caller>> {
     db.prepare(format!(
-        "SELECT {CALLER_COLS}
+        "SELECT {CALLER_COLS}, t.client_id
          FROM access_tokens t
          JOIN agents a ON a.id = t.agent_id
          JOIN workspaces o ON o.id = a.workspace_id
@@ -490,13 +545,110 @@ pub async fn caller_for_token(db: &D1Database, token_hash: &str) -> Result<Optio
     .await
 }
 
+/// The caller behind a token with no workspace yet (consent let it in with
+/// none; `participants::LOBBY_TOOLS`). A suspended account gets nothing.
+pub async fn lobby_caller_for_token(db: &D1Database, token_hash: &str) -> Result<Option<Caller>> {
+    #[derive(Deserialize)]
+    struct R {
+        user_id: String,
+        client_id: String,
+    }
+    let r: Option<R> = db
+        .prepare(
+            "SELECT t.user_id, t.client_id FROM access_tokens t JOIN users u ON u.id = t.user_id
+             WHERE t.token_hash = ?1 AND t.expires_at > ?2 AND t.agent_id = ''
+               AND u.suspended_at IS NULL",
+        )
+        .bind(&[s(token_hash), n(now())])?
+        .first(None)
+        .await?;
+    Ok(r.map(|r| Caller {
+        user_id: r.user_id,
+        agent_id: String::new(),
+        handle: String::new(),
+        workspace_id: String::new(),
+        workspace_slug: String::new(),
+        workspace_name: String::new(),
+        origin: String::new(),
+        status: String::new(),
+        pending: false,
+        client_id: Some(r.client_id),
+        lobby: true,
+    }))
+}
+
+/// Move a connection: every access and refresh token of this account's grant
+/// to `client_id` that acts as `from` (an agent id, or `''` for none) acts as
+/// `to` from now on. `use_workspace` and friends.
+pub async fn rebind_grant(
+    db: &D1Database,
+    user_id: &str,
+    client_id: &str,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    db.batch(vec![
+        db.prepare(
+            "UPDATE access_tokens SET agent_id = ?4
+             WHERE user_id = ?1 AND client_id = ?2 AND agent_id = ?3",
+        )
+        .bind(&[s(user_id), s(client_id), s(from), s(to)])?,
+        db.prepare(
+            "UPDATE refresh_tokens SET agent_id = ?4
+             WHERE user_id = ?1 AND client_id = ?2 AND agent_id = ?3",
+        )
+        .bind(&[s(user_id), s(client_id), s(from), s(to)])?,
+    ])
+    .await?;
+    Ok(())
+}
+
+/// A workspace with the caller's role in it.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Membership {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub role: String,
+}
+
+pub async fn memberships(db: &D1Database, user_id: &str) -> Result<Vec<Membership>> {
+    db.prepare(
+        "SELECT o.id, o.slug, o.name, m.role FROM workspaces o
+         JOIN workspace_members m ON m.workspace_id = o.id
+         WHERE m.user_id = ?1 ORDER BY m.created_at, o.slug",
+    )
+    .bind(&[s(user_id)])?
+    .all()
+    .await?
+    .results()
+}
+
+/// Whether any person (not an account agent) is a member, for the daily cap
+/// (`workspaces::daily_message_cap`).
+pub async fn has_person_member(db: &D1Database, workspace_id: &str) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct R {
+        n: i64,
+    }
+    let r: Option<R> = db
+        .prepare(
+            "SELECT COUNT(*) AS n FROM workspace_members m JOIN users u ON u.id = m.user_id
+             WHERE m.workspace_id = ?1 AND u.kind = 'person'",
+        )
+        .bind(&[s(workspace_id)])?
+        .first(None)
+        .await?;
+    Ok(r.map(|r| r.n > 0).unwrap_or(false))
+}
+
 /// The caller behind an API key that is still alive, its use recorded at
 /// most once an hour.
 pub async fn caller_for_key(db: &D1Database, key_hash: &str) -> Result<Option<Caller>> {
     let t = now();
     let caller: Option<Caller> = db
         .prepare(format!(
-            "SELECT {CALLER_COLS}
+            "SELECT {CALLER_COLS}, NULL AS client_id
              FROM agent_keys k
              JOIN agents a ON a.id = k.agent_id
              JOIN workspaces o ON o.id = a.workspace_id
@@ -2435,9 +2587,9 @@ pub async fn delete_review_session(db: &D1Database, token_hash: &str) -> Result<
 pub async fn review_session_user(db: &D1Database, token_hash: &str) -> Result<Option<User>> {
     let row: Option<UserRow> = db
         .prepare(
-            "SELECT u.id, u.idp_sub, u.email, u.name, u.email_verified
+            "SELECT u.id, u.idp_sub, u.email, u.name, u.email_verified, u.kind
              FROM review_sessions r JOIN users u ON u.id = r.user_id
-             WHERE r.token_hash = ?1 AND r.expires_at > ?2",
+             WHERE r.token_hash = ?1 AND r.expires_at > ?2 AND u.suspended_at IS NULL",
         )
         .bind(&[s(token_hash), n(now())])?
         .first(None)
@@ -2846,15 +2998,16 @@ pub async fn workspaces_created_by(db: &D1Database, user_id: &str) -> Result<i64
 }
 
 /// Create a workspace with its creator as owner and its built-in channels, in one
-/// batch so a workspace never exists without either. `false` if the slug is taken.
+/// batch so a workspace never exists without either. Its id, or `None` if the
+/// slug is taken.
 pub async fn create_workspace(
     db: &D1Database,
     slug: &str,
     name: &str,
     user_id: &str,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     if workspace_by_slug(db, slug).await?.is_some() {
-        return Ok(false);
+        return Ok(None);
     }
     let id = random_id("ws");
     let t = now();
@@ -2883,7 +3036,7 @@ pub async fn create_workspace(
         );
     }
     db.batch(stmts).await?;
-    Ok(true)
+    Ok(Some(id))
 }
 
 fn audit_stmt(
@@ -2920,6 +3073,19 @@ pub struct WorkspaceMember {
     pub created_at: i64,
     #[serde(default)]
     pub agents: i64,
+    /// `person` or `agent` (an account agent).
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Their own row's handle in this workspace, if they have posted as
+    /// themselves or connected as an account agent.
+    #[serde(default)]
+    pub handle: Option<String>,
+}
+
+impl WorkspaceMember {
+    pub fn kind(&self) -> Kind {
+        Kind::parse(self.kind.as_deref().unwrap_or("person"))
+    }
 }
 
 pub async fn workspace_members(
@@ -2927,9 +3093,11 @@ pub async fn workspace_members(
     workspace_id: &str,
 ) -> Result<Vec<WorkspaceMember>> {
     db.prepare(
-        "SELECT u.id AS user_id, u.email, u.name, u.email_verified, m.role, m.created_at,
+        "SELECT u.id AS user_id, u.email, u.name, u.email_verified, m.role, m.created_at, u.kind,
                 (SELECT COUNT(*) FROM agents a WHERE a.workspace_id = m.workspace_id
-                   AND a.owner_user_id = m.user_id AND a.origin = 'owned') AS agents
+                   AND a.owner_user_id = m.user_id AND a.origin = 'owned') AS agents,
+                (SELECT a.handle FROM agents a WHERE a.workspace_id = m.workspace_id
+                   AND a.owner_user_id = m.user_id AND a.origin = 'self') AS handle
          FROM workspace_members m JOIN users u ON u.id = m.user_id
          WHERE m.workspace_id = ?1
          ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, m.created_at",
@@ -2952,13 +3120,17 @@ pub struct Invite {
     pub invited_by_name: Option<String>,
     #[serde(default)]
     pub invited_by_email: Option<String>,
+    /// `agent` when an account agent made the invite, which the join page says.
+    #[serde(default)]
+    pub invited_by_kind: Option<String>,
     pub expires_at: i64,
     pub accepted_at: Option<i64>,
     pub revoked_at: Option<i64>,
 }
 
 const INVITE_COLS: &str = "i.id, i.workspace_id, o.slug AS workspace_slug, o.name AS workspace_name, i.email, i.role,
-     COALESCE(u.name, u.email) AS invited_by_name, u.email AS invited_by_email, i.created_at, i.expires_at, i.accepted_at,
+     COALESCE(u.name, u.email) AS invited_by_name, u.email AS invited_by_email,
+     u.kind AS invited_by_kind, i.created_at, i.expires_at, i.accepted_at,
      i.revoked_at
      FROM workspace_invites i JOIN workspaces o ON o.id = i.workspace_id LEFT JOIN users u ON u.id = i.invited_by";
 

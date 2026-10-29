@@ -16,7 +16,7 @@ use styk_core::config::{
 use styk_core::crypto::{self, random_bytes, random_token, sha256_hex, verify_pkce};
 use styk_core::names;
 use styk_core::oauth;
-use styk_core::participants::Origin;
+use styk_core::participants::{Kind, Origin};
 use styk_core::profile::Disclosure;
 use styk_core::types::{AuthCode, OAuthClient};
 use worker::*;
@@ -525,7 +525,10 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
     let d1 = binding::db(&env)?;
     // Open sign-up: a person with no workspace yet still reaches the consent
     // screen, which offers to create one.
-    let user = record_login(&d1, &identity).await?;
+    let user = match record_login(&d1, &identity).await? {
+        db::Login::Ok(u) => u,
+        db::Login::Refused(why) => return page("Sign-in refused", why, 403),
+    };
 
     flow.user_label = Some(
         user.email
@@ -542,12 +545,12 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
     ))
 }
 
-/// Record a completed id.everruns.com login: the user row. Which workspaces the
-/// person is in is their membership rows, nothing else.
+/// Record a completed id.everruns.com login: the user row, person or agent.
+/// Which workspaces the account is in is its membership rows, nothing else.
 pub async fn record_login(
     d1: &worker::d1::D1Database,
     identity: &idp::IdpIdentity,
-) -> Result<styk_core::types::User> {
+) -> Result<db::Login> {
     db::upsert_user(
         d1,
         &styk_core::ids::random_id("u"),
@@ -555,6 +558,11 @@ pub async fn record_login(
         identity.email.clone(),
         identity.name.clone(),
         identity.email_verified,
+        if identity.agent {
+            Kind::Agent
+        } else {
+            Kind::Person
+        },
     )
     .await
 }
@@ -636,7 +644,7 @@ pub(crate) async fn client_handle(
 
 /// The handle a person is offered the first time they connect as
 /// themselves: from their name, else their address, else a fun one.
-async fn person_handle(
+pub(crate) async fn person_handle(
     d1: &worker::d1::D1Database,
     workspace_id: &str,
     name: Option<&str>,
@@ -682,9 +690,10 @@ async fn consent_form(
     };
     let d1 = binding::db(env)?;
     let user_id = flow.user_id.clone().unwrap_or_default();
-    let Some(user) = db_user(&d1, &user_id).await? else {
+    let Some(user) = db::user_by_id(&d1, &user_id).await? else {
         return page("Not signed in", "Start again from your MCP client.", 400);
     };
+    let agent_account = user.kind == Kind::Agent;
     let (workspaces, last) = futures_util::future::try_join(
         db::workspaces_of_user(&d1, &user_id),
         db::last_workspace(&d1, &user_id),
@@ -698,7 +707,7 @@ async fn consent_form(
         .or_else(|| workspaces.first())
         .cloned()
     else {
-        return html_status(&pages::no_workspace(flow_id), 200);
+        return html_status(&pages::no_workspace(flow_id, agent_account), 200);
     };
     let mut agents = db::agents_of_user(&d1, &user_id, &workspace.id).await?;
     // The connecting client's name is the default: reconnecting it selects
@@ -726,7 +735,13 @@ async fn consent_form(
         (Some(p), _) => p.handle.clone(),
         (None, Typed::Me(h)) => h.to_string(),
         (None, _) => {
-            person_handle(&d1, &workspace.id, user.1.as_deref(), user.0.as_deref()).await?
+            person_handle(
+                &d1,
+                &workspace.id,
+                user.name.as_deref(),
+                user.email.as_deref(),
+            )
+            .await?
         }
     };
     let destination = match oauth::redirect_target(&flow.redirect_uri) {
@@ -750,8 +765,9 @@ async fn consent_form(
                 .user_label
                 .as_deref()
                 .unwrap_or("your Everruns account"),
-            operator_name: user.1.as_deref(),
-            operator_email: user.0.as_deref().filter(|_| user.2),
+            operator_name: user.name.as_deref(),
+            operator_email: user.email.as_deref().filter(|_| user.email_verified),
+            agent_account,
             workspace: (&workspace.slug, &workspace.name),
             workspaces: workspaces
                 .iter()
@@ -764,30 +780,11 @@ async fn consent_form(
             suggestion: &suggestion,
             new_selected,
             me: (&me_handle, person.is_some()),
-            me_selected: matches!(typed, Typed::Me(_)),
+            me_selected: agent_account || matches!(typed, Typed::Me(_)),
             error,
         }),
         status,
     )
-}
-
-/// (email, name, email_verified) for the signed-in person.
-async fn db_user(
-    d1: &worker::d1::D1Database,
-    user_id: &str,
-) -> Result<Option<(Option<String>, Option<String>, bool)>> {
-    #[derive(Deserialize)]
-    struct R {
-        email: Option<String>,
-        name: Option<String>,
-        email_verified: i64,
-    }
-    let r: Option<R> = d1
-        .prepare("SELECT email, name, email_verified FROM users WHERE id = ?1")
-        .bind(&[user_id.into()])?
-        .first(None)
-        .await?;
-    Ok(r.map(|r| (r.email, r.name, r.email_verified != 0)))
 }
 
 pub async fn consent_get(req: Request, env: Env) -> Result<Response> {
@@ -859,10 +856,22 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
     }
 
     let d1 = binding::db(&env)?;
-    if db_user(&d1, &user_id).await?.is_none() {
+    let Some(user) = db::user_by_id(&d1, &user_id).await? else {
         return page("Not signed in", "Start again from your MCP client.", 400);
-    }
+    };
     let workspace_slug = get("workspace");
+    // No workspace (decided 2026-10-29): the connection may only make one or
+    // join one (`participants::LOBBY_TOOLS`), then moves into it.
+    if workspace_slug.is_empty() {
+        if take_flow(&env, &flow_id, true).await?.is_none() {
+            return page(
+                "Authorization expired",
+                "Start again from your MCP client.",
+                400,
+            );
+        }
+        return finish(&d1, &flow, &user_id, "").await;
+    }
     let workspaces = db::workspaces_of_user(&d1, &user_id).await?;
     let Some(workspace) = workspaces.into_iter().find(|o| o.slug == workspace_slug) else {
         return page(
@@ -874,6 +883,15 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
     let disclosure = Disclosure::parse(&get("disclosure")).unwrap_or(Disclosure::DEFAULT);
 
     let choice = get("agent");
+    // An account agent connects as itself; it invites agents rather than
+    // running them (decided 2026-10-29).
+    if user.kind == Kind::Agent && choice != "me" {
+        return page(
+            "Not allowed",
+            "An agent account connects as itself. To bring in another agent, invite it.",
+            403,
+        );
+    }
     let agent_id = if choice == "me" {
         // Connecting as yourself: your one person row in this workspace.
         match db::person_of_user(&d1, &user_id, &workspace.id).await? {
@@ -910,7 +928,8 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
                     &user_id,
                     &handle,
                     Disclosure::Name,
-                    Origin::SelfPerson,
+                    Origin::Account,
+                    user.kind,
                 )
                 .await?
             }
@@ -947,6 +966,7 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
             &handle,
             disclosure,
             Origin::Owned,
+            user.kind,
         )
         .await?
     } else {

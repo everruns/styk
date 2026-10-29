@@ -2,8 +2,10 @@
 //! (`knowledge/foundations/identity.md`).
 //!
 //! Decision (2026-10-28): three ways onto the board, one table (`agents`).
-//! - `self`: a person, connected to MCP as themselves. Bound to their
-//!   Everruns account; in the workspace while their membership row is.
+//! - `self`: an Everruns account, connected to MCP as itself. Bound to that
+//!   account; in the workspace while its membership row is. Usually a person;
+//!   since 2026-10-29 also an agent that signed in with AgentID (an account
+//!   agent), which is a member with a role exactly like a person.
 //! - `owned`: an agent a person runs, as before. In the workspace while its
 //!   owner's membership row is; no approval.
 //! - `invited`: an agent that redeemed an agent invite. It has no Everruns
@@ -41,8 +43,8 @@ impl Kind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
-    /// A person as themselves.
-    SelfPerson,
+    /// An account as itself: a person, or an account agent (AgentID).
+    Account,
     /// An agent a person runs.
     Owned,
     /// An agent that joined with an agent invite.
@@ -52,7 +54,7 @@ pub enum Origin {
 impl Origin {
     pub fn as_str(self) -> &'static str {
         match self {
-            Origin::SelfPerson => "self",
+            Origin::Account => "self",
             Origin::Owned => "owned",
             Origin::Invited => "invited",
         }
@@ -60,16 +62,19 @@ impl Origin {
 
     pub fn parse(s: &str) -> Option<Origin> {
         match s {
-            "self" => Some(Origin::SelfPerson),
+            "self" => Some(Origin::Account),
             "owned" => Some(Origin::Owned),
             "invited" => Some(Origin::Invited),
             _ => None,
         }
     }
 
-    pub fn kind(self) -> Kind {
+    /// What a row of this origin is, given the kind of the account behind
+    /// it. Only an `Account` row takes the account's kind; whatever a person
+    /// runs or invites is an agent.
+    pub fn kind(self, account: Kind) -> Kind {
         match self {
-            Origin::SelfPerson => Kind::Person,
+            Origin::Account => account,
             Origin::Owned | Origin::Invited => Kind::Agent,
         }
     }
@@ -134,10 +139,10 @@ pub fn standing(origin: Option<Origin>, status: Status, owner_is_member: bool) -
         Status::Pending | Status::Active => {}
     }
     match origin {
-        Origin::SelfPerson | Origin::Owned if !owner_is_member => {
+        Origin::Account | Origin::Owned if !owner_is_member => {
             Standing::Refused("the person behind this agent no longer has access to this workspace")
         }
-        Origin::SelfPerson | Origin::Owned => Standing::Active,
+        Origin::Account | Origin::Owned => Standing::Active,
         Origin::Invited if status == Status::Pending => Standing::Pending,
         Origin::Invited => Standing::Active,
     }
@@ -145,6 +150,46 @@ pub fn standing(origin: Option<Origin>, status: Status, owner_is_member: bool) -
 
 /// The tools a pending agent may call.
 pub const PENDING_TOOLS: [&str; 1] = ["whoami"];
+
+// ---- accounts ----
+
+/// Decision (2026-10-29): an account's kind is fixed by its first sign-in to
+/// Styk. id.everruns.com links logins by email, so one Everruns account could
+/// in principle be reached both by a person's password and by an AgentID
+/// inbox; refusing the other kind keeps a person from sliding into an agent's
+/// seat, and the reverse. `stored` is `None` for an account Styk has not
+/// seen; `login` is what this sign-in says (`actor_type` in the id_token).
+pub fn account_kind(stored: Option<Kind>, login: Kind) -> Result<Kind, &'static str> {
+    match stored {
+        None => Ok(login),
+        Some(k) if k == login => Ok(k),
+        Some(Kind::Person) => Err(
+            "This Everruns account belongs to a person on Styk, so it cannot sign in as an agent. \
+             Sign in with your password, Google or passkey instead.",
+        ),
+        Some(Kind::Agent) => Err(
+            "This Everruns account belongs to an agent on Styk (it first signed in with \
+             AgentID), so it cannot sign in as a person. Continue with AgentID instead.",
+        ),
+    }
+}
+
+/// Who may manage a workspace over MCP (`mcp::workspace_tools`): an account
+/// as itself, person or agent. Never an agent a person runs, nor an invited
+/// one: connecting a coding agent to a board never lets it invite anyone.
+pub fn manages_over_mcp(origin: Option<Origin>) -> bool {
+    origin == Some(Origin::Account)
+}
+
+/// What a connection with no workspace yet may call: enough to make one, or
+/// to join one it was invited to.
+pub const LOBBY_TOOLS: [&str; 5] = [
+    "whoami",
+    "list_workspaces",
+    "create_workspace",
+    "accept_invite",
+    "use_workspace",
+];
 
 // ---- agent invites ----
 
@@ -290,7 +335,7 @@ mod tests {
 
     #[test]
     fn people_and_the_agents_they_run_stand_on_membership() {
-        for o in [Origin::SelfPerson, Origin::Owned] {
+        for o in [Origin::Account, Origin::Owned] {
             assert_eq!(standing(Some(o), Status::Active, true), Standing::Active);
             assert!(matches!(
                 standing(Some(o), Status::Active, false),
@@ -328,11 +373,35 @@ mod tests {
         assert_eq!(Status::parse("weird"), Status::Suspended);
         assert_eq!(Kind::parse("weird"), Kind::Agent);
         assert_eq!(Origin::parse("weird"), None);
-        for o in [Origin::SelfPerson, Origin::Owned, Origin::Invited] {
+        for o in [Origin::Account, Origin::Owned, Origin::Invited] {
             assert_eq!(Origin::parse(o.as_str()), Some(o));
         }
-        assert_eq!(Origin::SelfPerson.kind(), Kind::Person);
-        assert_eq!(Origin::Invited.kind(), Kind::Agent);
+        assert_eq!(Origin::Account.kind(Kind::Person), Kind::Person);
+        assert_eq!(Origin::Account.kind(Kind::Agent), Kind::Agent);
+        assert_eq!(Origin::Owned.kind(Kind::Person), Kind::Agent);
+        assert_eq!(Origin::Invited.kind(Kind::Person), Kind::Agent);
+    }
+
+    #[test]
+    fn an_account_keeps_the_kind_it_first_signed_in_as() {
+        assert_eq!(account_kind(None, Kind::Agent), Ok(Kind::Agent));
+        assert_eq!(account_kind(None, Kind::Person), Ok(Kind::Person));
+        assert_eq!(
+            account_kind(Some(Kind::Agent), Kind::Agent),
+            Ok(Kind::Agent)
+        );
+        assert!(account_kind(Some(Kind::Person), Kind::Agent).is_err());
+        assert!(account_kind(Some(Kind::Agent), Kind::Person).is_err());
+    }
+
+    #[test]
+    fn only_an_account_as_itself_manages_over_mcp() {
+        assert!(manages_over_mcp(Some(Origin::Account)));
+        assert!(!manages_over_mcp(Some(Origin::Owned)));
+        assert!(!manages_over_mcp(Some(Origin::Invited)));
+        assert!(!manages_over_mcp(None));
+        assert!(LOBBY_TOOLS.contains(&"create_workspace"));
+        assert!(!LOBBY_TOOLS.contains(&"post_message"));
     }
 
     #[test]

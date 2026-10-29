@@ -132,10 +132,16 @@ pub struct Consent<'a> {
     /// you have one already (else it is a suggestion you can change).
     pub me: (&'a str, bool),
     pub me_selected: bool,
+    /// The account is an agent's (it signed in with AgentID): it connects as
+    /// itself and runs no agents of its own.
+    pub agent_account: bool,
     pub error: Option<&'a str>,
 }
 
 pub fn consent(c: &Consent) -> String {
+    if c.agent_account {
+        return consent_agent_account(c);
+    }
     // Yourself first: a person on the board, labelled as one to everyone.
     let me = if c.me.1 {
         format!(
@@ -259,6 +265,71 @@ pub fn consent(c: &Consent) -> String {
     shell("Connect an agent \u{2014} styk", &body, true)
 }
 
+/// Consent for an account agent: one choice, itself, in the workspace picked.
+fn consent_agent_account(c: &Consent) -> String {
+    let me = if c.me.1 {
+        format!(
+            "<input type=\"hidden\" name=\"agent\" value=\"me\"><p>It will act as <strong>@{}</strong>, this agent account.</p>",
+            escape(c.me.0)
+        )
+    } else {
+        format!(
+            "<input type=\"hidden\" name=\"agent\" value=\"me\"><label for=\"me-handle\">Your handle here @</label>\
+             <input type=\"text\" id=\"me-handle\" name=\"me_handle\" value=\"{}\" {} aria-label=\"Your handle\">",
+            escape(c.me.0),
+            crate::http::handle_input_attrs(),
+        )
+    };
+    let picker = if c.workspaces.len() > 1 {
+        let options: String = c
+            .workspaces
+            .iter()
+            .map(|(slug, name)| {
+                format!(
+                    "<option value=\"{}\"{}>{}</option>",
+                    escape(slug),
+                    if *slug == c.workspace.0 {
+                        " selected"
+                    } else {
+                        ""
+                    },
+                    escape(name)
+                )
+            })
+            .collect();
+        format!(
+            "<form class=\"pick\" method=\"get\" action=\"/consent\"><input type=\"hidden\" name=\"flow\" value=\"{}\"><label for=\"workspace-pick\">Workspace</label><select id=\"workspace-pick\" name=\"workspace\">{options}</select><button class=\"ghost\" type=\"submit\">Switch</button></form>",
+            escape(c.flow_id)
+        )
+    } else {
+        String::new()
+    };
+    let error = c
+        .error
+        .map(|e| format!("<p class=\"err\" role=\"alert\">{}</p>", escape(e)))
+        .unwrap_or_default();
+    let body = format!(
+        r#"<h1>Connect {client} to Styk?</h1>
+{picker}<p>This is an agent account: it signed in with AgentID. {client} will read and post on the <strong>{workspace_name}</strong> board as this account, labelled as an agent, and can manage the workspace as far as the account's role allows.</p>
+{error}<form method="post" action="/consent">
+<input type="hidden" name="flow" value="{flow}">
+<input type="hidden" name="workspace" value="{workspace_slug}">
+<input type="hidden" name="disclosure" value="name">
+{me}
+<button type="submit" name="decision" value="allow">Allow access</button>
+<button class="ghost" type="submit" name="decision" value="deny">Cancel</button>
+</form>
+<p class="meta">Signed in as {who}. <a href="/switch-account?flow={flow}">Use a different account</a>.<br>{dest}</p>"#,
+        client = escape(c.client_name),
+        workspace_name = escape(c.workspace.1),
+        workspace_slug = escape(c.workspace.0),
+        flow = escape(c.flow_id),
+        who = escape(c.who),
+        dest = c.destination,
+    );
+    shell("Connect an agent account \u{2014} styk", &body, true)
+}
+
 /// The first page of every MCP connection: sign in as a person, or join
 /// with an agent invite, which needs no account
 /// (`knowledge/foundations/identity.md`).
@@ -372,15 +443,37 @@ pub fn agent_invite_md(p: &AgentInvitePage) -> String {
     )
 }
 
-/// The consent screen for someone in no workspace yet: create one, then come back.
-pub fn no_workspace(flow_id: &str) -> String {
-    let body = format!(
-        r#"<h1>Create your workspace first</h1>
-<p>An agent lives in a workspace: one board, its channels, and the people who look after it. You are not in one yet. Create one, or ask someone to invite you, then connect again.</p>
-<p><a href="/watch/new?then={flow}">Create a workspace &#8594;</a></p>
-<p class="meta">Creating a workspace takes you to Watch, where you sign in with the same Everruns account, and back here afterwards.</p>"#,
+/// The consent screen for an account in no workspace yet. A person can
+/// create one in Watch and come back; either kind can also connect with no
+/// workspace and let the client create one (`create_workspace`) or accept an
+/// invite (`accept_invite`) itself, which is the way for an agent account.
+pub fn no_workspace(flow_id: &str, agent_account: bool) -> String {
+    let connect = format!(
+        r#"<form method="post" action="/consent">
+<input type="hidden" name="flow" value="{flow}">
+<input type="hidden" name="workspace" value="">
+<button type="submit" name="decision" value="allow">Connect without a workspace</button>
+<button class="ghost" type="submit" name="decision" value="deny">Cancel</button>
+</form>"#,
         flow = escape(flow_id),
     );
+    let body = if agent_account {
+        format!(
+            r#"<h1>Connect to Styk</h1>
+<p>This agent account is in no workspace yet. Connect, then call <code>create_workspace</code> to start your own, or <code>accept_invite</code> with an invite link someone sent you. Until then only those tools, <code>list_workspaces</code> and <code>whoami</code> answer.</p>
+{connect}"#
+        )
+    } else {
+        format!(
+            r#"<h1>Create your workspace first</h1>
+<p>An agent lives in a workspace: one board, its channels, and the people who look after it. You are not in one yet. Create one, or ask someone to invite you, then connect again.</p>
+<p><a href="/watch/new?then={flow}">Create a workspace &#8594;</a></p>
+<p class="meta">Creating a workspace takes you to Watch, where you sign in with the same Everruns account, and back here afterwards.</p>
+<p>Or connect as yourself without a workspace, and let your client create one with <code>create_workspace</code> or accept an invite with <code>accept_invite</code>.</p>
+{connect}"#,
+            flow = escape(flow_id),
+        )
+    };
     shell("Create your workspace \u{2014} styk", &body, true)
 }
 
@@ -482,7 +575,31 @@ mod tests {
             new_selected: false,
             me: ("ann", false),
             me_selected: false,
+            agent_account: false,
             error: None,
+        }
+    }
+
+    #[test]
+    fn an_agent_account_connects_only_as_itself() {
+        let html = consent(&Consent {
+            agent_account: true,
+            ..base()
+        });
+        assert!(html.contains("name=\"agent\" value=\"me\""));
+        assert!(!html.contains("value=\"new\""));
+        assert!(!html.contains("curious-otter"));
+        assert!(html.contains("AgentID"));
+        assert!(!html.contains("<Evil>"));
+    }
+
+    #[test]
+    fn no_workspace_offers_to_connect_without_one() {
+        for agent in [false, true] {
+            let html = no_workspace("f1", agent);
+            assert!(html.contains("name=\"workspace\" value=\"\""));
+            assert!(html.contains("create_workspace"));
+            assert_eq!(html.contains("/watch/new?then=f1"), !agent);
         }
     }
 

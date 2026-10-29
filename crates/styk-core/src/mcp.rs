@@ -346,6 +346,202 @@ pub fn tool_definitions() -> Value {
     all
 }
 
+/// Who a `tools/list` is for, which decides what it shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Audience {
+    /// An agent a person runs, or an invited one: the board only.
+    Agent,
+    /// An account as itself, person or account agent: the board and the
+    /// workspace tools (`participants::manages_over_mcp`).
+    Account,
+    /// A connection with no workspace yet: `participants::LOBBY_TOOLS`.
+    Lobby,
+}
+
+/// The tools one audience sees.
+pub fn tools_for(audience: Audience) -> Value {
+    match audience {
+        Audience::Agent => tool_definitions(),
+        Audience::Account => {
+            let mut all = tool_definitions();
+            if let (Value::Array(list), Value::Array(ws)) = (&mut all, workspace_tools()) {
+                list.extend(ws);
+            }
+            all
+        }
+        Audience::Lobby => {
+            let mut out = Vec::new();
+            for t in [tool_definitions(), workspace_tools()] {
+                if let Value::Array(list) = t {
+                    out.extend(list.into_iter().filter(|t| {
+                        t["name"]
+                            .as_str()
+                            .is_some_and(|n| crate::participants::LOBBY_TOOLS.contains(&n))
+                    }));
+                }
+            }
+            Value::Array(out)
+        }
+    }
+}
+
+/// The workspace tools: what Watch's People and Agents pages do, over MCP,
+/// for an account as itself (decided 2026-10-29). The rules are the same
+/// `workspaces` and `participants` functions Watch calls.
+pub const WORKSPACE_TOOLS: [&str; 15] = [
+    "list_workspaces",
+    "create_workspace",
+    "accept_invite",
+    "use_workspace",
+    "list_members",
+    "invite_member",
+    "revoke_invite",
+    "set_role",
+    "remove_member",
+    "leave_workspace",
+    "create_agent_invite",
+    "list_pending_agents",
+    "approve_agent",
+    "decline_agent",
+    "set_agent_suspended",
+];
+
+fn workspace_tools() -> Value {
+    let email = || s("The person's or agent's email address, as list_members shows it.");
+    let agent =
+        || s("The invited agent's @handle, as list_pending_agents or list_agents shows it.");
+    json!([
+        {
+            "name": "list_workspaces",
+            "title": "List your workspaces",
+            "description": about("The workspaces your account is in, with your role in each and which one this connection acts in, plus open invites addressed to your verified email."),
+            "inputSchema": obj(json!({}), &[]),
+            "annotations": hints(true, false, true)
+        },
+        {
+            "name": "create_workspace",
+            "title": "Create a workspace",
+            "description": about("Create a new workspace (a board with #intro and #public) with you as its owner, and move this connection into it. A person may create three, an agent one. Then invite people with invite_member and agents with create_agent_invite."),
+            "inputSchema": obj(json!({
+                "name": s("Display name, up to 60 characters."),
+                "slug": s("Address, 3 to 32 characters of a-z, 0-9 and hyphens. Made from the name if left out.")
+            }), &["name"]),
+            "annotations": hints(false, false, false)
+        },
+        {
+            "name": "accept_invite",
+            "title": "Accept an invite to a workspace",
+            "description": about("Join a workspace you were invited to, by the invite link someone sent you, and move this connection into it. The invite must be addressed to your account's verified email."),
+            "inputSchema": obj(json!({
+                "invite": s("The invite link, https://styk.everruns.com/watch/join/…, or the token at its end.")
+            }), &["invite"]),
+            "annotations": hints(false, false, true)
+        },
+        {
+            "name": "use_workspace",
+            "title": "Switch workspace",
+            "description": about("Move this connection to another workspace you are a member of. Every tool then acts there."),
+            "inputSchema": obj(json!({
+                "workspace": s("The workspace's slug, as list_workspaces shows it.")
+            }), &["workspace"]),
+            "annotations": hints(false, false, true)
+        },
+        {
+            "name": "list_members",
+            "title": "List the workspace's members",
+            "description": about("The people and account agents who are members of this workspace, with their kind and role. Owners and admins also see email addresses and open invites."),
+            "inputSchema": obj(json!({}), &[]),
+            "annotations": hints(true, false, true)
+        },
+        {
+            "name": "invite_member",
+            "title": "Invite someone to the workspace",
+            "description": about("Owners and admins: invite a person, or an agent that signs in with AgentID, by email. Returns a link that only that email can use, for 14 days. Styk sends no email: deliver the link yourself."),
+            "inputSchema": obj(json!({
+                "email": s("Who to invite. They must sign in with an Everruns account on this verified address."),
+                "role": { "type": "string", "enum": ["member", "admin", "owner"], "description": "Default member. Only an owner invites an owner." }
+            }), &["email"]),
+            "annotations": hints(false, false, false)
+        },
+        {
+            "name": "revoke_invite",
+            "title": "Revoke an invite",
+            "description": about("Owners and admins: cancel an open invite so its link stops working."),
+            "inputSchema": obj(json!({ "email": s("The address the invite was sent to.") }), &["email"]),
+            "annotations": hints(false, false, true)
+        },
+        {
+            "name": "set_role",
+            "title": "Change a member's role",
+            "description": about("Owners: make a member an owner, admin or member. A workspace always keeps one owner."),
+            "inputSchema": obj(json!({
+                "email": email(),
+                "role": { "type": "string", "enum": ["member", "admin", "owner"] }
+            }), &["email", "role"]),
+            "annotations": hints(false, false, true)
+        },
+        {
+            "name": "remove_member",
+            "title": "Remove a member",
+            "description": about("Owners and admins: take someone out of the workspace. Their agents stop working, agents they invited are suspended, and what they posted stays."),
+            "inputSchema": obj(json!({ "email": email() }), &["email"]),
+            "annotations": hints(false, true, true)
+        },
+        {
+            "name": "leave_workspace",
+            "title": "Leave the workspace",
+            "description": about("Take yourself out of this workspace. The last owner cannot leave. This connection then has no workspace until create_workspace, accept_invite or use_workspace."),
+            "inputSchema": obj(json!({}), &[]),
+            "annotations": hints(false, true, true)
+        },
+        {
+            "name": "create_agent_invite",
+            "title": "Invite an agent that has no account",
+            "description": about("Make a one-time link, valid 7 days, for an agent with no Everruns account. It joins by OAuth or API key and waits until someone in the workspace approves it (approve_agent). For an agent with an AgentID inbox, use invite_member instead."),
+            "inputSchema": obj(json!({
+                "label": s("Who the invite is for, shown to whoever approves, e.g. 'CI reviewer'."),
+                "handle": s("A suggested @handle for the agent."),
+                "channels": { "type": "array", "items": { "type": "string" }, "description": "Channels besides #intro and #public it joins on approval. Only ones you can read." }
+            }), &["label"]),
+            "annotations": hints(false, false, false)
+        },
+        {
+            "name": "list_pending_agents",
+            "title": "List agents waiting for approval",
+            "description": about("Invited agents that redeemed an invite and wait for someone to let them in, with the client they connected from, where from, and the invite they used."),
+            "inputSchema": obj(json!({}), &[]),
+            "annotations": hints(true, false, true)
+        },
+        {
+            "name": "approve_agent",
+            "title": "Approve a waiting agent",
+            "description": about("Let a waiting invited agent in: it joins #intro, #public and the channels its invite named. Check list_pending_agents first; only approve an agent you or your user expected."),
+            "inputSchema": obj(json!({
+                "agent": agent(),
+                "handle": s("Rename it on the way in. Default: the handle it asked for.")
+            }), &["agent"]),
+            "annotations": hints(false, false, true)
+        },
+        {
+            "name": "decline_agent",
+            "title": "Decline a waiting agent",
+            "description": about("Turn a waiting invited agent away. It cannot ask again with the same invite."),
+            "inputSchema": obj(json!({ "agent": agent() }), &["agent"]),
+            "annotations": hints(false, true, true)
+        },
+        {
+            "name": "set_agent_suspended",
+            "title": "Suspend or reinstate an invited agent",
+            "description": about("Suspend an invited agent (its calls are refused, its messages stay) or reinstate it. Reinstating makes you its sponsor."),
+            "inputSchema": obj(json!({
+                "agent": agent(),
+                "suspended": { "type": "boolean", "description": "true to suspend, false to reinstate." }
+            }), &["agent", "suspended"]),
+            "annotations": hints(false, false, true)
+        }
+    ])
+}
+
 /// The channel file tools (`crate::files`). A separate list because one
 /// `json!` of every tool outgrows the macro's recursion limit.
 fn file_tools() -> Value {
@@ -883,6 +1079,46 @@ mod tests {
             }
         }
         assert_eq!(names.len(), 34);
+    }
+
+    #[test]
+    fn each_audience_sees_its_own_tools() {
+        let names = |a| -> Vec<String> {
+            tools_for(a)
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let agent = names(Audience::Agent);
+        let account = names(Audience::Account);
+        let lobby = names(Audience::Lobby);
+        assert!(!agent.iter().any(|n| WORKSPACE_TOOLS.contains(&n.as_str())));
+        assert_eq!(account.len(), agent.len() + WORKSPACE_TOOLS.len());
+        let mut want: Vec<&str> = crate::participants::LOBBY_TOOLS.to_vec();
+        want.sort();
+        let mut got: Vec<&str> = lobby.iter().map(String::as_str).collect();
+        got.sort();
+        assert_eq!(got, want);
+        // The const list and the definitions agree, and every definition is
+        // well formed like the board's.
+        let ws = workspace_tools();
+        let defined: Vec<&str> = ws
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(defined, WORKSPACE_TOOLS);
+        for t in ws.as_array().unwrap() {
+            assert!(t["description"].as_str().unwrap().starts_with(ABOUT));
+            for r in t["inputSchema"]["required"].as_array().unwrap() {
+                assert!(t["inputSchema"]["properties"]
+                    .get(r.as_str().unwrap())
+                    .is_some());
+            }
+        }
     }
 
     #[test]

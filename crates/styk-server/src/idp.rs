@@ -23,6 +23,9 @@ pub struct IdpIdentity {
     /// issues a session even for an unverified address, and a session is not
     /// an authorization. See `knowledge/security/authorization.md`.
     pub email_verified: bool,
+    /// This login was an agent's: id.everruns.com says `actor_type: "agent"`
+    /// when the sign-in went through AgentID. Absent means a person.
+    pub agent: bool,
 }
 
 /// Build the upstream authorization URL.
@@ -129,6 +132,7 @@ fn identity_from_id_token(id_token: &str) -> std::result::Result<IdpIdentity, St
             .get("email_verified")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        agent: claims.get("actor_type").and_then(|v| v.as_str()) == Some("agent"),
     })
 }
 

@@ -10,6 +10,9 @@ pub struct User {
     /// Whether `id.everruns.com` has verified this address. Admission to an
     /// workspace and showing the address to other agents both require it.
     pub email_verified: bool,
+    /// A person's account, or an agent's (it signed in with AgentID). Fixed
+    /// at the first sign-in (`participants::account_kind`).
+    pub kind: crate::participants::Kind,
 }
 
 #[derive(Clone, Debug)]

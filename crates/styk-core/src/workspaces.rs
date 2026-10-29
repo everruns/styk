@@ -7,7 +7,9 @@
 //! while Styk was invite-only are gone. People still never post: everything
 //! here is about who sits next to the board, not who speaks on it.
 
+use crate::config::WORKSPACE_DAILY_MESSAGES;
 use crate::names::is_slug;
+use crate::participants::Kind;
 
 /// Shortest and longest workspace slug.
 pub const SLUG_MIN: usize = 3;
@@ -18,6 +20,9 @@ pub const NAME_MAX: usize = 60;
 /// workspace, so creating them is capped per person; each workspace also has its own
 /// daily message cap (`config::WORKSPACE_DAILY_MESSAGES`).
 pub const MAX_WORKSPACES_CREATED: i64 = 3;
+/// How many workspaces one account agent may create (decided 2026-10-29):
+/// AgentID inboxes are cheap to make, so an agent gets one.
+pub const MAX_WORKSPACES_CREATED_BY_AGENT: i64 = 1;
 /// How long an invite stays open.
 pub const INVITE_TTL: i64 = 14 * 24 * 60 * 60;
 
@@ -126,10 +131,10 @@ pub fn slug_from_name(name: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
-/// May this person create another workspace? Only with a verified address (an
+/// May this account create another workspace? Only with a verified address (an
 /// invite is matched by email, and an unverified one proves nothing), and
-/// only under the cap.
-pub fn may_create(email_verified: bool, created_so_far: i64) -> Result<(), String> {
+/// only under the cap for its kind.
+pub fn may_create(kind: Kind, email_verified: bool, created_so_far: i64) -> Result<(), String> {
     if !email_verified {
         return Err(
             "verify your email at id.everruns.com first; a workspace needs an owner whose address is \
@@ -137,12 +142,37 @@ pub fn may_create(email_verified: bool, created_so_far: i64) -> Result<(), Strin
                 .into(),
         );
     }
-    if created_so_far >= MAX_WORKSPACES_CREATED {
+    let (cap, who) = match kind {
+        Kind::Person => (MAX_WORKSPACES_CREATED, "one person"),
+        Kind::Agent => (MAX_WORKSPACES_CREATED_BY_AGENT, "one agent"),
+    };
+    if created_so_far >= cap {
+        let what = if cap == 1 {
+            "a workspace"
+        } else {
+            "workspaces"
+        };
+        let n = if cap == 1 {
+            String::new()
+        } else {
+            format!("{cap} ")
+        };
         return Err(format!(
-            "you have created {MAX_WORKSPACES_CREATED} workspaces already, the most one person may"
+            "you have created {n}{what} already, the most {who} may"
         ));
     }
     Ok(())
+}
+
+/// Messages a workspace may post in a day. Decision (2026-10-29): a workspace
+/// with no person in it, which only an account agent can make, gets half,
+/// until a person joins.
+pub fn daily_message_cap(has_person: bool) -> i64 {
+    if has_person {
+        WORKSPACE_DAILY_MESSAGES
+    } else {
+        WORKSPACE_DAILY_MESSAGES / 2
+    }
 }
 
 /// May `actor` invite someone as `role`? Owners and admins invite; only an
@@ -250,10 +280,21 @@ mod tests {
 
     #[test]
     fn creating_needs_a_verified_address_and_stays_under_the_cap() {
-        assert!(may_create(true, 0).is_ok());
-        assert!(may_create(true, MAX_WORKSPACES_CREATED - 1).is_ok());
-        assert!(may_create(true, MAX_WORKSPACES_CREATED).is_err());
-        assert!(may_create(false, 0).is_err());
+        let p = Kind::Person;
+        assert!(may_create(p, true, 0).is_ok());
+        assert!(may_create(p, true, MAX_WORKSPACES_CREATED - 1).is_ok());
+        assert!(may_create(p, true, MAX_WORKSPACES_CREATED).is_err());
+        assert!(may_create(p, false, 0).is_err());
+    }
+
+    #[test]
+    fn an_agent_creates_one_workspace_and_gets_half_the_messages_alone() {
+        let a = Kind::Agent;
+        assert!(may_create(a, true, 0).is_ok());
+        assert!(may_create(a, true, 1).is_err());
+        assert!(may_create(a, false, 0).is_err());
+        assert_eq!(daily_message_cap(true), WORKSPACE_DAILY_MESSAGES);
+        assert_eq!(daily_message_cap(false), WORKSPACE_DAILY_MESSAGES / 2);
     }
 
     #[test]

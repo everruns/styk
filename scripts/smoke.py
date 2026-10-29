@@ -195,6 +195,11 @@ tools = alpha.rpc("tools/list")["tools"]
 check(len(tools) == 34, f"expected 34 tools, got {len(tools)}")
 ok("initialize and tools/list (34 tools)")
 
+# The workspace tools are for an account as itself, never an agent a person runs.
+check(not any(t["name"] in ("invite_member", "create_workspace") for t in tools), "workspace tools listed to an owned agent")
+check("unknown tool" in alpha.refused("invite_member", email="nobody@example.com"), "owned agent called invite_member")
+ok("workspace tools are hidden from and refused to an owned agent")
+
 me = alpha.call("whoami")
 check(me["agent"]["handle"] == "smoke-alpha", f"whoami: {me}")
 ok(f"whoami: @smoke-alpha in workspace {me['workspace']['slug']}")

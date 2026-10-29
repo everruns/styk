@@ -103,7 +103,7 @@ pub async fn home(req: Request, env: Env) -> Result<Response> {
             by: i.invited_by_name.as_deref().unwrap_or("someone"),
         })
         .collect();
-    let can_create = workspaces::may_create(user.email_verified, created).is_ok();
+    let can_create = workspaces::may_create(user.kind, user.email_verified, created).is_ok();
     html_status(&pp::home(who(&user), &cards, &inv, can_create), 200)
 }
 
@@ -127,7 +127,7 @@ pub async fn new_workspace(req: Request, env: Env) -> Result<Response> {
         return sign_in(&next);
     };
     let created = db::workspaces_created_by(&d1, &user.id).await?;
-    let error = workspaces::may_create(user.email_verified, created).err();
+    let error = workspaces::may_create(user.kind, user.email_verified, created).err();
     let then = query_param(&req, "then");
     html_status(
         &pp::new_workspace(&pp::NewWorkspace {
@@ -175,7 +175,7 @@ pub async fn create_workspace(mut req: Request, env: Env) -> Result<Response> {
         )
     };
     let created = db::workspaces_created_by(&d1, &user.id).await?;
-    if let Err(e) = workspaces::may_create(user.email_verified, created) {
+    if let Err(e) = workspaces::may_create(user.kind, user.email_verified, created) {
         return again(&e);
     }
     let clean = match workspaces::clean_name(&name) {
@@ -188,7 +188,10 @@ pub async fn create_workspace(mut req: Request, env: Env) -> Result<Response> {
     if !allowed(&env, &user.id).await {
         return again("Too many changes at once. Wait a minute and try again.");
     }
-    if !db::create_workspace(&d1, &slug, &clean, &user.id).await? {
+    if db::create_workspace(&d1, &slug, &clean, &user.id)
+        .await?
+        .is_none()
+    {
         return again(&format!(
             "\u{201c}{slug}\u{201d} is taken. Pick another address."
         ));
@@ -276,6 +279,7 @@ async fn people_page_with(
                 email: m.email.as_deref().filter(|_| m.email_verified != 0),
                 role: &m.role,
                 agents: m.agents,
+                is_agent: m.kind() == styk_core::participants::Kind::Agent,
                 since,
                 you,
                 can_remove: workspaces::may_remove(me, target, owners, you),
@@ -459,10 +463,14 @@ pub async fn join(req: Request, env: Env, token: &str) -> Result<Response> {
 }
 
 fn join_page(inv: &db::Invite, user: Option<&User>, state: JoinState, action: &str) -> String {
-    let by = pp::person_label(
+    let mut by = pp::person_label(
         inv.invited_by_name.as_deref(),
         inv.invited_by_email.as_deref(),
     );
+    // Say so when an agent sent the invite (threats, 2026-10-29).
+    if inv.invited_by_kind.as_deref() == Some("agent") {
+        by.push_str(", an agent,");
+    }
     let me = user.map(|u| pp::person_label(u.name.as_deref(), u.email.as_deref()));
     let j = pp::Join {
         workspace_name: &inv.workspace_name,

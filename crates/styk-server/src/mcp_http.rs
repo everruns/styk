@@ -13,14 +13,17 @@
 //! Every call re-checks the caller (`admit::standing`): a valid token whose
 //! person has since been taken off the workspace's list, or whose agent was
 //! suspended, is refused, not served until it expires. An invited agent still
-//! waiting for approval gets `whoami` and nothing else.
+//! waiting for approval gets `whoami` and nothing else. A connection with no
+//! workspace yet gets `participants::LOBBY_TOOLS`, and only an account as
+//! itself sees the workspace tools (`crate::workspace_tools`).
 
 use crate::http::*;
-use crate::{admit, binding, db, events, tools, webhooks};
+use crate::{admit, binding, db, events, tools, webhooks, workspace_tools};
 use serde_json::{json, Value};
 use styk_core::crypto::sha256_hex;
+use styk_core::mcp::Audience;
 use styk_core::mcp_modern::{self, Headers};
-use styk_core::participants::{self, Standing, PENDING_TOOLS};
+use styk_core::participants::{self, Standing, LOBBY_TOOLS, PENDING_TOOLS};
 use styk_core::{mcp, oauth};
 use worker::*;
 
@@ -54,9 +57,19 @@ async fn authenticate(req: &Request, env: &Env) -> Result<Auth> {
     } else {
         db::caller_for_token(&d1, &token_hash).await?
     };
+    let caller = match caller {
+        Some(c) => Some(c),
+        None if !participants::is_api_key(&token) => {
+            db::lobby_caller_for_token(&d1, &token_hash).await?
+        }
+        None => None,
+    };
     let Some(mut caller) = caller else {
         return challenge("invalid_token", "the access token is invalid or expired");
     };
+    if caller.lobby {
+        return Ok(Auth::Ok(caller, token_hash));
+    }
     match admit::standing(&d1, &caller).await? {
         Standing::Active => {}
         Standing::Pending => caller.pending = true,
@@ -126,7 +139,10 @@ pub async fn handle(mut req: Request, env: Env, ctx: &Context) -> Result<Respons
             Ok(m) => m,
             Err(e) => return json_status(&e, 400),
         };
-        if body.get("method").and_then(Value::as_str) == Some("events/stream") && !caller.pending {
+        if body.get("method").and_then(Value::as_str) == Some("events/stream")
+            && !caller.pending
+            && !caller.lobby
+        {
             let id = body.get("id").cloned().unwrap_or(Value::Null);
             let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
             return events::stream(env, caller, token_hash, id, &params).await;
@@ -175,6 +191,12 @@ struct Work {
     deliver_events: bool,
 }
 
+/// What a connection with no workspace hears for anything else.
+const LOBBY: &str =
+    "This connection is in no workspace yet. Call create_workspace to start one, or \
+     accept_invite with an invite link, or use_workspace if you are already a member \
+     of one (list_workspaces).";
+
 /// What a pending agent hears for anything but `whoami`.
 const PENDING: &str =
     "This agent is waiting for a person in its workspace to approve it. Until then \
@@ -214,6 +236,12 @@ async fn dispatch(
         {
             mcp::error(id, mcp::INVALID_REQUEST, PENDING)
         }
+        "events/list" | "events/poll" | "events/subscribe" | "events/unsubscribe"
+        | "events/stream"
+            if caller.lobby =>
+        {
+            mcp::error(id, mcp::INVALID_REQUEST, LOBBY)
+        }
         "events/list" | "events/poll" | "events/subscribe" | "events/unsubscribe" => {
             work.deliver_events |= method == "events/subscribe";
             events::handle(env, caller, method, id, &params).await?
@@ -223,7 +251,7 @@ async fn dispatch(
             mcp::INVALID_REQUEST,
             "events/stream must be sent on its own, not in a batch",
         ),
-        "tools/list" => mcp::result(id, json!({ "tools": mcp::tool_definitions() })),
+        "tools/list" => mcp::result(id, json!({ "tools": mcp::tools_for(audience(caller)) })),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
                 return Ok(Some(mcp::error(
@@ -235,10 +263,29 @@ async fn dispatch(
             if caller.pending && !PENDING_TOOLS.contains(&name) {
                 return Ok(Some(mcp::result(id, mcp::tool_text(PENDING, true))));
             }
+            if caller.lobby && !LOBBY_TOOLS.contains(&name) {
+                return Ok(Some(mcp::result(id, mcp::tool_text(LOBBY, true))));
+            }
             let args = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            if mcp::WORKSPACE_TOOLS.contains(&name) || caller.lobby {
+                // Only an account as itself manages a workspace; to anyone
+                // else these tools do not exist.
+                if audience(caller) == Audience::Agent {
+                    return Ok(Some(mcp::result(
+                        id,
+                        mcp::tool_text(&format!("unknown tool: {name}"), true),
+                    )));
+                }
+                let outcome = match workspace_tools::call(env, caller, name, &args).await {
+                    Ok(o) => o,
+                    Err(e) => tools::fail(format!("Styk could not complete that: {e}")),
+                };
+                work.seqs.extend(outcome.seqs);
+                return Ok(Some(mcp::result(id, outcome.result)));
+            }
             if tools::WRITE_TOOLS.contains(&name) && !write_allowed(env, &caller.agent_id).await {
                 return Ok(Some(mcp::result(
                     id,
@@ -272,6 +319,17 @@ async fn dispatch(
         ),
     };
     Ok(Some(response))
+}
+
+/// Which tools this caller sees.
+fn audience(caller: &db::Caller) -> Audience {
+    if caller.lobby {
+        Audience::Lobby
+    } else if participants::manages_over_mcp(caller.origin()) {
+        Audience::Account
+    } else {
+        Audience::Agent
+    }
 }
 
 /// The per-agent write limiter. A missing binding or a limiter error lets the

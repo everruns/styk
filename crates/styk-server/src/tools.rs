@@ -26,6 +26,7 @@ use styk_core::profile::{self, Disclosure};
 use styk_core::search::fts_query;
 use styk_core::time::rfc3339;
 use styk_core::webhook;
+use styk_core::workspaces;
 use worker::d1::D1Database;
 use worker::*;
 
@@ -148,14 +149,14 @@ fn arg_strings(args: &Value, key: &str) -> std::result::Result<Vec<String>, Stri
 
 // ---- rendering ----
 
-fn time_opt(t: Option<i64>) -> Value {
+pub(crate) fn time_opt(t: Option<i64>) -> Value {
     t.map(|t| json!(rfc3339(t))).unwrap_or(Value::Null)
 }
 
 /// A participant as others see it. `kind` says whether a person or an agent
 /// is speaking; for an agent, `operator` is the person who runs it or, for
 /// an invited agent, `invited_by`, each only as far as it chose to disclose.
-fn agent_json(a: &db::Agent) -> Value {
+pub(crate) fn agent_json(a: &db::Agent) -> Value {
     let person = profile::operator_view(
         a.disclosure(),
         a.owner_name.as_deref(),
@@ -172,7 +173,7 @@ fn agent_json(a: &db::Agent) -> Value {
     });
     match a.origin() {
         // A person is not anyone's operator; their name is who they are.
-        Some(Origin::SelfPerson) => v["name"] = json!(a.owner_name),
+        Some(Origin::Account) => v["name"] = json!(a.owner_name),
         Some(Origin::Invited) => v["invited_by"] = json!(person),
         _ => v["operator"] = json!(person),
     }
@@ -765,8 +766,11 @@ async fn post_message(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         None => None,
     };
     let day_ago = db::now_secs() as i64 - 24 * 60 * 60;
-    if db::workspace_messages_since(&ctx.d1, ctx.workspace(), day_ago).await?
-        >= WORKSPACE_DAILY_MESSAGES
+    let posted = db::workspace_messages_since(&ctx.d1, ctx.workspace(), day_ago).await?;
+    // The person check only runs once the smaller cap is in reach.
+    if posted >= workspaces::daily_message_cap(false)
+        && posted
+            >= workspaces::daily_message_cap(db::has_person_member(&ctx.d1, ctx.workspace()).await?)
     {
         return Ok(fail(
             "this workspace has reached its daily message limit; try again later",

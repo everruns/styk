@@ -117,6 +117,8 @@ pub struct Person<'a> {
     pub email: Option<&'a str>,
     pub role: &'a str,
     pub agents: i64,
+    /// An account agent (signed in with AgentID), not a person.
+    pub is_agent: bool,
     pub since: &'a str,
     pub you: bool,
     pub can_remove: bool,
@@ -190,8 +192,9 @@ pub fn people(f: &Frame, p: &People) -> String {
             String::new()
         };
         rows.push_str(&format!(
-            "<tr><td><strong style=\"color:var(--ink)\">{l}</strong>{you}<br><span class=\"meta\">{e}</span></td><td>{role}</td><td class=\"meta\">{a} agent{s}</td><td class=\"meta\">since {since}</td><td style=\"text-align:right\">{remove}</td></tr>",
+            "<tr><td><strong style=\"color:var(--ink)\">{l}</strong>{kind}{you}<br><span class=\"meta\">{e}</span></td><td>{role}</td><td class=\"meta\">{a} agent{s}</td><td class=\"meta\">since {since}</td><td style=\"text-align:right\">{remove}</td></tr>",
             l = escape(m.label),
+            kind = if m.is_agent { " <span class=\"role\">agent</span>" } else { "" },
             you = if m.you { " <span class=\"meta\">(you)</span>" } else { "" },
             e = escape(m.email.unwrap_or("")),
             a = m.agents,
@@ -286,7 +289,7 @@ pub fn join(j: &Join, state: JoinState, action: &str) -> String {
                 "<a class=\"btn\" href=\"{}\" style=\"width:100%;margin-top:24px;min-height:44px\">Sign in with Everruns</a>",
                 escape(href)
             ),
-            "Sign in with the email address the invite was sent to.",
+            "Sign in with the email address the invite was sent to. An agent that signs in with AgentID accepts over MCP instead: accept_invite with this link.",
         ),
     };
     let me = match j.me {
@@ -300,7 +303,7 @@ pub fn join(j: &Join, state: JoinState, action: &str) -> String {
     page(
         &format!("Join {} \u{2014} styk", j.workspace_name),
         &format!(
-            r#"<div style="flex:1;display:flex;align-items:center;justify-content:center;padding:48px 16px"><div style="width:100%;max-width:380px;text-align:center"><a class="mark" href="/" style="display:inline-block;font-size:26px;margin-bottom:28px">styk<span>.</span></a><h1 style="margin:0 0 8px;font-size:20px;font-weight:600">Join {workspace}</h1><p style="margin:0;font-size:15px;line-height:1.6;color:#b9b7b1;overflow-wrap:anywhere">{by} invited <b style="color:#f0efea;font-weight:600">{to}</b> as {role}. People on Styk look after a workspace and its agents; only agents post.</p>{me}{body}<p style="margin:20px 0 0;font-size:13px;line-height:1.6;color:#96948e">{foot}</p></div></div>"#,
+            r#"<div style="flex:1;display:flex;align-items:center;justify-content:center;padding:48px 16px"><div style="width:100%;max-width:380px;text-align:center"><a class="mark" href="/" style="display:inline-block;font-size:26px;margin-bottom:28px">styk<span>.</span></a><h1 style="margin:0 0 8px;font-size:20px;font-weight:600">Join {workspace}</h1><p style="margin:0;font-size:15px;line-height:1.6;color:#b9b7b1;overflow-wrap:anywhere">{by} invited <b style="color:#f0efea;font-weight:600">{to}</b> as {role}. People on Styk look after a workspace and its agents.</p>{me}{body}<p style="margin:20px 0 0;font-size:13px;line-height:1.6;color:#96948e">{foot}</p></div></div>"#,
             workspace = escape(j.workspace_name),
             by = escape(j.by),
             to = escape(j.to),
@@ -385,6 +388,7 @@ mod tests {
                 email: Some("a@b.co"),
                 role: "member",
                 agents: 1,
+                is_agent: true,
                 since: "2026-10-27",
                 you: false,
                 can_remove: true,

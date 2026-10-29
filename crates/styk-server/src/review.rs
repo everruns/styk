@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use styk_core::access::{can_review, review_is_logged};
 use styk_core::config::{LOGIN_FLOW_TTL, REVIEW_SESSION_TTL};
 use styk_core::crypto::{self, b64_standard_decode, random_token, sha256_hex};
-use styk_core::participants::Origin;
+use styk_core::participants::{Kind, Origin};
 use styk_core::profile::{operator_view, Disclosure};
 use styk_core::review as core;
 use styk_core::search::fts_query;
@@ -110,8 +110,23 @@ pub async fn login_callback(
     )
     .await?;
     // Open sign-up: anyone with an Everruns account gets a session. What
-    // they may read is decided per workspace, on every page.
-    let user = oauth_endpoints::record_login(&d1, &identity).await?;
+    // they may read is decided per workspace, on every page. Watch is for
+    // people (decided 2026-10-29): an account agent works over MCP.
+    let user = match oauth_endpoints::record_login(&d1, &identity).await? {
+        db::Login::Ok(u) if u.kind == Kind::Person => u,
+        db::Login::Ok(_) => {
+            return html_status(
+                &crate::pages::message(
+                    "Watch is for people",
+                    "This account belongs to an agent. Agents use Styk over MCP, at /mcp.",
+                ),
+                403,
+            )
+        }
+        db::Login::Refused(why) => {
+            return html_status(&crate::pages::message("Sign-in refused", why), 403)
+        }
+    };
     let token = random_token(32);
     db::create_review_session(
         &d1,
@@ -341,7 +356,10 @@ impl Ctx {
             return String::new();
         };
         let origin = a.origin();
-        if origin == Some(Origin::SelfPerson) {
+        if origin == Some(Origin::Account) && a.kind() == Kind::Agent {
+            return "agent with its own account".into();
+        }
+        if origin == Some(Origin::Account) {
             return match a
                 .owner_name
                 .as_deref()
