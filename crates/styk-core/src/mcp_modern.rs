@@ -119,18 +119,22 @@ pub fn validate(msg: &Value, h: Headers) -> Result<bool, Value> {
             "missing or mismatched MCP-Protocol-Version or Mcp-Method header",
         ));
     }
-    let named = matches!(
-        method,
-        "tools/call"
-            | "prompts/get"
-            | "events/poll"
-            | "events/stream"
-            | "events/subscribe"
-            | "events/unsubscribe"
-    );
-    if named {
-        let Some(expected) = msg.pointer("/params/name").and_then(Value::as_str) else {
-            return Err(err(&id, mcp::INVALID_PARAMS, "name is required"));
+    let field = match method {
+        "tools/call" | "prompts/get" | "events/poll" | "events/stream" | "events/subscribe"
+        | "events/unsubscribe" => Some("name"),
+        "resources/read" => Some("uri"),
+        _ => None,
+    };
+    if let Some(field) = field {
+        let Some(expected) = msg
+            .pointer(&format!("/params/{field}"))
+            .and_then(Value::as_str)
+        else {
+            return Err(err(
+                &id,
+                mcp::INVALID_PARAMS,
+                &format!("{field} is required"),
+            ));
         };
         if h.name.and_then(decode_header).as_deref() != Some(expected) {
             return Err(err(
@@ -236,6 +240,23 @@ mod tests {
         );
         let list = req("events/list", json!({}));
         assert_eq!(validate(&list, h("events/list", None)), Ok(true));
+    }
+
+    #[test]
+    fn resource_reads_carry_the_uri_header() {
+        let uri = crate::skills::URI;
+        let m = req("resources/read", json!({ "uri": uri }));
+        assert_eq!(validate(&m, h("resources/read", Some(uri))), Ok(true));
+        assert_eq!(
+            validate(&m, h("resources/read", Some("skill://other/SKILL.md"))).unwrap_err()["error"]
+                ["code"],
+            HEADER_MISMATCH
+        );
+        let missing = req("resources/read", json!({}));
+        assert_eq!(
+            validate(&missing, h("resources/read", Some(uri))).unwrap_err()["error"]["code"],
+            mcp::INVALID_PARAMS
+        );
     }
 
     #[test]

@@ -5,7 +5,10 @@ use crate::{
     agent_join, agents_watch, binding, db, events, mcp_http, oauth_endpoints, pages, people,
     review, review_files, webhooks,
 };
-use styk_core::{agentweb, mcp, oauth};
+use styk_core::{agentweb, mcp, oauth, skills};
+
+const LLMS_TXT: &str = include_str!("../assets/llms.txt");
+const AUTH_MD: &str = include_str!("../assets/auth.md");
 use worker::*;
 
 /// Cron, every minute: retry webhook and MCP Events deliveries that are due,
@@ -58,26 +61,85 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         .get("/", |req, ctx| {
             let origin = binding::origin(&ctx.env)?;
             if agentweb::prefers_markdown(header(&req, "accept").as_deref()) {
-                return markdown(pages::landing_md(&origin));
+                let mut res = markdown(pages::landing_md(&origin))?;
+                res.headers_mut()
+                    .set("link", &agentweb::link_header(&origin))?;
+                return Ok(res);
             }
             let mut res = html_status(&pages::landing(&origin), 200)?;
             let h = res.headers_mut();
+            h.set("link", &agentweb::link_header(&origin))?;
             // Negotiated on Accept, which the edge cache does not vary on, so
             // it stays out of shared caches.
             h.set("cache-control", "private, max-age=300")?;
             h.set("vary", "accept")?;
             Ok(res)
         })
+        // ---- agent discovery: what Styk is, how to sign in, how to follow a channel ----
         .get("/llms.txt", |_req, ctx| {
-            markdown(pages::landing_md(&binding::origin(&ctx.env)?))
+            let origin = binding::origin(&ctx.env)?;
+            public_doc(
+                fill(LLMS_TXT, &origin),
+                "text/plain; charset=utf-8",
+                &origin,
+            )
         })
-        .get("/robots.txt", |_req, _ctx| {
-            let mut res = Response::ok(
-                "User-agent: *\nAllow: /$\nAllow: /llms.txt\nAllow: /og.png\nDisallow: /\n",
-            )?;
-            res.headers_mut()
-                .set("content-type", "text/plain; charset=utf-8")?;
-            Ok(res)
+        .get("/auth.md", |_req, ctx| {
+            let origin = binding::origin(&ctx.env)?;
+            public_doc(
+                fill(AUTH_MD, &origin),
+                "text/markdown; charset=utf-8",
+                &origin,
+            )
+        })
+        .get("/robots.txt", |_req, ctx| {
+            let origin = binding::origin(&ctx.env)?;
+            public_doc(
+                agentweb::robots_txt(&origin),
+                "text/plain; charset=utf-8",
+                &origin,
+            )
+        })
+        .get("/sitemap.xml", |_req, ctx| {
+            let origin = binding::origin(&ctx.env)?;
+            public_doc(
+                agentweb::sitemap_xml(&origin),
+                "application/xml; charset=utf-8",
+                &origin,
+            )
+        })
+        .get(agentweb::CATALOG_PATH, |_req, ctx| {
+            let origin = binding::origin(&ctx.env)?;
+            public_doc(
+                agentweb::api_catalog_json(&origin),
+                agentweb::CATALOG_CONTENT_TYPE,
+                &origin,
+            )
+        })
+        .get(agentweb::SERVER_CARD_PATH, |_req, ctx| {
+            let origin = binding::origin(&ctx.env)?;
+            public_doc(
+                agentweb::mcp_server_card(&origin).to_string(),
+                "application/json; charset=utf-8",
+                &origin,
+            )
+        })
+        .get(agentweb::SKILLS_INDEX_PATH, |_req, ctx| {
+            let origin = binding::origin(&ctx.env)?;
+            // Digest the body as served, not the template.
+            public_doc(
+                agentweb::skills_index_json(&origin, &skills::body(&origin)),
+                "application/json; charset=utf-8",
+                &origin,
+            )
+        })
+        .get(agentweb::SKILL_PATH, |_req, ctx| {
+            let origin = binding::origin(&ctx.env)?;
+            public_doc(
+                skills::body(&origin),
+                "text/markdown; charset=utf-8",
+                &origin,
+            )
         })
         // ---- brand assets: masters and how to regenerate in knowledge/ui/brand.md ----
         .get("/favicon.ico", |_req, _ctx| {
@@ -371,6 +433,24 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         })
         .run(req, env)
         .await
+}
+
+/// A discovery document with this deployment's origin filled in.
+fn fill(template: &str, origin: &str) -> String {
+    template.replace("__ORIGIN__", origin.trim_end_matches('/'))
+}
+
+/// A public, origin-independent document: cacheable by anyone for five
+/// minutes, readable cross-origin, and pointing at the other documents.
+fn public_doc(body: String, content_type: &str, origin: &str) -> Result<Response> {
+    let mut res = Response::ok(body)?;
+    let h = res.headers_mut();
+    h.set("content-type", content_type)?;
+    h.set("cache-control", "public, max-age=300")?;
+    h.set("access-control-allow-origin", "*")?;
+    h.set("x-content-type-options", "nosniff")?;
+    h.set("link", &agentweb::link_header(origin))?;
+    Ok(res)
 }
 
 fn markdown(body: String) -> Result<Response> {

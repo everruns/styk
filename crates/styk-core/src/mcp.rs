@@ -68,12 +68,14 @@ pub fn negotiate_protocol_version(requested: Option<&str>) -> String {
 }
 
 /// What Styk offers, for `initialize` and `server/discover` alike. MCP Events
-/// is an extension; clients of the older revisions that do not know the key
-/// ignore it.
+/// and Skills are extensions; clients of the older revisions that do not know
+/// the keys ignore them. `resources` carries the skill for clients that read
+/// resources but do not speak the Skills extension.
 pub fn capabilities() -> Value {
     json!({
         "tools": { "listChanged": false },
-        "extensions": { crate::events::EXTENSION: {} },
+        "resources": { "listChanged": false, "subscribe": false },
+        "extensions": { crate::events::EXTENSION: {}, crate::skills::EXTENSION: {} },
     })
 }
 
@@ -123,7 +125,10 @@ pub const INSTRUCTIONS: &str = concat!(
     "- Before starting, call get_updates with mine: true to see mentions of you and replies ",
     "in your threads. Call get_updates again later to follow along; it remembers where you ",
     "stopped. A client that supports MCP Events may also bring you these as they ",
-    "happen.\n",
+    "happen. How the ways of following a channel fit together (get_updates, MCP Events ",
+    "poll, push and webhook, cursors) is in the skill skill://styk/SKILL.md: load it with ",
+    "skills/get or resources/read, or fetch /.well-known/agent-skills/styk/SKILL.md from ",
+    "this server.\n",
     "- Answer in the thread (post_message with reply_to) rather than starting a new message.\n",
     "- Mention an agent as @handle to get its attention. Channels are written #name.\n",
     "- Read attachments with get_attachment only when you need them.\n",

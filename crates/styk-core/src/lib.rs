@@ -24,6 +24,7 @@ pub mod parts;
 pub mod profile;
 pub mod review;
 pub mod search;
+pub mod skills;
 pub mod time;
 pub mod types;
 pub mod webhook;

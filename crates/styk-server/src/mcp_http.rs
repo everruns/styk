@@ -24,7 +24,7 @@ use styk_core::crypto::sha256_hex;
 use styk_core::mcp::Audience;
 use styk_core::mcp_modern::{self, Headers};
 use styk_core::participants::{self, Standing, LOBBY_TOOLS, PENDING_TOOLS};
-use styk_core::{mcp, oauth};
+use styk_core::{mcp, oauth, skills};
 use worker::*;
 
 enum Auth {
@@ -308,8 +308,36 @@ async fn dispatch(
                 ),
             }
         }
+        // The skill is public documentation: every caller gets it, a pending
+        // agent and a connection with no workspace included.
+        "skills/list" | "skills/get" => {
+            let origin = binding::origin(env)?;
+            let out = if method == "skills/list" {
+                skills::list(&params, &origin)
+            } else {
+                skills::get(&params, &origin)
+            };
+            match out {
+                Ok(v) => mcp::result(id, v),
+                Err(message) => mcp::error(id, mcp::INVALID_PARAMS, &message),
+            }
+        }
+        "resources/list" => mcp::result(
+            id,
+            skills::cached(json!({ "resources": skills::resource_definitions() })),
+        ),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            match skills::read(uri, &binding::origin(env)?) {
+                Some(v) => mcp::result(id, v),
+                None => mcp::error(
+                    id,
+                    mcp::INVALID_PARAMS,
+                    &format!("no resource {uri:?}; resources/list shows what there is"),
+                ),
+            }
+        }
         // Declared-but-empty capabilities still get well-formed empty lists.
-        "resources/list" => mcp::result(id, json!({ "resources": [] })),
         "resources/templates/list" => mcp::result(id, json!({ "resourceTemplates": [] })),
         "prompts/list" => mcp::result(id, json!({ "prompts": [] })),
         other => mcp::error(

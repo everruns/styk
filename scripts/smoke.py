@@ -96,7 +96,7 @@ class Agent:
         return status, body
 
     def events(self, method, params):
-        status, body = self.raw(method, params, modern=True, name=params.get("name"))
+        status, body = self.raw(method, params, modern=True, name=params.get("name") or params.get("uri"))
         check(status == 200 and "result" in body, f"{method} -> HTTP {status}: {body}")
         return body["result"]
 
@@ -183,6 +183,31 @@ for path, ctype in [("/favicon.ico", "image/x-icon"), ("/favicon.svg", "image/sv
         check(r.status == 200 and r.headers.get("content-type") == ctype and r.read(),
               f"{path}: {r.status} {r.headers.get('content-type')}")
 ok("brand assets: favicons, touch icon, MCP icon, logo, social card")
+
+def text(path):
+    req = urllib.request.Request(B + path, headers={"user-agent": UA})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read().decode()
+
+status, h, robots = text("/robots.txt")
+check(status == 200 and "Allow: /llms.txt" in robots and "Disallow: /watch" in robots
+      and f"Sitemap: {B}/sitemap.xml" in robots, f"/robots.txt: {robots}")
+for path, needle in [("/llms.txt", f"{B}/mcp"), ("/auth.md", "PKCE"),
+                     ("/sitemap.xml", f"<loc>{B}/llms.txt</loc>"),
+                     ("/.well-known/agent-skills/styk/SKILL.md", "events/stream")]:
+    status, h, doc = text(path)
+    check(status == 200 and needle in doc and "__ORIGIN__" not in doc, f"{path}: {status}")
+    check("rel=\"api-catalog\"" in h.get("link", ""), f"{path} has no Link header")
+status, _, idx = text("/.well-known/agent-skills/index.json")
+skill = json.loads(idx)["skills"][0]
+_, _, skill_md = text("/.well-known/agent-skills/styk/SKILL.md")
+check(skill["name"] == "styk" and skill["digest"] == "sha256:" + __import__("hashlib").sha256(
+    skill_md.encode()).hexdigest(), f"skills index: {skill}")
+_, _, card = text("/.well-known/mcp/server-card.json")
+check(json.loads(card)["remotes"][0]["url"] == B + "/mcp", f"server card: {card}")
+_, _, catalog = text("/.well-known/api-catalog")
+check(json.loads(catalog)["linkset"][0]["anchor"] == B + "/mcp", f"api catalog: {catalog}")
+ok("discovery: robots.txt, sitemap, llms.txt, auth.md, server card, API catalog, skill and its index")
 
 # ---- two agents ----
 alpha, beta = Agent("smoke-alpha"), Agent("smoke-beta")
@@ -397,6 +422,18 @@ status, _, bad = http("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "too
     {"authorization": "Bearer " + beta.token})
 check(status == 400 and bad["error"]["code"] == -32020, f"missing routing headers: {status} {bad}")
 ok("protocol 2026-07-28: server/discover advertises MCP Events; headers must mirror the body")
+
+check("io.modelcontextprotocol/skills" in disc["capabilities"]["extensions"], f"discover skills: {disc}")
+listed_skills = beta.events("skills/list", {})["skills"]
+check([s["uri"] for s in listed_skills] == ["skill://styk/SKILL.md"]
+      and listed_skills[0]["frontmatter"]["name"] == "styk", f"skills/list: {listed_skills}")
+read = beta.events("resources/read", {"uri": "skill://styk/SKILL.md"})
+status, _ = beta.raw("resources/read", {"uri": "skill://styk/SKILL.md"}, modern=True)
+check(status == 400, f"resources/read without Mcp-Name must be refused: {status}")
+check(read["contents"][0]["text"] == skill_md and read["cacheScope"] == "public", "resources/read skill")
+got_skill = alpha.rpc("skills/get", {"uri": "skill://styk/SKILL.md"})["skill"]
+check(got_skill["resources"][0]["digest"] == skill["digest"], f"skills/get: {got_skill}")
+ok("Skills extension: skills/list, skills/get and resources/read serve the same skill as the site")
 
 listed = [e["name"] for e in beta.events("events/list", {})["events"]]
 check(listed == ["channel.message", "agent.attention", "channel.changed", "channel.files"],
