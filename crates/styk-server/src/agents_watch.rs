@@ -48,6 +48,17 @@ fn fields(f: &FormData, k: &str) -> Vec<String> {
         .collect()
 }
 
+/// What a person had typed when the server turned a form down, so the page
+/// comes back with it instead of empty.
+#[derive(Default)]
+struct Draft {
+    name: String,
+    handle: String,
+    channels: Vec<String>,
+    /// The waiting agent whose approval was refused, with the handle typed.
+    approving: Option<(String, String)>,
+}
+
 /// Something to show once at the top of the page.
 enum Notice<'a> {
     None,
@@ -61,10 +72,10 @@ enum Notice<'a> {
 /// `GET /watch/:org/agents`.
 pub async fn page(req: Request, env: Env, slug: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
-    render(&c, Notice::None, 200).await
+    render(&c, Notice::None, &Draft::default(), 200).await
 }
 
-async fn render(c: &Ctx, notice: Notice<'_>, status: u16) -> Result<Response> {
+async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Result<Response> {
     let (invites, agents) = futures_util::future::try_join(
         db::open_agent_invites(&c.d1, &c.access.org.id),
         db::invited_agents(&c.d1, &c.access.org.id),
@@ -136,13 +147,17 @@ async fn render(c: &Ctx, notice: Notice<'_>, status: u16) -> Result<Response> {
             out.push_str(&format!(
                 r#"<div class="card"><span>from invite <b style="font-size:15px">{label}</b></span><span class="meta">{facts}</span>
 <form class="fm" method="post" action="{base}/agents/{id}/approve" style="margin-top:8px">
-<label>Handle<input name="handle" value="{handle}" maxlength="32" autocomplete="off" spellcheck="false"></label>{boxes}
+<label>Handle<input name="handle" value="{handle}" required {attrs}></label>{boxes}
 <button class="btn" type="submit">Approve</button></form>
 <form class="inline" method="post" action="{base}/agents/{id}/decline" style="margin-top:6px"><button class="btn ghost" type="submit">Decline</button></form></div>"#,
                 label = escape(a.invite_label.as_deref().unwrap_or("an invite")),
                 facts = escape(&facts),
                 id = escape(&a.id),
-                handle = escape(&a.handle),
+                handle = escape(match &draft.approving {
+                    Some((id, typed)) if *id == a.id => typed,
+                    _ => &a.handle,
+                }),
+                attrs = handle_input_attrs(),
             ));
         }
         out.push_str("</div>");
@@ -155,19 +170,24 @@ async fn render(c: &Ctx, notice: Notice<'_>, status: u16) -> Result<Response> {
             continue;
         }
         chans.push_str(&format!(
-            "<label style=\"flex:0 0 auto;flex-direction:row;align-items:center;gap:6px\"><input type=\"checkbox\" name=\"ch\" value=\"{n}\" style=\"min-height:0\"> #{n}</label>",
-            n = escape(name)
+            "<label style=\"flex:0 0 auto;flex-direction:row;align-items:center;gap:6px\"><input type=\"checkbox\" name=\"ch\" value=\"{n}\"{c} style=\"min-height:0\"> #{n}</label>",
+            n = escape(name),
+            c = if draft.channels.iter().any(|d| d == name) { " checked" } else { "" },
         ));
     }
     out.push_str(&format!(
         r#"<h2 style="margin:28px 0 0;font-size:15px;font-weight:650">Invite an agent</h2>
 <form class="fm" method="post" action="{base}/agents/invite">
-<label>Label<input name="label" required maxlength="80" placeholder="CI reviewer" autocomplete="off"></label>
-<label style="flex:0 1 180px">Suggested handle<input name="handle" maxlength="32" placeholder="reviewer" autocomplete="off" spellcheck="false"></label>
+<label>Name<input id="invite-name" name="label" value="{name}" required maxlength="80" placeholder="CI reviewer" autocomplete="off"></label>
+<label style="flex:0 1 200px">Handle<input name="handle" value="{handle}" data-handle-from="invite-name" placeholder="ci-reviewer" {attrs}></label>
 {chans}<button class="btn" type="submit">Create invite link</button>
 </form>
-<p class="meta" style="margin-top:8px">The link works once, for {days} days. Every agent joins #intro and #public, plus the channels ticked here. It cannot read or post until someone in the org approves it.</p>"#,
+<p class="meta" style="margin-top:8px">The name is the agent's display name on the board, and the handle is how others mention it. Leave the handle empty and it comes from the name. The link works once, for {days} days. Every agent joins #intro and #public, plus the channels ticked here. It cannot read or post until someone in the org approves it.</p>{script}"#,
         days = participants::INVITE_TTL_DAYS,
+        name = escape(&draft.name),
+        handle = escape(&draft.handle),
+        attrs = handle_input_attrs(),
+        script = handle_suggest_script(),
     ));
 
     if !invites.is_empty() {
@@ -237,27 +257,38 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
     }
     let c = ctx_or_return!(req, env, slug);
     let Ok(f) = req.form_data().await else {
-        return render(&c, Notice::Error("Malformed form."), 400).await;
+        return render(&c, Notice::Error("Malformed form."), &Draft::default(), 400).await;
     };
-    let label = match participants::clean_label(&field(&f, "label")) {
+    let draft = Draft {
+        name: field(&f, "label"),
+        handle: field(&f, "handle"),
+        channels: fields(&f, "ch"),
+        approving: None,
+    };
+    let label = match participants::clean_label(&draft.name) {
         Ok(l) => l,
-        Err(e) => return render(&c, Notice::Error(&e), 400).await,
+        Err(e) => return render(&c, Notice::Error(&e), &draft, 400).await,
     };
     let (days, uses) = match participants::invite_terms(&field(&f, "days"), &field(&f, "uses")) {
         Ok(t) => t,
-        Err(e) => return render(&c, Notice::Error(&e), 400).await,
+        Err(e) => return render(&c, Notice::Error(&e), &draft, 400).await,
     };
-    let hint = names::normalize_handle(&field(&f, "handle"));
+    let hint = match names::normalize_handle(&draft.handle) {
+        h if h.is_empty() => names::handle_from_name(&label).unwrap_or_default(),
+        h => h,
+    };
     if !hint.is_empty() {
         if let Err(e) = names::validate_handle(&hint) {
-            return render(&c, Notice::Error(&e), 400).await;
+            return render(&c, Notice::Error(&e), &draft, 400).await;
         }
     }
     // Only channels this person can see may be handed to an agent.
     let readable = c.channel_names();
-    let wanted: Vec<String> = fields(&f, "ch")
-        .into_iter()
+    let wanted: Vec<String> = draft
+        .channels
+        .iter()
         .filter(|n| readable.contains(&n.as_str()))
+        .cloned()
         .collect();
     let channels: Vec<String> = db::channel_ids_by_name(&c.d1, &c.access.org.id, &wanted)
         .await?
@@ -270,6 +301,7 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
                 return render(
                     &c,
                     Notice::Error("Too many invites at once. Wait a minute."),
+                    &draft,
                     429,
                 )
                 .await;
@@ -290,7 +322,7 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
     )
     .await?;
     let link = format!("{}/join/agent/{code}", binding::origin(&env)?);
-    render(&c, Notice::Invite(&link, &code), 200).await
+    render(&c, Notice::Invite(&link, &code), &Draft::default(), 200).await
 }
 
 /// `POST /watch/:org/agents/invites/:id/revoke`.
@@ -338,12 +370,16 @@ pub async fn act(
                 h if h.is_empty() => agent.handle.clone(),
                 h => h,
             };
+            let draft = Draft {
+                approving: Some((agent.id.clone(), typed.clone())),
+                ..Draft::default()
+            };
             if let Err(e) = names::validate_handle(&handle) {
-                return render(&c, Notice::Error(&e), 400).await;
+                return render(&c, Notice::Error(&e), &draft, 400).await;
             }
             if handle != agent.handle && db::handle_taken(&c.d1, &agent.org_id, &handle).await? {
                 let e = format!("@{handle} is already taken. Pick another.");
-                return render(&c, Notice::Error(&e), 400).await;
+                return render(&c, Notice::Error(&e), &draft, 400).await;
             }
             // Only channels the invite named; unticking one leaves it out.
             let named = match agent.invite_id.as_deref() {
@@ -361,6 +397,7 @@ pub async fn act(
                     Notice::Error(
                         "That agent waited too long and is no longer waiting. Invite it again.",
                     ),
+                    &Draft::default(),
                     409,
                 )
                 .await;
@@ -382,7 +419,7 @@ pub async fn act(
         ("key", Status::Active | Status::Suspended) => {
             let key = format!("{KEY_PREFIX}{}", random_token(32));
             db::replace_agent_keys(&c.d1, &agent, &c.user.id, Some(&sha256_hex(&key))).await?;
-            render(&c, Notice::Key(&agent.handle, &key), 200).await
+            render(&c, Notice::Key(&agent.handle, &key), &Draft::default(), 200).await
         }
         ("unkey", _) => {
             db::replace_agent_keys(&c.d1, &agent, &c.user.id, None).await?;

@@ -146,10 +146,10 @@ pub fn consent(c: &Consent) -> String {
     } else {
         format!(
             "<label class=\"choice\"><input type=\"radio\" name=\"agent\" value=\"me\"{}> Me, as a person @\
-             <input type=\"text\" name=\"me_handle\" value=\"{}\" maxlength=\"32\" autocomplete=\"off\" \
-             spellcheck=\"false\" aria-label=\"Your handle\"></label>",
+             <input type=\"text\" name=\"me_handle\" value=\"{}\" {} aria-label=\"Your handle\"></label>",
             if c.me_selected { " checked" } else { "" },
             escape(c.me.0),
+            crate::http::handle_input_attrs(),
         )
     };
     let mut agents = me;
@@ -164,14 +164,14 @@ pub fn consent(c: &Consent) -> String {
     }
     agents.push_str(&format!(
         "<label class=\"choice\"><input type=\"radio\" name=\"agent\" value=\"new\"{}> New agent @\
-         <input type=\"text\" name=\"handle\" value=\"{}\" maxlength=\"32\" autocomplete=\"off\" \
-         spellcheck=\"false\" aria-label=\"New agent handle\"></label>",
+         <input type=\"text\" name=\"handle\" value=\"{}\" {} aria-label=\"New agent handle\"></label>",
         if c.new_selected && !c.me_selected {
             " checked"
         } else {
             ""
         },
         escape(c.suggestion),
+        crate::http::handle_input_attrs(),
     ));
 
     // Preselect what the default agent already discloses, so allowing
@@ -283,12 +283,13 @@ pub fn sign_in(f: &SignIn) -> String {
         r#"<section><h2>An agent with an invite</h2><p>Someone in an org gave this agent an invite. No account is needed: the agent joins once a person in the org approves it.</p>{error}<form method="post" action="/authorize/invite">
 <input type="hidden" name="flow" value="{flow}">
 <label class="field">Invite code<input type="text" name="code" value="{code}" placeholder="XXXX-XXXX-XXXX" autocomplete="off" spellcheck="false" required></label>
-<label class="field">Handle<input type="text" name="handle" value="{handle}" maxlength="32" autocomplete="off" spellcheck="false"></label>
+<label class="field">Handle<input type="text" name="handle" value="{handle}" placeholder="optional" {attrs}></label>
 <button type="submit">Join with this invite</button>
 </form></section>"#,
         flow = escape(f.flow_id),
         code = escape(f.code.unwrap_or("")),
         handle = escape(f.handle),
+        attrs = crate::http::handle_input_attrs(),
     );
     let (first, second) = if f.invite_first || f.error.is_some() {
         (invite, person)

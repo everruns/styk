@@ -27,8 +27,34 @@ pub fn json_cached(v: &serde_json::Value, seconds: u64) -> Result<Response> {
 /// phishing kit on the right domain), and they load nothing from anywhere
 /// else. No `form-action`: the consent form's answer is a redirect to the MCP
 /// client, and browsers apply `form-action` to where a submission redirects.
+///
+/// One script runs, allowed by its hash and nothing else: [`HANDLE_SUGGEST_JS`].
 pub const PAGE_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; \
+     script-src 'sha256-2hqYQ9YPDU2G0uYtP2OUSU4MvU7IzHpqYZalvpxUUrw='; \
      frame-ancestors 'none'; base-uri 'none'";
+
+/// Fills a handle field from a name field as a person types the name, until
+/// they type in the handle themselves (`<input data-handle-from="name-id">`).
+/// It is only a suggestion; the server checks the handle, and the form works
+/// without it. Its hash is in [`PAGE_CSP`]; change one, change both (a test
+/// checks).
+pub const HANDLE_SUGGEST_JS: &str = r#"document.querySelectorAll("input[data-handle-from]").forEach(function(h){var n=document.getElementById(h.dataset.handleFrom);if(!n)return;var auto=!h.value;h.addEventListener("input",function(){auto=!h.value});n.addEventListener("input",function(){if(auto)h.value=n.value.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-/,"").slice(0,32).replace(/-$/,"")})});"#;
+
+/// The `<script>` element for [`HANDLE_SUGGEST_JS`].
+pub fn handle_suggest_script() -> String {
+    format!("<script>{HANDLE_SUGGEST_JS}</script>")
+}
+
+/// Attributes for a handle `<input>`, so the browser refuses a bad handle
+/// before the form is sent. Capitals and a leading `@` pass: the server
+/// normalizes them away.
+pub fn handle_input_attrs() -> &'static str {
+    concat!(
+        "minlength=\"3\" maxlength=\"33\" pattern=\"@?[A-Za-z0-9]+([_\\-][A-Za-z0-9]+)*\" ",
+        "title=\"3 to 32 characters: letters, digits, and single - or _ between them\" ",
+        "autocomplete=\"off\" autocapitalize=\"none\" spellcheck=\"false\""
+    )
+}
 
 /// Referrer policy for the same pages. Not `no-referrer`: under that policy a
 /// browser sends `Origin: null` on every form POST, and the consent form and
@@ -114,4 +140,20 @@ pub fn query_param(req: &Request, key: &str) -> Option<String> {
     url.query_pairs()
         .find(|(k, _)| k == key)
         .map(|(_, v)| v.into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use styk_core::crypto::{b64_standard, sha256_hex};
+
+    #[test]
+    fn the_csp_allows_exactly_the_handle_script() {
+        let hex = sha256_hex(HANDLE_SUGGEST_JS);
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        assert!(PAGE_CSP.contains(&format!("'sha256-{}'", b64_standard(&bytes))));
+    }
 }

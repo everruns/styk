@@ -240,6 +240,18 @@ async fn people_page(
     error: Option<&str>,
     status: u16,
 ) -> Result<Response> {
+    people_page_with(c, me, link, error, ("", "member"), status).await
+}
+
+/// The People page with the invite form refilled with what was typed.
+async fn people_page_with(
+    c: &Ctx,
+    me: Role,
+    link: Option<(&str, &str)>,
+    error: Option<&str>,
+    draft: (&str, &str),
+    status: u16,
+) -> Result<Response> {
     let (members, invites) = futures_util::future::try_join(
         db::org_members(&c.d1, &c.access.org.id),
         db::pending_invites(&c.d1, &c.access.org.id),
@@ -287,6 +299,7 @@ async fn people_page(
         owner: me == Role::Owner,
         link,
         error,
+        draft,
     };
     html_status(&pp::people(&c.frame(Nav::People, None), &view), status)
 }
@@ -300,19 +313,22 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
     let Some(f) = form(&mut req).await else {
         return people_page(&c, me, None, Some("Malformed form."), 400).await;
     };
-    let email = match orgs::validate_email(&field(&f, "email")) {
+    let (typed_email, typed_role) = (field(&f, "email"), field(&f, "role"));
+    let draft = (typed_email.as_str(), typed_role.as_str());
+    let email = match orgs::validate_email(&typed_email) {
         Ok(e) => e,
-        Err(e) => return people_page(&c, me, None, Some(&e), 400).await,
+        Err(e) => return people_page_with(&c, me, None, Some(&e), draft, 400).await,
     };
-    let Some(role) = Role::parse(&field(&f, "role")).filter(|r| orgs::may_invite(me, *r)) else {
-        return people_page(&c, me, None, Some("Pick a role you may give."), 400).await;
+    let Some(role) = Role::parse(&typed_role).filter(|r| orgs::may_invite(me, *r)) else {
+        return people_page_with(&c, me, None, Some("Pick a role you may give."), draft, 400).await;
     };
     if !allowed(&env, &c.user.id).await {
-        return people_page(
+        return people_page_with(
             &c,
             me,
             None,
             Some("Too many invites at once. Wait a minute."),
+            draft,
             429,
         )
         .await;

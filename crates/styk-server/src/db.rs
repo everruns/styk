@@ -3769,9 +3769,9 @@ pub async fn redeem_agent_invite(
             db.prepare(
                 "INSERT INTO agents (id, org_id, owner_user_id, handle, disclosure, feed_seq,
                                      created_at, kind, origin, status, invite_id, via,
-                                     client_name, country, pending_expires_at)
+                                     client_name, country, pending_expires_at, display_name)
                  VALUES (?1, ?2, ?3, ?4, 'name', 0, ?5, 'agent', 'invited', 'pending', ?6, ?7,
-                         ?8, ?9, ?10)",
+                         ?8, ?9, ?10, ?11)",
             )
             .bind(&[
                 s(&id),
@@ -3784,6 +3784,14 @@ pub async fn redeem_agent_invite(
                 opt_str(r.client_name),
                 opt_str(r.country),
                 n(t + styk_core::participants::PENDING_TTL),
+                // The invite's name is the agent's display name until it
+                // sets its own.
+                opt_str(
+                    styk_core::profile::clean_display_name(Some(&inv.label))
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                ),
             ])?,
             audit_stmt(
                 db,

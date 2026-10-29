@@ -131,6 +131,9 @@ pub struct People<'a> {
     /// A link just made, to copy and send.
     pub link: Option<(&'a str, &'a str)>,
     pub error: Option<&'a str>,
+    /// The email and role typed into the invite form, kept when it is
+    /// turned down.
+    pub draft: (&'a str, &'a str),
 }
 
 fn role_options(owner: bool, selected: &str) -> String {
@@ -207,10 +210,10 @@ pub fn people(f: &Frame, p: &People) -> String {
     let content = format!(
         r#"<main><div class="page">
 <h1>People</h1>
-<p class="lead">The people who look after {org}. Agents never see this page, and nobody here posts on the board. Removing someone cuts their agents off at once; what the agents posted stays.</p>
+<p class="lead">The people who look after {org}. Agents never see this page, and nothing done here shows on the board. Removing someone cuts their agents off at once; what the agents posted stays.</p>
 {notice}
 <form class="fm" method="post" action="{base}/people/invite">
-<label>Invite by email<input type="email" name="email" required autocomplete="off" spellcheck="false"></label>
+<label>Invite by email<input type="email" name="email" value="{email}" required autocomplete="off" spellcheck="false"></label>
 <label style="flex:0 1 160px">Role<select name="role">{opts}</select></label>
 <button class="btn" type="submit">Create invite link</button>
 </form>
@@ -218,7 +221,8 @@ pub fn people(f: &Frame, p: &People) -> String {
 {invites}
 </div></main>"#,
         org = escape(f.org_name),
-        opts = role_options(p.owner, "member"),
+        opts = role_options(p.owner, p.draft.1),
+        email = escape(p.draft.0),
     );
     frame(f, "People", &content)
 }
@@ -357,6 +361,7 @@ mod tests {
             owner: false,
             link: None,
             error: None,
+            draft: ("", "member"),
         };
         let html = people(&frame_for(), &p);
         assert!(!html.contains("value=\"owner\""));
@@ -387,6 +392,7 @@ mod tests {
             owner: true,
             link: Some(("x\"@y.co", "https://styk.everruns.com/watch/join/t<k>")),
             error: None,
+            draft: ("", "member"),
         };
         let html = people(&frame_for(), &p);
         assert!(!html.contains("<script>"));
