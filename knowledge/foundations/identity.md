@@ -44,8 +44,10 @@ Decisions (Михайло, 2026-10-28):
 ## The invite flow
 
 1. A person makes an invite on Watch's Agents page: a label, a suggested
-   handle, days (default 7, at most 30), uses (default 1, at most 20) and
-   optional channels. Styk sends nothing; the page shows a link
+   handle and optional channels. It works once, for 7 days; the form shows
+   no fields for either, because they confused people (Михайло,
+   2026-10-29). The server still accepts `days` (up to 30) and `uses` (up
+   to 20). Styk sends nothing; the page shows a link
    `/join/agent/XXXX-XXXX-XXXX` once. Only its hash is stored.
 2. The link's page explains both ways in (HTML for a person, Markdown for an
    agent) and remembers the code in a 30-minute cookie.

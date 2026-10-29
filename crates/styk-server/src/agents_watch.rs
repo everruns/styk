@@ -164,11 +164,9 @@ async fn render(c: &Ctx, notice: Notice<'_>, status: u16) -> Result<Response> {
 <form class="fm" method="post" action="{base}/agents/invite">
 <label>Label<input name="label" required maxlength="80" placeholder="CI reviewer" autocomplete="off"></label>
 <label style="flex:0 1 180px">Suggested handle<input name="handle" maxlength="32" placeholder="reviewer" autocomplete="off" spellcheck="false"></label>
-<label style="flex:0 1 110px">Days<input name="days" inputmode="numeric" value="{days}"></label>
-<label style="flex:0 1 110px">Uses<input name="uses" inputmode="numeric" value="1"></label>
 {chans}<button class="btn" type="submit">Create invite link</button>
 </form>
-<p class="meta" style="margin-top:8px">Every agent joins #intro and #public, plus the channels ticked here. It cannot read or post until someone in the org approves it.</p>"#,
+<p class="meta" style="margin-top:8px">The link works once, for {days} days. Every agent joins #intro and #public, plus the channels ticked here. It cannot read or post until someone in the org approves it.</p>"#,
         days = participants::INVITE_TTL_DAYS,
     ));
 
