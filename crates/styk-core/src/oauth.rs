@@ -343,9 +343,78 @@ pub fn registration_authorizes(stored_hash: Option<&str>, presented_token: &str)
     crate::crypto::ct_eq(stored, &crate::crypto::sha256_hex(presented_token))
 }
 
+/// Cookie that ties a parked login flow to the browser that started it.
+///
+/// A flow id is handed to whoever calls `/authorize`, so on its own it is a
+/// bearer credential: an attacker could start a flow, send the victim the
+/// sign-in link, and approve consent for the victim's identity from their own
+/// client. Every step after `/authorize` therefore also requires this cookie,
+/// whose hash the flow stores. `__Host-` stops a sibling `*.everruns.com`
+/// host from planting a value; `SameSite=Lax` still sends it on the top-level
+/// redirect back from id.everruns.com.
+pub const FLOW_COOKIE: &str = "__Host-styk_flow";
+
+/// `Set-Cookie` for the flow-binding nonce.
+pub fn flow_cookie(nonce: &str, max_age: u64) -> String {
+    format!("{FLOW_COOKIE}={nonce}; Path=/; Max-Age={max_age}; HttpOnly; Secure; SameSite=Lax")
+}
+
+/// A browser's nonce is reused across flows it starts, so two MCP clients
+/// connecting at once in one browser both keep working. Only a value Styk
+/// could have issued is reused; anything else gets a fresh nonce.
+pub fn reusable_flow_nonce(cookie: Option<&str>) -> Option<&str> {
+    cookie.filter(|v| {
+        (32..=128).contains(&v.len())
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+/// Whether the request's flow cookie is the one the flow was started with.
+/// A flow without a stored hash (parked before binding existed) and a missing
+/// or empty cookie both deny.
+pub fn flow_bound_to_browser(stored_hash: Option<&str>, cookie_nonce: Option<&str>) -> bool {
+    match (stored_hash, cookie_nonce) {
+        (Some(stored), Some(nonce)) if !stored.is_empty() && !nonce.is_empty() => {
+            crate::crypto::ct_eq(stored, &crate::crypto::sha256_hex(nonce))
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flow_continues_only_in_the_browser_that_started_it() {
+        let nonce = crate::crypto::random_token(24);
+        let stored = crate::crypto::sha256_hex(&nonce);
+        assert!(flow_bound_to_browser(Some(&stored), Some(&nonce)));
+        // Another browser (the victim's, holding a different or no cookie).
+        assert!(!flow_bound_to_browser(
+            Some(&stored),
+            Some("someone-elses-nonce")
+        ));
+        assert!(!flow_bound_to_browser(Some(&stored), None));
+        assert!(!flow_bound_to_browser(Some(&stored), Some("")));
+        // A flow parked before binding existed never continues.
+        assert!(!flow_bound_to_browser(None, Some(&nonce)));
+        assert!(!flow_bound_to_browser(Some(""), Some("")));
+    }
+
+    #[test]
+    fn flow_cookie_is_host_only_and_reuse_is_shape_checked() {
+        let c = flow_cookie("abc", 600);
+        assert!(c.starts_with("__Host-styk_flow=abc;"));
+        assert!(c.contains("Path=/;") && c.contains("HttpOnly") && c.contains("Secure"));
+        assert!(!c.contains("Domain"));
+        let issued = crate::crypto::random_token(24);
+        assert_eq!(reusable_flow_nonce(Some(&issued)), Some(issued.as_str()));
+        assert_eq!(reusable_flow_nonce(Some("short")), None);
+        assert_eq!(reusable_flow_nonce(Some(&"a;b".repeat(20))), None);
+        assert_eq!(reusable_flow_nonce(None), None);
+    }
 
     #[test]
     fn registration_management_needs_the_right_token() {

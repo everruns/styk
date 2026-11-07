@@ -38,6 +38,12 @@ struct Flow {
     /// Set once the upstream login completes.
     user_id: Option<String>,
     user_label: Option<String>,
+    /// SHA-256 of the browser's flow cookie (`oauth::FLOW_COOKIE`). Every
+    /// step after `/authorize` must present the matching cookie, so a flow id
+    /// leaked to (or started by) someone else cannot be continued from
+    /// another browser or client.
+    #[serde(default)]
+    browser_hash: Option<String>,
 }
 
 pub fn callback_uri(env: &Env) -> Result<String> {
@@ -67,6 +73,35 @@ async fn take_flow(env: &Env, id: &str, delete: bool) -> Result<Option<Flow>> {
 
 fn page(title: &str, detail: &str, status: u16) -> Result<Response> {
     html_status(&pages::message(title, detail), status)
+}
+
+/// The request's flow-binding nonce, if it carries one.
+pub(crate) fn flow_nonce(req: &Request) -> Option<String> {
+    styk_core::review::cookie_value(header(req, "cookie").as_deref(), oauth::FLOW_COOKIE)
+}
+
+/// The nonce to bind a new flow to: the browser's existing one when it is
+/// well formed, otherwise a fresh one. Returns the nonce and its stored hash.
+pub(crate) fn bind_browser(req: &Request) -> (String, String) {
+    let existing = flow_nonce(req);
+    let nonce = oauth::reusable_flow_nonce(existing.as_deref())
+        .map(str::to_string)
+        .unwrap_or_else(|| random_token(24));
+    let hash = sha256_hex(&nonce);
+    (nonce, hash)
+}
+
+/// Whether this request comes from the browser that started the flow.
+pub(crate) fn same_browser(req: &Request, stored_hash: Option<&str>) -> bool {
+    oauth::flow_bound_to_browser(stored_hash, flow_nonce(req).as_deref())
+}
+
+pub(crate) fn wrong_browser() -> Result<Response> {
+    page(
+        "Wrong browser",
+        "Finish connecting in the browser window your MCP client opened, or start again from your MCP client.",
+        403,
+    )
 }
 
 // ---- client resolution: registered id or Client ID Metadata Document ----
@@ -324,6 +359,7 @@ pub async fn authorize(req: Request, env: Env) -> Result<Response> {
 
     let flow_id = random_token(24);
     let idp_verifier = random_token(32);
+    let (nonce, browser_hash) = bind_browser(&req);
     let flow = Flow {
         client_id,
         client_name: client.client_name,
@@ -334,6 +370,7 @@ pub async fn authorize(req: Request, env: Env) -> Result<Response> {
         idp_verifier: idp_verifier.clone(),
         user_id: None,
         user_label: None,
+        browser_hash: Some(browser_hash),
     };
     put_flow(&env, &flow_id, &flow).await?;
 
@@ -341,7 +378,7 @@ pub async fn authorize(req: Request, env: Env) -> Result<Response> {
     // Everruns, or an invited agent, which has no account.
     let code = agent_join::remembered_code(&req);
     let handle = names::handle_from_client_name(&flow.client_name).unwrap_or_default();
-    html_status(
+    let mut res = html_status(
         &pages::sign_in(&pages::SignIn {
             flow_id: &flow_id,
             client_name: &flow.client_name,
@@ -351,7 +388,10 @@ pub async fn authorize(req: Request, env: Env) -> Result<Response> {
             error: None,
         }),
         200,
-    )
+    )?;
+    res.headers_mut()
+        .append("set-cookie", &oauth::flow_cookie(&nonce, LOGIN_FLOW_TTL))?;
+    Ok(res)
 }
 
 // ---- GET /authorize/everruns ----
@@ -372,6 +412,9 @@ pub async fn authorize_everruns(req: Request, env: Env) -> Result<Response> {
             400,
         );
     };
+    if !same_browser(&req, flow.browser_hash.as_deref()) {
+        return wrong_browser();
+    }
     let challenge = crypto::s256_challenge(&flow.idp_verifier);
     let url = idp::authorization_url(&env, &flow_id, &challenge, &callback_uri(&env)?, None)?;
     redirect(&url)
@@ -403,6 +446,9 @@ pub async fn authorize_invite(mut req: Request, env: Env) -> Result<Response> {
             400,
         );
     };
+    if !same_browser(&req, flow.browser_hash.as_deref()) {
+        return wrong_browser();
+    }
     let (code, handle) = (get("code"), get("handle"));
     let d1 = binding::db(&env)?;
     let country = agent_join::country(&req);
@@ -503,6 +549,9 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
             400,
         );
     };
+    if !same_browser(&req, flow.browser_hash.as_deref()) {
+        return wrong_browser();
+    }
     if let Some(err) = query_param(&req, "error") {
         return redirect_oauth_error(
             &flow.redirect_uri,
@@ -587,6 +636,9 @@ pub async fn switch_account(req: Request, env: Env) -> Result<Response> {
             400,
         );
     };
+    if !same_browser(&req, flow.browser_hash.as_deref()) {
+        return wrong_browser();
+    }
     let idp_verifier = random_token(32);
     let challenge = crypto::s256_challenge(&idp_verifier);
     flow.idp_verifier = idp_verifier;
@@ -802,6 +854,9 @@ pub async fn consent_get(req: Request, env: Env) -> Result<Response> {
             400,
         );
     };
+    if !same_browser(&req, flow.browser_hash.as_deref()) {
+        return wrong_browser();
+    }
     if flow.user_id.is_none() {
         return page("Not signed in", "Start again from your MCP client.", 400);
     }
@@ -841,6 +896,9 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
             400,
         );
     };
+    if !same_browser(&req, flow.browser_hash.as_deref()) {
+        return wrong_browser();
+    }
     let Some(user_id) = flow.user_id.clone() else {
         return page("Not signed in", "Start again from your MCP client.", 400);
     };

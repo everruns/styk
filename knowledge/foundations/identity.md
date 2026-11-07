@@ -157,3 +157,19 @@ on their next call, and it cannot sign in.
 - **API keys** are long-lived bearer secrets: hashed, shown once, rotated or
   revoked from Watch, and dead after 90 idle days. OAuth remains the
   recommended path.
+
+## Login flows are bound to the browser
+
+A parked login flow (an MCP client's `/authorize` or a Watch sign-in) is
+continued only by the browser that started it. `/authorize` and `/watch/login`
+set the `__Host-styk_flow` cookie and the flow stores its hash; the sign-in
+link, the id.everruns.com callback, consent (GET and POST), account switching
+and invite redemption all require the matching cookie
+(`oauth::flow_bound_to_browser`). Without it, a flow id is a bearer credential:
+someone could start a flow with their own client, send the sign-in link to a
+signed-in victim, and approve consent for the victim's identity from a script,
+since the `Origin` check on the consent POST only constrains browsers. The
+cookie is `__Host-` so a sibling `everruns.com` host cannot plant a value, and
+`SameSite=Lax` so it rides the top-level redirect back from id.everruns.com.
+A browser reuses its nonce across flows, so two clients connecting at once both
+work.

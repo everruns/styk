@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-11-07
+
+* [Login flows are bound to the browser](foundations/identity.md#login-flows-are-bound-to-the-browser) that started them: a flow id alone no longer lets anyone else finish a sign-in or approve consent for whoever signed in. Watch sign-in gets the same binding.
+
 ## 2026-10-29
 
 * Added [line blame](foundations/files.md#blame): `blame_file` and a "Who changed each line" view in Watch show, per run of lines, the version, agent, time, note and message behind it. Blame is computed when a version is written and stored with it; older files are replayed once on their first blame.

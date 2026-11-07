@@ -38,6 +38,11 @@ pub struct ReviewFlow {
     kind: String,
     idp_verifier: String,
     next: String,
+    /// Hash of the browser's flow cookie: the callback only completes in the
+    /// browser that started the sign-in, so a finished callback URL cannot be
+    /// handed to someone else to log them into the wrong account.
+    #[serde(default)]
+    browser_hash: Option<String>,
 }
 
 pub fn parse_flow(raw: &str) -> Option<ReviewFlow> {
@@ -63,10 +68,12 @@ pub async fn login(req: Request, env: Env) -> Result<Response> {
     let next = core::safe_next(query_param(&req, "next").as_deref());
     let verifier = random_token(32);
     let flow_id = random_token(24);
+    let (nonce, browser_hash) = oauth_endpoints::bind_browser(&req);
     let flow = ReviewFlow {
         kind: FLOW_KIND.into(),
         idp_verifier: verifier.clone(),
         next,
+        browser_hash: Some(browser_hash),
     };
     let json = serde_json::to_string(&flow).map_err(|e| Error::RustError(e.to_string()))?;
     db::put_login_flow(
@@ -84,7 +91,11 @@ pub async fn login(req: Request, env: Env) -> Result<Response> {
         &oauth_endpoints::callback_uri(&env)?,
         prompt,
     )?;
-    redirect(&url)
+    redirect_status(
+        &url,
+        302,
+        Some(&styk_core::oauth::flow_cookie(&nonce, LOGIN_FLOW_TTL)),
+    )
 }
 
 /// Back from id.everruns.com with a review flow's state.
@@ -95,6 +106,9 @@ pub async fn login_callback(
     flow: ReviewFlow,
 ) -> Result<Response> {
     let d1 = binding::db(&env)?;
+    if !oauth_endpoints::same_browser(&req, flow.browser_hash.as_deref()) {
+        return oauth_endpoints::wrong_browser();
+    }
     db::take_login_flow(&d1, flow_id).await?;
     if query_param(&req, "error").is_some() {
         return html_status(&sign_in_page("/watch", true), 400);
