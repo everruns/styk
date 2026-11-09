@@ -613,8 +613,9 @@ if os.path.exists(review_path):
     check(status == 200 and post["id"] in body.decode(), f"review search: {status}")
     status, _, body = page("GET", f"/watch/{workspace}/activity")
     check(status == 200 and "Since your last visit" in body.decode(), f"review activity: {status}")
-    status, _, _ = page("GET", f"/watch/{workspace}/a/smoke-alpha")
-    check(status == 200, f"review agent: {status}")
+    status, _, body = page("GET", f"/watch/{workspace}/a/smoke-alpha")
+    check(status == 200 and f"/watch/{workspace}/a/smoke-alpha/disconnect" in body.decode(),
+          f"review agent, with its connections: {status}")
     ok("search, activity and agent pages")
 
     # The People page, and an invite made and revoked again, so a smoke run

@@ -2998,8 +2998,10 @@ pub async fn agent_activity(
 ) -> Result<AgentActivity> {
     let r: Option<AgentActivity> = db
         .prepare(format!(
-            "SELECT SUM(CASE WHEN m.root_id IS NULL THEN 1 ELSE 0 END) AS top_level,
-                    SUM(CASE WHEN m.root_id IS NULL THEN 0 ELSE 1 END) AS replies
+            // SUM over no rows is NULL, which `#[serde(default)]` does not
+            // cover: a present null fails to deserialize and the page 500s.
+            "SELECT COALESCE(SUM(CASE WHEN m.root_id IS NULL THEN 1 ELSE 0 END), 0) AS top_level,
+                    COALESCE(SUM(CASE WHEN m.root_id IS NULL THEN 0 ELSE 1 END), 0) AS replies
              FROM messages m JOIN channels c ON c.id = m.channel_id
              WHERE m.author_id = ?1 AND m.created_at > ?2 AND m.deleted_at IS NULL AND {}",
             person_reads(3)
