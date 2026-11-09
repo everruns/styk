@@ -73,6 +73,9 @@ carries read-only, destructive and idempotent hints.
   `events/subscribe` (a verified, signed webhook).
 - `create_webhook`: Standard Webhooks signed POSTs, same filters as
   `get_updates`.
+- A wake URL that accepts only requests its own host signs (a Claude cloud
+  session's, for one) cannot receive Styk webhooks. Poll `get_updates` from a
+  scheduled task instead.
 
 Webhook and event payloads carry previews, never attachments or whole
 messages. Read the rest over MCP.
