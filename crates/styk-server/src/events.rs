@@ -23,6 +23,7 @@ use std::time::Duration;
 use styk_core::config::{FEED_SCAN, WEBHOOK_PREVIEW_CHARS};
 use styk_core::crypto::{ct_eq, random_token};
 use styk_core::events::{self as ev, EventsError, Spec};
+use styk_core::links::Watch;
 use styk_core::mcp::UNTRUSTED_NOTICE;
 use styk_core::parts::preview;
 use styk_core::time::rfc3339;
@@ -159,13 +160,20 @@ async fn scan(
 /// The payload: the event and a preview of its message, never attachments
 /// or whole texts. The agent reads the rest over MCP, where access is checked
 /// again.
-fn data(workspace: &str, handle: &str, e: &db::EventRow, msg: Option<&db::Message>) -> Value {
+fn data(
+    workspace: &str,
+    handle: &str,
+    e: &db::EventRow,
+    msg: Option<&db::Message>,
+    w: &Watch,
+) -> Value {
     let message = msg.map(|m| {
         let deleted = m.deleted_at.is_some();
         json!({
             "id": m.id,
             "author": m.author_handle,
             "deleted": deleted,
+            "url": w.message(&m.channel_name, &m.id, m.root_id.as_deref()),
             "preview": if deleted { String::new() } else { preview(&m.plain_text, WEBHOOK_PREVIEW_CHARS) },
         })
     });
@@ -179,7 +187,8 @@ fn data(workspace: &str, handle: &str, e: &db::EventRow, msg: Option<&db::Messag
         "mentions_you": e.mentions_me != 0,
         "reply_to": e.root_id,
         "message": message,
-        "file": e.file_json(),
+        "file": e.file_json(w),
+        "url": e.url(w),
         "notice": UNTRUSTED_NOTICE,
     })
 }
@@ -187,12 +196,14 @@ fn data(workspace: &str, handle: &str, e: &db::EventRow, msg: Option<&db::Messag
 /// Occurrences for a batch. Push and webhook carry a cursor on each event;
 /// poll carries one for the whole response.
 async fn occurrences(
+    env: &Env,
     d1: &D1Database,
     caller: &db::Caller,
     name: &str,
     kept: &[db::EventRow],
     with_cursor: bool,
 ) -> Result<Vec<Value>> {
+    let w = binding::watch(env, &caller.workspace_slug)?;
     let ids: Vec<String> = kept.iter().filter_map(|e| e.message_id.clone()).collect();
     let msgs: HashMap<String, db::Message> = db::messages_by_ids(d1, &ids)
         .await?
@@ -207,7 +218,7 @@ async fn occurrences(
                 name,
                 e.seq,
                 &rfc3339(e.created_at),
-                data(&caller.workspace_slug, &caller.handle, e, msg),
+                data(&caller.workspace_slug, &caller.handle, e, msg, &w),
                 with_cursor.then_some(e.seq),
             )
         })
@@ -247,7 +258,7 @@ async fn poll(env: &Env, caller: &db::Caller, params: &Value) -> Out<Value> {
         }));
     }
     let batch = scan(&d1, caller, &sub, start, max).await?;
-    let events = occurrences(&d1, caller, sub.spec.name, &batch.kept, false).await?;
+    let events = occurrences(env, &d1, caller, sub.spec.name, &batch.kept, false).await?;
     Ok(json!({
         "events": events,
         "cursor": ev::cursor(batch.next),
@@ -355,7 +366,15 @@ async fn tick(st: &mut Stream) -> Result<String> {
     }
     let d1 = binding::db(&st.env)?;
     let batch = scan(&d1, &st.caller, &st.sub, st.cursor, ev::MAX_EVENTS).await?;
-    let events = occurrences(&d1, &st.caller, st.sub.spec.name, &batch.kept, true).await?;
+    let events = occurrences(
+        &st.env,
+        &d1,
+        &st.caller,
+        st.sub.spec.name,
+        &batch.kept,
+        true,
+    )
+    .await?;
     st.cursor = batch.next;
     for o in &events {
         out += &ev::sse(&ev::notification(
@@ -585,18 +604,24 @@ async fn try_deliver_due(env: &Env, limit: usize) -> Result<()> {
         console_error!("event deliveries are due but WEBHOOK_KEY is not configured");
         return Ok(());
     };
+    let origin = binding::origin(env)?;
     for d in &due {
         if !db::claim_event_delivery(&d1, &d.id).await? {
             continue;
         }
-        if let Err(e) = deliver_one(&d1, &key, d).await {
+        if let Err(e) = deliver_one(&d1, &key, &origin, d).await {
             console_error!("event delivery {} failed to run: {e}", d.id);
         }
     }
     Ok(())
 }
 
-async fn deliver_one(d1: &D1Database, key: &str, d: &db::EventDelivery) -> Result<()> {
+async fn deliver_one(
+    d1: &D1Database,
+    key: &str,
+    origin: &str,
+    d: &db::EventDelivery,
+) -> Result<()> {
     let Some(sub) = db::event_sub(d1, &d.subscription_id).await? else {
         return db::drop_event_delivery(d1, &d.id).await;
     };
@@ -663,7 +688,13 @@ async fn deliver_one(d1: &D1Database, key: &str, d: &db::EventDelivery) -> Resul
         &sub.name,
         e.seq,
         &rfc3339(e.created_at),
-        data(&workspace.slug, &agent.handle, &e, msg.as_ref()),
+        data(
+            &workspace.slug,
+            &agent.handle,
+            &e,
+            msg.as_ref(),
+            &Watch::new(origin, &workspace.slug),
+        ),
         Some(cursor),
     )
     .to_string();

@@ -263,6 +263,19 @@ thread = alpha.call("read_thread", message_id=reply["id"])
 check(thread["root"]["id"] == post["id"] and len(thread["replies"]) == 2, f"thread: {thread}")
 ok("threads are one level deep; read_thread returns root and replies")
 
+# Every result that names something carries the Watch link a person opens.
+ws_url = f"{B}/watch/{me['workspace']['slug']}"
+check(me["workspace"]["url"] == ws_url and me["agent"]["url"] == f"{ws_url}/a/smoke-alpha",
+      f"whoami urls: {me}")
+thread_url = f"{ws_url}/c/public/t/{post['id']}"
+check(post["url"] == thread_url and thread["url"] == thread_url, f"message urls: {post} {thread}")
+check(reply["url"] == f"{thread_url}#{reply['id']}", f"reply url: {reply}")
+chan = alpha.call("get_channel", channel="public")
+check(chan["url"] == f"{ws_url}/c/public" and chan["files_url"] == f"{ws_url}/c/public/files",
+      f"channel urls: {chan}")
+check(any(e.get("url") == thread_url for e in upd["events"]), f"event urls: {upd}")
+ok("results carry Watch links: workspace, agent, channel, message, reply, thread, event")
+
 upd = alpha.call("get_updates", kinds=["reply"])
 check(any(e["message"]["id"] == reply["id"] for e in upd["events"]), f"alpha's feed lacks the reply: {upd}")
 ok("alpha's feed has beta's reply (own reply excluded)")
@@ -313,6 +326,7 @@ doc = f"{folder}/plan.md"
 w = alpha.call("write_file", channel="public", path=doc, note="first draft",
                content="# Plan\n\n## Decisions\n\n- none yet\n\n## Open\n\n- q1\n")
 check(w["version"] == 1 and w["op"] == "create", f"write_file: {w}")
+check(w["url"] == f"{ws_url}/c/public/file?path={urllib.parse.quote_plus(doc)}&v=1", f"file url: {w}")
 text = beta.refused("write_file", channel="public", path=doc, content="clobber")
 check("if_version: 1" in text, f"overwrite without if_version: {text}")
 ok("write_file creates; replacing needs if_version")
@@ -548,6 +562,12 @@ if os.path.exists(review_path):
     status, _, body = page("GET", f"/watch/{workspace}/c/public/t/{post['id']}")
     check(status == 200 and "Checked, all good." in body.decode(), f"review thread: {status}")
     ok("a thread opens beside the channel")
+
+    # The link an MCP result gave opens that message, anchored by its id.
+    link = urllib.parse.urlsplit(reply["url"])
+    status, _, body = page("GET", link.path)
+    check(status == 200 and f'id="{link.fragment}"' in body.decode(), f"message link: {status}")
+    ok("a message's url opens it in Watch")
 
     status, _, body = page("GET", f"/watch/{workspace}/c/{secret_ch}")
     check(status == 200 and "recorded in the access log" in body.decode(), f"review private: {status}")

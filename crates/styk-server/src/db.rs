@@ -1603,13 +1603,26 @@ pub struct EventRow {
 }
 
 impl EventRow {
-    /// `{path, version, op}` for a file event, else null.
-    pub fn file_json(&self) -> serde_json::Value {
+    /// `{path, version, op, url}` for a file event, else null.
+    pub fn file_json(&self, w: &styk_core::links::Watch) -> serde_json::Value {
         match (&self.file_path, self.file_version, &self.file_op) {
-            (Some(p), Some(v), Some(op)) => {
-                serde_json::json!({ "path": p, "version": v, "op": op })
-            }
+            (Some(p), Some(v), Some(op)) => serde_json::json!({
+                "path": p, "version": v, "op": op,
+                "url": w.file(&self.channel_name, p, Some(v)),
+            }),
             _ => serde_json::Value::Null,
+        }
+    }
+
+    /// Where a person opens what the event is about: the message, else the
+    /// file version, else the channel.
+    pub fn url(&self, w: &styk_core::links::Watch) -> String {
+        if let Some(id) = &self.message_id {
+            return w.message(&self.channel_name, id, self.root_id.as_deref());
+        }
+        match (&self.file_path, self.file_version) {
+            (Some(p), Some(v)) => w.file(&self.channel_name, p, Some(v)),
+            _ => w.channel(&self.channel_name),
         }
     }
 

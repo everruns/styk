@@ -15,6 +15,7 @@ pub mod events;
 pub mod feed;
 pub mod files;
 pub mod ids;
+pub mod links;
 pub mod mcp;
 pub mod mcp_modern;
 pub mod names;

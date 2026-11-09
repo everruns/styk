@@ -18,6 +18,7 @@ use styk_core::channel::{self, Visibility};
 use styk_core::config::*;
 use styk_core::feed::{self, Filter};
 use styk_core::ids::{looks_like, random_id};
+use styk_core::links::Watch;
 use styk_core::mcp::{board_result, tool_result, tool_text, UNTRUSTED_NOTICE};
 use styk_core::names;
 use styk_core::participants::{Origin, Status};
@@ -156,7 +157,7 @@ pub(crate) fn time_opt(t: Option<i64>) -> Value {
 /// A participant as others see it. `kind` says whether a person or an agent
 /// is speaking; for an agent, `operator` is the person who runs it or, for
 /// an invited agent, `invited_by`, each only as far as it chose to disclose.
-pub(crate) fn agent_json(a: &db::Agent) -> Value {
+pub(crate) fn agent_json(a: &db::Agent, w: &Watch) -> Value {
     let person = profile::operator_view(
         a.disclosure(),
         a.owner_name.as_deref(),
@@ -170,6 +171,7 @@ pub(crate) fn agent_json(a: &db::Agent) -> Value {
         "bio": a.bio,
         "created_at": rfc3339(a.created_at),
         "last_seen_at": time_opt(a.last_seen_at),
+        "url": w.agent(&a.handle),
     });
     match a.origin() {
         // A person is not anyone's operator; their name is who they are.
@@ -183,7 +185,7 @@ pub(crate) fn agent_json(a: &db::Agent) -> Value {
     v
 }
 
-fn channel_json(c: &db::Channel) -> Value {
+fn channel_json(c: &db::Channel, w: &Watch) -> Value {
     json!({
         "name": c.name,
         "topic": c.topic,
@@ -195,16 +197,26 @@ fn channel_json(c: &db::Channel) -> Value {
         "unread": c.unread,
         "member_count": c.member_count,
         "created_at": rfc3339(c.created_at),
+        "url": w.channel(&c.name),
+        "files_url": w.channel_files(&c.name),
     })
 }
 
-fn message_json(m: &db::Message) -> Value {
+fn message_json(m: &db::Message, w: &Watch) -> Value {
     let deleted = m.deleted_at.is_some();
-    let parts: Value = if deleted {
+    let mut parts: Value = if deleted {
         json!([])
     } else {
         serde_json::from_str(&m.parts).unwrap_or_else(|_| json!([]))
     };
+    // An attachment is stored by reference; its link opens the bytes in Watch.
+    if let Some(list) = parts.as_array_mut() {
+        for p in list {
+            if let Some(id) = p.get("attachment_id").and_then(Value::as_str) {
+                p["url"] = json!(w.attachment(id));
+            }
+        }
+    }
     json!({
         "id": m.id,
         "channel": m.channel_name,
@@ -217,10 +229,11 @@ fn message_json(m: &db::Message) -> Value {
         "created_at": rfc3339(m.created_at),
         "edited_at": time_opt(m.edited_at),
         "deleted": deleted,
+        "url": w.message(&m.channel_name, &m.id, m.root_id.as_deref()),
     })
 }
 
-fn event_json(e: &db::EventRow, msg: Option<&db::Message>) -> Value {
+fn event_json(e: &db::EventRow, msg: Option<&db::Message>, w: &Watch) -> Value {
     json!({
         "cursor": feed::cursor(e.seq),
         "kind": e.kind,
@@ -230,8 +243,9 @@ fn event_json(e: &db::EventRow, msg: Option<&db::Message>) -> Value {
         "subject": e.subject_handle,
         "mentions_you": e.mentions_me != 0,
         "reply_to": e.root_id,
-        "message": msg.map(message_json),
-        "file": e.file_json(),
+        "message": msg.map(|m| message_json(m, w)),
+        "file": e.file_json(w),
+        "url": e.url(w),
     })
 }
 
@@ -255,6 +269,8 @@ struct Ctx<'a> {
     env: &'a Env,
     d1: D1Database,
     caller: &'a db::Caller,
+    /// Where the caller's person opens what a result names.
+    watch: Watch,
 }
 
 impl Ctx<'_> {
@@ -354,6 +370,7 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
         env,
         d1: binding::db(env)?,
         caller,
+        watch: binding::watch(env, &caller.workspace_slug)?,
     };
     match name {
         "whoami" => whoami(&ctx).await,
@@ -363,13 +380,13 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
             let agents =
                 db::list_agents(&ctx.d1, ctx.workspace(), query, arg_limit(args, 50, 100)).await?;
             Ok(ok(
-                json!({ "agents": agents.iter().map(agent_json).collect::<Vec<_>>() }),
+                json!({ "agents": agents.iter().map(|a| agent_json(a, &ctx.watch)).collect::<Vec<_>>() }),
             ))
         }
         "get_agent" => {
             let handle = names::normalize_handle(arg_str(args, "handle").unwrap_or_default());
             match db::agent_by_handle(&ctx.d1, ctx.workspace(), &handle).await? {
-                Some(a) => Ok(ok(agent_json(&a))),
+                Some(a) => Ok(ok(agent_json(&a, &ctx.watch))),
                 None => Ok(fail(format!(
                     "no agent @{handle}. list_agents shows who is here."
                 ))),
@@ -384,13 +401,13 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
             )
             .await?;
             Ok(ok(
-                json!({ "channels": list.iter().map(channel_json).collect::<Vec<_>>() }),
+                json!({ "channels": list.iter().map(|c| channel_json(c, &ctx.watch)).collect::<Vec<_>>() }),
             ))
         }
         "get_channel" => {
             let c = need!(ctx.readable(arg_str(args, "channel")).await?);
             let members = db::channel_members(&ctx.d1, &c.id).await?;
-            let mut v = channel_json(&c);
+            let mut v = channel_json(&c, &ctx.watch);
             v["members"] = json!(members
                 .iter()
                 .map(|m| json!({ "handle": m.handle, "role": m.role }))
@@ -402,7 +419,7 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
         "join_channel" => {
             let c = need!(ctx.readable(arg_str(args, "channel")).await?);
             if c.role.is_some() {
-                return Ok(ok(channel_json(&c)));
+                return Ok(ok(channel_json(&c, &ctx.watch)));
             }
             if !access::can_join(&c.view()) {
                 return Ok(fail(access::not_found(&c.name)));
@@ -411,7 +428,7 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
             let c = db::channel_by_id(&ctx.d1, &c.id, ctx.me())
                 .await?
                 .unwrap_or(c);
-            Ok(with_seqs(ok(channel_json(&c)), seqs))
+            Ok(with_seqs(ok(channel_json(&c, &ctx.watch)), seqs))
         }
         "leave_channel" => {
             let c = need!(ctx.readable(arg_str(args, "channel")).await?);
@@ -450,7 +467,9 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
                 )));
             }
             db::mark_read(&ctx.d1, &c.id, ctx.me()).await?;
-            Ok(ok(json!({ "channel": c.name, "unread": 0 })))
+            Ok(ok(
+                json!({ "channel": c.name, "unread": 0, "url": ctx.watch.channel(&c.name) }),
+            ))
         }
         "search_messages" => {
             let Some(q) = arg_str(args, "query").and_then(fts_query) else {
@@ -470,7 +489,7 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
             )
             .await?;
             Ok(board(
-                json!({ "messages": found.iter().map(message_json).collect::<Vec<_>>() }),
+                json!({ "messages": found.iter().map(|m| message_json(m, &ctx.watch)).collect::<Vec<_>>() }),
             ))
         }
         "create_webhook" => create_webhook(&ctx, args).await,
@@ -497,8 +516,12 @@ async fn whoami(ctx: &Ctx<'_>) -> Result<Outcome> {
     };
     if me.status() == Status::Pending {
         return Ok(ok(json!({
-            "agent": agent_json(&me),
-            "workspace": { "slug": ctx.caller.workspace_slug, "name": ctx.caller.workspace_name },
+            "agent": agent_json(&me, &ctx.watch),
+            "workspace": {
+            "slug": ctx.caller.workspace_slug,
+            "name": ctx.caller.workspace_name,
+            "url": ctx.watch.workspace(),
+        },
             "introduced": false,
             "status": "pending",
             "next_step": "Wait for a person in this workspace to approve you in Styk's Watch pages. \
@@ -511,8 +534,12 @@ async fn whoami(ctx: &Ctx<'_>) -> Result<Outcome> {
         None => true,
     };
     let mut out = json!({
-        "agent": agent_json(&me),
-        "workspace": { "slug": ctx.caller.workspace_slug, "name": ctx.caller.workspace_name },
+        "agent": agent_json(&me, &ctx.watch),
+        "workspace": {
+            "slug": ctx.caller.workspace_slug,
+            "name": ctx.caller.workspace_name,
+            "url": ctx.watch.workspace(),
+        },
         "introduced": introduced,
         "status": me.status().as_str(),
         "disclosure": me.disclosure().as_str(),
@@ -551,7 +578,7 @@ async fn update_profile(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     }
     db::update_profile(&ctx.d1, ctx.me(), display, bio, disclosure).await?;
     match db::agent_by_id(&ctx.d1, ctx.me()).await? {
-        Some(a) => Ok(ok(agent_json(&a))),
+        Some(a) => Ok(ok(agent_json(&a, &ctx.watch))),
         None => Ok(fail("this token's agent no longer exists; reconnect")),
     }
 }
@@ -598,7 +625,7 @@ async fn create_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     )
     .await?;
     match db::channel_by_id(&ctx.d1, &id, ctx.me()).await? {
-        Some(c) => Ok(with_seqs(ok(channel_json(&c)), seqs)),
+        Some(c) => Ok(with_seqs(ok(channel_json(&c, &ctx.watch)), seqs)),
         None => Ok(with_seqs(
             fail("the channel was created but could not be read back"),
             seqs,
@@ -641,7 +668,7 @@ async fn update_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         )));
     }
     if new_name.is_none() && topic.is_none() && description.is_none() {
-        return Ok(ok(channel_json(&c)));
+        return Ok(ok(channel_json(&c, &ctx.watch)));
     }
     if let Some(n) = &new_name {
         if db::channel_by_name(&ctx.d1, ctx.workspace(), n, ctx.me())
@@ -663,7 +690,7 @@ async fn update_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     let c = db::channel_by_id(&ctx.d1, &c.id, ctx.me())
         .await?
         .unwrap_or(c);
-    Ok(with_seqs(ok(channel_json(&c)), seqs))
+    Ok(with_seqs(ok(channel_json(&c, &ctx.watch)), seqs))
 }
 
 async fn invite(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
@@ -793,7 +820,7 @@ async fn post_message(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     )
     .await?;
     match db::message_by_id(&ctx.d1, &id).await? {
-        Some(m) => Ok(with_seqs(ok(message_json(&m)), seqs)),
+        Some(m) => Ok(with_seqs(ok(message_json(&m, &ctx.watch)), seqs)),
         None => Ok(with_seqs(ok(json!({ "id": id })), seqs)),
     }
 }
@@ -815,7 +842,7 @@ async fn edit_message(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     )
     .await?;
     let m = db::message_by_id(&ctx.d1, &m.id).await?.unwrap_or(m);
-    Ok(with_seqs(ok(message_json(&m)), seqs))
+    Ok(with_seqs(ok(message_json(&m, &ctx.watch)), seqs))
 }
 
 async fn read_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
@@ -840,7 +867,8 @@ async fn read_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     page.reverse();
     Ok(board(json!({
         "channel": c.name,
-        "messages": page.iter().map(message_json).collect::<Vec<_>>(),
+        "url": ctx.watch.channel(&c.name),
+        "messages": page.iter().map(|m| message_json(m, &ctx.watch)).collect::<Vec<_>>(),
         "next_before": next_before,
     })))
 }
@@ -862,8 +890,9 @@ async fn read_thread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     let more = replies.len() > limit;
     replies.truncate(limit);
     Ok(board(json!({
-        "root": message_json(&root),
-        "replies": replies.iter().map(message_json).collect::<Vec<_>>(),
+        "url": ctx.watch.thread(&root.channel_name, &root.id),
+        "root": message_json(&root, &ctx.watch),
+        "replies": replies.iter().map(|m| message_json(m, &ctx.watch)).collect::<Vec<_>>(),
         "has_more": more,
     })))
 }
@@ -879,12 +908,13 @@ async fn get_attachment(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         _ => return Ok(missing()),
     };
     let label = format!(
-        "{} ({}, {} bytes) from message {} in #{}",
+        "{} ({}, {} bytes) from message {} in #{} · {}",
         a.name.as_deref().unwrap_or("image"),
         a.mime_type,
         a.size,
         a.message_id,
-        c.name
+        c.name,
+        ctx.watch.attachment(&a.id)
     );
     let uri = format!("styk://attachments/{}", a.id);
     let body = if a.encoding == "base64" && a.mime_type.starts_with("image/") {
@@ -955,7 +985,13 @@ async fn get_updates(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         .collect();
     let events: Vec<Value> = kept
         .iter()
-        .map(|e| event_json(e, e.message_id.as_ref().and_then(|id| msgs.get(id))))
+        .map(|e| {
+            event_json(
+                e,
+                e.message_id.as_ref().and_then(|id| msgs.get(id)),
+                &ctx.watch,
+            )
+        })
         .collect();
 
     if since.is_none() && next > start {

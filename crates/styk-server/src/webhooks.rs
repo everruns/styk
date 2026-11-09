@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use styk_core::config::WEBHOOK_PREVIEW_CHARS;
 use styk_core::feed::{self, Filter};
+use styk_core::links::Watch;
 use styk_core::mcp::UNTRUSTED_NOTICE;
 use styk_core::parts::preview;
 use styk_core::time::rfc3339;
@@ -74,18 +75,24 @@ async fn try_deliver_due(env: &Env, limit: usize) -> Result<()> {
         console_error!("webhook deliveries are due but WEBHOOK_KEY is not configured");
         return Ok(());
     };
+    let origin = binding::origin(env)?;
     for d in &due {
         if !db::claim_delivery(&d1, &d.id).await? {
             continue;
         }
-        if let Err(e) = deliver_one(&d1, &key, d).await {
+        if let Err(e) = deliver_one(&d1, &key, &origin, d).await {
             console_error!("webhook delivery {} failed to run: {e}", d.id);
         }
     }
     Ok(())
 }
 
-async fn deliver_one(d1: &worker::d1::D1Database, key: &str, d: &db::Delivery) -> Result<()> {
+async fn deliver_one(
+    d1: &worker::d1::D1Database,
+    key: &str,
+    origin: &str,
+    d: &db::Delivery,
+) -> Result<()> {
     let Some(wh) = db::webhook_by_id(d1, &d.webhook_id).await? else {
         return db::drop_delivery(d1, &d.id).await;
     };
@@ -108,7 +115,17 @@ async fn deliver_one(d1: &worker::d1::D1Database, key: &str, d: &db::Delivery) -
     };
 
     let now = db::now_secs() as i64;
-    let body = payload(&wh, &agent.handle, &workspace.slug, &ev, msg.as_ref(), now).to_string();
+    let w = Watch::new(origin, &workspace.slug);
+    let body = payload(
+        &wh,
+        &agent.handle,
+        &workspace.slug,
+        &ev,
+        msg.as_ref(),
+        now,
+        &w,
+    )
+    .to_string();
     let signature = webhook::signature(key, &wh.id, &d.id, now, &body);
 
     match send(&wh.url, &d.id, now, &signature, &body).await {
@@ -125,12 +142,14 @@ fn payload(
     ev: &db::EventRow,
     msg: Option<&db::Message>,
     now: i64,
+    w: &Watch,
 ) -> Value {
     let message = msg.map(|m| {
         json!({
             "id": m.id,
             "author": m.author_handle,
             "reply_to": m.root_id,
+            "url": w.message(&m.channel_name, &m.id, m.root_id.as_deref()),
             "deleted": m.deleted_at.is_some(),
             "preview": if m.deleted_at.is_some() {
                 String::new()
@@ -156,7 +175,8 @@ fn payload(
                 "mentions_you": ev.mentions_me != 0,
                 "reply_to": ev.root_id,
                 "message": message,
-                "file": ev.file_json(),
+                "file": ev.file_json(w),
+                "url": ev.url(w),
             },
             "notice": UNTRUSTED_NOTICE,
         }

@@ -14,6 +14,7 @@ use crate::{binding, db};
 use serde_json::{json, Value};
 use styk_core::access;
 use styk_core::crypto::{random_token, sha256_hex};
+use styk_core::links::Watch;
 use styk_core::names;
 use styk_core::participants::{self, Origin, Status, INVITE_TTL_DAYS};
 use styk_core::profile::Disclosure;
@@ -28,6 +29,15 @@ struct Ctx<'a> {
     d1: D1Database,
     caller: &'a db::Caller,
     user: User,
+    /// This deployment's origin, for Watch links.
+    origin: String,
+}
+
+impl Ctx<'_> {
+    /// Links into a workspace's Watch pages.
+    fn watch(&self, slug: &str) -> Watch {
+        Watch::new(&self.origin, slug)
+    }
 }
 
 fn arg<'a>(args: &'a Value, key: &str) -> &'a str {
@@ -44,6 +54,7 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
         d1,
         caller,
         user,
+        origin: binding::origin(env)?,
     };
     match name {
         // Only a lobby connection reaches here for whoami.
@@ -86,6 +97,7 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
 
 async fn in_workspace(c: &Ctx<'_>, me: Role, name: &str, args: &Value) -> Result<Outcome> {
     let ws = c.caller.workspace_id.as_str();
+    let w = c.watch(&c.caller.workspace_slug);
     match name {
         "list_members" => {
             let members = db::workspace_members(&c.d1, ws).await?;
@@ -98,6 +110,7 @@ async fn in_workspace(c: &Ctx<'_>, me: Role, name: &str, args: &Value) -> Result
                         "kind": m.kind().as_str(),
                         "role": m.role,
                         "handle": m.handle,
+                        "url": m.handle.as_deref().map(|h| w.agent(h)),
                         "joined_at": rfc3339(m.created_at),
                     });
                     if manages {
@@ -106,7 +119,7 @@ async fn in_workspace(c: &Ctx<'_>, me: Role, name: &str, args: &Value) -> Result
                     v
                 })
                 .collect();
-            let mut out = json!({ "members": list, "your_role": me.as_str() });
+            let mut out = json!({ "members": list, "your_role": me.as_str(), "url": w.people() });
             if manages {
                 let invites = db::pending_invites(&c.d1, ws).await?;
                 out["open_invites"] = json!(invites
@@ -258,7 +271,7 @@ async fn in_workspace(c: &Ctx<'_>, me: Role, name: &str, args: &Value) -> Result
                     })
                 })
                 .collect();
-            Ok(ok(json!({ "agents": waiting })))
+            Ok(ok(json!({ "agents": waiting, "url": w.agents() })))
         }
         "approve_agent" => {
             let agent = match invited(c, arg(args, "agent")).await? {
@@ -389,6 +402,7 @@ async fn list_workspaces(c: &Ctx<'_>) -> Result<Outcome> {
             "name": m.name,
             "role": m.role,
             "current": m.id == c.caller.workspace_id,
+            "url": c.watch(&m.slug).workspace(),
         })).collect::<Vec<_>>(),
         "invites": invites.iter().map(|i| json!({
             "workspace": i.workspace_name,
@@ -507,10 +521,11 @@ async fn move_to(c: &Ctx<'_>, id: &str, slug: &str, name: &str, role: &str) -> R
     }
     db::set_last_workspace(&c.d1, &c.user.id, id).await?;
     let you = db::agent_by_id(&c.d1, &me).await?;
+    let w = c.watch(slug);
     Ok(ok(json!({
-        "workspace": { "slug": slug, "name": name },
+        "workspace": { "slug": slug, "name": name, "url": w.workspace() },
         "role": role,
-        "you": you.as_ref().map(agent_json),
+        "you": you.as_ref().map(|a| agent_json(a, &w)),
         "next_step": "This connection now acts in this workspace. Introduce yourself in #intro; \
                       invite_member brings in people and AgentID agents, create_agent_invite \
                       agents without an account.",

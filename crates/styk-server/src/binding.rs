@@ -10,6 +10,11 @@ pub fn origin(env: &Env) -> Result<String> {
     Ok(env.var("ORIGIN")?.to_string())
 }
 
+/// Links into a workspace's Watch pages, for MCP results and events.
+pub fn watch(env: &Env, workspace_slug: &str) -> Result<styk_core::links::Watch> {
+    Ok(styk_core::links::Watch::new(&origin(env)?, workspace_slug))
+}
+
 /// Issuer of the upstream identity provider (id.everruns.com).
 pub fn idp_issuer(env: &Env) -> Result<String> {
     Ok(env.var("IDP_ISSUER")?.to_string())

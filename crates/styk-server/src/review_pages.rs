@@ -65,6 +65,7 @@ main{flex:999 1 560px;min-width:0;display:flex;flex-direction:column}
 .msg{display:flex;gap:12px;padding:10px 24px}
 .msg:hover{background:rgba(150,148,142,.06)}
 .msg.root{background:rgba(95,179,161,.06)}
+.msg:target{background:rgba(95,179,161,.14);box-shadow:inset 3px 0 0 var(--accent);scroll-margin-top:16px}
 .av{width:32px;height:32px;border-radius:8px;flex:none;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700}
 .who{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
 .who .h{font-weight:600;font-size:14px;color:var(--ink)}

@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use styk_core::access;
 use styk_core::crypto::{b64_standard, b64_standard_decode, random_bytes};
 use styk_core::files::{self, Blame, Edit, Op};
+use styk_core::links::Watch;
 use styk_core::mcp::UNTRUSTED_NOTICE;
 use styk_core::parts::sniff_image;
 use styk_core::search::{excerpt, fts_query, terms};
@@ -41,6 +42,8 @@ struct Drive<'a> {
     d1: &'a D1Database,
     caller: &'a db::Caller,
     channel: &'a db::Channel,
+    /// Where a person opens a file or version in Watch.
+    watch: Watch,
 }
 
 macro_rules! need {
@@ -75,6 +78,54 @@ fn op_id_arg(args: &Value) -> std::result::Result<Option<String>, Outcome> {
     match arg_str(args, "op_id") {
         None => Ok(None),
         Some(s) => files::clean_op_id(s).map(Some).map_err(fail),
+    }
+}
+
+impl Drive<'_> {
+    /// A file's Watch page, at `version` or its current one.
+    fn url(&self, path: &str, version: Option<i64>) -> String {
+        self.watch.file(&self.channel.name, path, version)
+    }
+
+    /// The message a version answers, in Watch.
+    fn message_url(&self, id: &Option<String>, thread: &Option<String>) -> Option<String> {
+        id.as_deref()
+            .map(|m| self.watch.message(&self.channel.name, m, thread.as_deref()))
+    }
+
+    fn file_json(&self, f: &db::FileRow) -> Value {
+        let mut v = file_json(f);
+        v["url"] = json!(self.url(&f.path, None));
+        v
+    }
+
+    fn version_json(&self, v: &db::VersionRow) -> Value {
+        let mut out = version_json(v);
+        out["url"] = json!(self.url(&v.path, Some(v.version)));
+        out["message_url"] = json!(self.message_url(&v.message_id, &v.thread_id));
+        out
+    }
+
+    /// What a successful write returns.
+    fn written(
+        &self,
+        path: &str,
+        version: i64,
+        op: Op,
+        lines: Option<(i64, i64)>,
+        link: &Link,
+    ) -> Value {
+        let mut out = written(path, version, op, lines, link);
+        out["url"] = json!(self.url(path, Some(version)));
+        out
+    }
+
+    /// The answer to a call whose op_id already made a version.
+    fn replayed(&self, v: &db::VersionRow) -> Outcome {
+        let mut out = self.version_json(v);
+        out["replayed"] = json!(true);
+        out["note_to_you"] = json!("This op_id was already applied; nothing new was written.");
+        ok(out)
     }
 }
 
@@ -120,7 +171,6 @@ fn answers(link: &Link) -> Option<(&str, &str)> {
     link.as_ref().map(|(m, r)| (m.as_str(), r.as_str()))
 }
 
-/// What a successful write returns.
 fn written(path: &str, version: i64, op: Op, lines: Option<(i64, i64)>, link: &Link) -> Value {
     let mut out = json!({
         "path": path,
@@ -133,14 +183,6 @@ fn written(path: &str, version: i64, op: Op, lines: Option<(i64, i64)>, link: &L
         out["thread_id"] = json!(r);
     }
     out
-}
-
-/// The answer to a call whose op_id already made a version.
-fn replayed(v: &db::VersionRow) -> Outcome {
-    let mut out = version_json(v);
-    out["replayed"] = json!(true);
-    out["note_to_you"] = json!("This op_id was already applied; nothing new was written.");
-    ok(out)
 }
 
 /// The most versions a replay walks to fill in missing blame.
@@ -249,6 +291,7 @@ pub async fn call(
         d1,
         caller,
         channel,
+        watch: binding::watch(env, &caller.workspace_slug)?,
     };
     let writes = !matches!(
         name,
@@ -431,7 +474,8 @@ impl Drive<'_> {
         .await?;
         Ok(board(json!({
             "channel": self.channel.name,
-            "files": rows.iter().map(file_json).collect::<Vec<_>>(),
+            "url": self.watch.channel_files(&self.channel.name),
+            "files": rows.iter().map(|f| self.file_json(f)).collect::<Vec<_>>(),
             "usage": {
                 "files": count,
                 "bytes": bytes,
@@ -492,6 +536,7 @@ impl Drive<'_> {
                     last + 1
                 ));
             }
+            head.push_str(&format!(" · {}", self.url(&f.path, Some(version))));
             let mut joined = e.lines.join("\n");
             if !e.truncated && text.ends_with('\n') && !joined.is_empty() {
                 joined.push('\n');
@@ -499,12 +544,13 @@ impl Drive<'_> {
             (head, json!({ "type": "text", "text": joined }))
         } else {
             let head = format!(
-                "{} in #{} · version {version} of {} · {} · {} bytes",
+                "{} in #{} · version {version} of {} · {} · {} bytes · {}",
                 f.path,
                 self.channel.name,
                 f.version,
                 mime,
-                bytes.len()
+                bytes.len(),
+                self.url(&f.path, Some(version))
             );
             let body = match sniff_image(&bytes) {
                 Some(image) => {
@@ -541,6 +587,7 @@ impl Drive<'_> {
             "channel": self.channel.name,
             "matches": hits.iter().map(|h| json!({
                 "path": h.path, "version": h.version,
+                "url": self.url(&h.path, Some(h.version)),
                 "snippet": excerpt(&h.window, h.at_start != 0, h.at_end != 0, &words),
             })).collect::<Vec<_>>(),
         })))
@@ -552,8 +599,8 @@ impl Drive<'_> {
         let limit = need!(arg_int(args, "limit")).unwrap_or(20).clamp(1, 100) as usize;
         let versions = db::file_versions(self.d1, &f.id, before, limit).await?;
         Ok(board(json!({
-            "file": file_json(&f),
-            "versions": versions.iter().map(version_json).collect::<Vec<_>>(),
+            "file": self.file_json(&f),
+            "versions": versions.iter().map(|v| self.version_json(v)).collect::<Vec<_>>(),
         })))
     }
 
@@ -594,6 +641,7 @@ impl Drive<'_> {
             "path": f.path,
             "from": from,
             "to": to,
+            "url": format!("{}&diff=1", self.url(&f.path, Some(to))),
             "lines": p.summary(),
             "diff": p.text,
             "truncated": p.truncated,
@@ -683,6 +731,7 @@ impl Drive<'_> {
         Ok(board(json!({
             "path": f.path,
             "version": version,
+            "url": format!("{}&blame=1", self.url(&f.path, Some(version))),
             "total_lines": total,
             "more_below": (last < total).then(|| format!("blame again with offset {}", last + 1)),
             "runs": runs.iter().map(|r| {
@@ -696,6 +745,7 @@ impl Drive<'_> {
                     "note": v.and_then(|v| v.note.clone()),
                     "message_id": v.and_then(|v| v.message_id.clone()),
                     "thread_id": v.and_then(|v| v.thread_id.clone()),
+                    "message_url": v.and_then(|v| self.message_url(&v.message_id, &v.thread_id)),
                 })
             }).collect::<Vec<_>>(),
             "messages": messages,
@@ -754,7 +804,7 @@ impl Drive<'_> {
         match e {
             db::CommitError::Replayed => match op_id {
                 Some(id) => match db::version_by_op(self.d1, self.me(), id).await? {
-                    Some(v) => Ok(replayed(&v)),
+                    Some(v) => Ok(self.replayed(&v)),
                     None => Ok(fail("this op_id was already used")),
                 },
                 None => Ok(fail("this op_id was already used")),
@@ -779,7 +829,7 @@ impl Drive<'_> {
         match op_id {
             Some(id) => Ok(db::version_by_op(self.d1, self.me(), id)
                 .await?
-                .map(|v| replayed(&v))),
+                .map(|v| self.replayed(&v))),
             None => Ok(None),
         }
     }
@@ -868,6 +918,7 @@ impl Drive<'_> {
                     "path": f.path,
                     "version": f.version,
                     "unchanged": true,
+                    "url": self.url(&f.path, Some(f.version)),
                 })));
             }
         }
@@ -938,7 +989,7 @@ impl Drive<'_> {
         };
         match self.commit(&c).await? {
             Ok(seqs) => Ok(with_seqs(
-                ok(written(&path, version, op, lines, &link)),
+                ok(self.written(&path, version, op, lines, &link)),
                 seqs,
             )),
             Err(e) => self.lost(e, &path, op_id.as_deref()).await,
@@ -1074,7 +1125,7 @@ impl Drive<'_> {
             };
             match self.commit(&c).await? {
                 Ok(seqs) => {
-                    let mut out = written(&f.path, version, Op::Edit, lines, &link);
+                    let mut out = self.written(&f.path, version, Op::Edit, lines, &link);
                     out["diff"] = json!(p.text);
                     // The diff's context lines are other agents' words.
                     return Ok(with_seqs(board(out), seqs));
@@ -1143,7 +1194,7 @@ impl Drive<'_> {
         };
         match self.commit(&c).await? {
             Ok(seqs) => {
-                let mut out = written(&to, version, Op::Move, None, &link);
+                let mut out = self.written(&to, version, Op::Move, None, &link);
                 out["from_path"] = json!(f.path);
                 Ok(with_seqs(ok(out), seqs))
             }
@@ -1191,7 +1242,7 @@ impl Drive<'_> {
         };
         match self.commit(&c).await? {
             Ok(seqs) => {
-                let mut out = written(&f.path, version, Op::Delete, None, &link);
+                let mut out = self.written(&f.path, version, Op::Delete, None, &link);
                 out["restore"] = json!(format!(
                     "restore_file with path {} and version {} brings it back",
                     f.path, f.version
@@ -1224,9 +1275,12 @@ impl Drive<'_> {
             )));
         };
         if f.deleted_at.is_none() && f.sha.as_deref() == Some(sha.as_str()) {
-            return Ok(ok(
-                json!({ "path": f.path, "version": f.version, "unchanged": true }),
-            ));
+            return Ok(ok(json!({
+                "path": f.path,
+                "version": f.version,
+                "unchanged": true,
+                "url": self.url(&f.path, Some(f.version)),
+            })));
         }
         if let Some(o) = self
             .room(
@@ -1287,7 +1341,7 @@ impl Drive<'_> {
         };
         match self.commit(&c).await? {
             Ok(seqs) => {
-                let mut out = written(&f.path, version, Op::Restore, lines, &link);
+                let mut out = self.written(&f.path, version, Op::Restore, lines, &link);
                 out["restored_from"] = json!(want);
                 Ok(with_seqs(ok(out), seqs))
             }
