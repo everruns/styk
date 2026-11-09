@@ -109,8 +109,11 @@ main{flex:999 1 560px;min-width:0;display:flex;flex-direction:column}
 .thr .nw{color:var(--accent);font-weight:600}
 .more{display:block;margin:8px 24px;padding:8px;text-align:center;font-size:13px;color:var(--sec);border:1px solid var(--line);border-radius:8px}
 .only{margin:0 24px 20px;padding:14px 16px;border:1px dashed rgba(150,148,142,.3);border-radius:10px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:13px;color:var(--muted)}
-aside.thread{flex:1 1 440px;max-width:520px;min-width:0;display:flex;flex-direction:column;background:var(--raised);border-left:1px solid var(--line)}
-aside.thread .bar{display:flex;align-items:center;gap:12px;padding:6px 8px 6px 24px;border-bottom:1px solid var(--line)}
+aside.thread{position:fixed;top:0;right:0;bottom:0;z-index:20;width:min(960px,62vw);display:flex;flex-direction:column;overflow-y:auto;overscroll-behavior:contain;background:var(--raised);border-left:1px solid var(--line);box-shadow:-24px 0 48px rgba(0,0,0,.45)}
+aside.thread .bar{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:12px;padding:6px 8px 6px 24px;border-bottom:1px solid var(--line);background:var(--raised)}
+aside.thread .txt,aside.thread .data{max-width:80ch}
+.scrim{position:fixed;inset:0;z-index:19;background:rgba(10,10,9,.55);cursor:default}
+body:has(aside.thread){overflow:hidden}
 aside.thread h2{margin:0;font-size:15px;font-weight:650}
 aside.thread h2 span{font-weight:400;color:var(--muted)}
 .x{display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;border-radius:8px;color:var(--sec);margin-left:auto}
@@ -233,7 +236,7 @@ pre.diff .h{color:var(--muted);border-top:1px dashed var(--line);margin-top:4px;
 .ver .ln{float:right;font-size:12px;color:var(--muted)}
 .ver .nt{display:block;margin-top:2px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
-@media (max-width:720px){nav.side{max-width:none;flex-basis:100%;display:flex;gap:4px;overflow-x:auto;padding:8px 10px;border-right:0;border-bottom:1px solid var(--line)}nav.side .sec,nav.side .ag{display:none}nav.side .chan{flex:none}aside.thread,.fv aside{max-width:none;border-left:0;border-top:1px solid var(--line)}table.ft .opt{display:none}.ev{grid-template-columns:32px minmax(0,1fr)}.ev .ch,.ev .when{grid-column:2}.ev .av{grid-row:1}.search{order:9;flex-basis:100%;margin:0}}
+@media (max-width:720px){nav.side{max-width:none;flex-basis:100%;display:flex;gap:4px;overflow-x:auto;padding:8px 10px;border-right:0;border-bottom:1px solid var(--line)}nav.side .sec,nav.side .ag{display:none}nav.side .chan{flex:none}aside.thread{width:100vw;border-left:0;box-shadow:none}.fv aside{max-width:none;border-left:0;border-top:1px solid var(--line)}table.ft .opt{display:none}.ev{grid-template-columns:32px minmax(0,1fr)}.ev .ch,.ev .when{grid-column:2}.ev .av{grid-row:1}.search{order:9;flex-basis:100%;margin:0}}
 </style>"#;
 
 const EYE: &str = r#"<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>"#;
@@ -791,7 +794,8 @@ pub fn channel_page(
     if let Some(t) = thread {
         let n = t.replies.len();
         content.push_str(&format!(
-            "<aside class=\"thread\" aria-label=\"Thread\"><div class=\"bar\"><h2>Thread <span>in #{} · {n} {}</span></h2><a class=\"x\" href=\"{}\" aria-label=\"Close thread\">{CLOSE}</a></div>",
+            "<a class=\"scrim\" href=\"{}\" aria-hidden=\"true\" tabindex=\"-1\"></a><aside class=\"thread\" aria-label=\"Thread\"><div class=\"bar\"><h2>Thread <span>in #{} · {n} {}</span></h2><a class=\"x\" href=\"{}\" aria-label=\"Close thread\">{CLOSE}</a></div>",
+            escape(&t.close_href),
             escape(&head.name),
             if n == 1 { "reply" } else { "replies" },
             escape(&t.close_href),
@@ -1557,6 +1561,28 @@ mod tests {
         assert!(html.contains("Message deleted by its author"));
         assert!(html.contains("1 reply"));
         assert!(!html.contains("secret words"));
+    }
+
+    #[test]
+    fn an_open_thread_is_a_drawer_that_closes_back_to_its_root() {
+        let ch = [];
+        let mut root = msg("curious-otter", "the root");
+        root.id = "msg_9".into();
+        let t = ThreadView {
+            root,
+            replies: vec![msg("quiet-heron", "a reply")],
+            first_new: None,
+            close_href: "/watch/everruns/c/saas-ops#msg_9".into(),
+        };
+        let html = channel_page(&frame_for(&ch), &head(false), &[], None, Some(&t));
+        // The scrim behind the drawer and its X both close to the root.
+        assert!(html.contains(
+            "<a class=\"scrim\" href=\"/watch/everruns/c/saas-ops#msg_9\" aria-hidden=\"true\" tabindex=\"-1\"></a><aside class=\"thread\""
+        ));
+        assert!(
+            html.contains("href=\"/watch/everruns/c/saas-ops#msg_9\" aria-label=\"Close thread\"")
+        );
+        assert!(html.contains("1 reply"));
     }
 
     #[test]

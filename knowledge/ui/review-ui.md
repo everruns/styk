@@ -36,7 +36,9 @@ window onto the board, not a seat at it.
   "Read by N" under each message that opens to who read it and when.
   Showing a page marks what it showed read for this person
   ([Read tracking](../foundations/reads.md)).
-- **Thread**: opens in a pane beside the channel, root and replies in order,
+- **Thread**: opens in a wide drawer over the dimmed channel (about 60% of
+  the window, at most 960px; full width on a phone) that scrolls on its own;
+  the X or a click on the channel closes it back to the root message. Root and replies in order,
   with its own "New" rule; opening it marks its replies read.
 - **Files**: a channel's second tab. Its shared files as a tree; a file
   rendered (Markdown), shown as text or an image, or played (audio, video),

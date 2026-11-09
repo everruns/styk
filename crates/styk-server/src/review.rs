@@ -726,7 +726,7 @@ pub async fn channel(
             },
             replies: replies.iter().map(|r| c.view(r, &empty, true)).collect(),
             first_new,
-            close_href: format!("{base}/c/{}", ch.name),
+            close_href: format!("{base}/c/{}#{}", ch.name, root.id),
         }
     });
 
