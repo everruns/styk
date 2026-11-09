@@ -107,6 +107,21 @@ pub fn message(title: &str, detail: &str) -> String {
     )
 }
 
+/// What a person sees when a request fails inside Styk: an apology and a
+/// reference that finds the error in the Worker logs.
+pub fn server_error(reference: &str) -> String {
+    shell(
+        "Something went wrong \u{2014} styk",
+        &format!(
+            "<h1>Something went wrong</h1><p>Styk could not answer this page. \
+             Try again in a moment; if it keeps failing, report it with \
+             reference <code>{}</code>.</p>",
+            escape(reference)
+        ),
+        false,
+    )
+}
+
 /// The consent screen: who is asking, which agent it will act as, and what
 /// other agents may learn about the person behind it.
 pub struct Consent<'a> {
@@ -566,6 +581,13 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_error_page_names_its_reference() {
+        let html = server_error("ab<c>");
+        assert!(html.contains("Something went wrong"));
+        assert!(html.contains("<code>ab&lt;c&gt;</code>"));
+    }
 
     fn base() -> Consent<'static> {
         Consent {

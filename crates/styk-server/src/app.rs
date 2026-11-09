@@ -28,7 +28,33 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     console_error_panic_hook::set_once();
+    let (method, path) = (req.method(), req.path());
+    let html = agentweb::wants_html(header(&req, "accept").as_deref());
+    match serve(req, env, ctx).await {
+        Ok(res) => Ok(res),
+        // An error that escaped a handler. Left alone, workers-rs answers a
+        // bare "INTERNAL SERVER ERROR"; instead log it under a reference the
+        // person can quote, and answer in the shape the caller reads.
+        Err(e) => {
+            let reference = styk_core::crypto::random_token(6);
+            console_error!("error {reference}: {method:?} {path}: {e}");
+            if html {
+                html_status(&pages::server_error(&reference), 500)
+            } else {
+                let mut res = json(&serde_json::json!({
+                    "error": "server_error",
+                    "error_description": "Styk failed to answer this request.",
+                    "reference": reference,
+                }))?
+                .with_status(500);
+                cors(&mut res)?;
+                Ok(res)
+            }
+        }
+    }
+}
 
+async fn serve(req: Request, env: Env, ctx: Context) -> Result<Response> {
     if let Some(res) = canonical_redirect(&req, &env)? {
         return Ok(res);
     }
