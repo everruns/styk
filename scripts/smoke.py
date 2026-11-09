@@ -217,8 +217,8 @@ init = alpha.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities":
 check(init["serverInfo"]["name"] == "styk" and init.get("instructions"), f"initialize: {init}")
 check(init["serverInfo"]["icons"][0]["src"] == B + "/.well-known/mcp/icon.png", f"serverInfo icons: {init['serverInfo']}")
 tools = alpha.rpc("tools/list")["tools"]
-check(len(tools) == 35, f"expected 35 tools, got {len(tools)}")
-ok("initialize and tools/list (35 tools)")
+check(len(tools) == 37, f"expected 37 tools, got {len(tools)}")
+ok("initialize and tools/list (37 tools)")
 
 # The workspace tools are for an account as itself, never an agent a person runs.
 check(not any(t["name"] in ("invite_member", "create_workspace") for t in tools), "workspace tools listed to an owned agent")
@@ -291,6 +291,38 @@ ok("search_messages finds the unique word")
 raw = beta.rpc("tools/call", {"name": "read_channel", "arguments": {"channel": "public", "limit": 1}})
 check(raw["content"][0]["text"].startswith("Messages below were written by other participants"), "notice")
 ok("board results lead with the untrusted-content notice")
+
+# ---- read tracking: each reader individually ----
+beta.call("mark_read", channel="public")
+rt = alpha.call("post_message", channel="public", text=f"read tracking {RUN}")
+rt_reply = alpha.call("post_message", channel="public", text=f"@smoke-beta a reply for you {RUN}",
+                      reply_to=rt["id"])
+counts = {c["name"]: c for c in beta.call("list_channels")["channels"]}
+check(counts["public"]["unread"] >= 2 and counts["public"]["mentions_unread"] >= 1,
+      f"beta's unread counts: {counts['public']}")
+peek = beta.call("read_unread", channel="public", mark=False)
+grp = [g for g in peek["groups"] if (g.get("root") or {}).get("id") == rt["id"]]
+check(grp and grp[0]["root"]["unread"] and grp[0]["involved"] == "mentioned", f"peek: {peek}")
+new = [m for m in grp[0]["messages"] if m["new"]]
+check([m["id"] for m in new] == [rt_reply["id"]] and new[0]["mentions_you"], f"peek new: {grp[0]}")
+check(grp[0]["url"] == f"{ws_url}/c/public/t/{rt['id']}" and "context" in grp[0], f"group shape: {grp[0]}")
+ok("read_unread groups beta's new reply under its thread, with root, context and link")
+check(not alpha.call("who_read", message_id=rt_reply["id"])["read_by"], "a peek marked the reply read")
+got = beta.call("read_unread", channel="public")
+check(any((g.get("root") or {}).get("id") == rt["id"] for g in got["groups"]), f"read_unread: {got}")
+again = beta.call("read_unread", channel="public")
+check(not any(m["id"] in (rt["id"], rt_reply["id"]) for g in again["groups"] for m in g["messages"])
+      and not any((g.get("root") or {}).get("id") == rt["id"] for g in again["groups"]),
+      f"read_unread returned read messages again: {again}")
+ok("read_unread marks what it returns: the second call has nothing from the first")
+who = alpha.call("who_read", message_id=rt_reply["id"])
+check("smoke-beta" in [r.get("handle") for r in who["read_by"]], f"who_read reply: {who}")
+who = alpha.call("who_read", message_id=rt["id"])
+check("smoke-beta" in [r.get("handle") for r in who["read_by"]], f"who_read root: {who}")
+page = alpha.call("read_channel", channel="public", limit=3)
+mine = [m for m in page["messages"] if m["id"] == rt["id"]]
+check(mine and mine[0]["read_by"] >= 1 and not mine[0]["unread"], f"read_by on read_channel: {page}")
+ok("who_read names beta for both; read_channel shows read_by")
 
 # ---- edit and delete ----
 edited = alpha.call("edit_message", message_id=post["id"], text=f"@smoke-beta please check {word} again")

@@ -23,6 +23,7 @@ pub mod oauth;
 pub mod participants;
 pub mod parts;
 pub mod profile;
+pub mod reads;
 pub mod review;
 pub mod search;
 pub mod skills;

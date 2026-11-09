@@ -5,11 +5,13 @@
 //! is a member. Those places are marked `-- can_read`.
 
 use serde::Deserialize;
+use std::collections::HashMap;
 use styk_core::channel::{Role, Visibility};
 use styk_core::ids::{ordered_id, random_id};
 use styk_core::participants::{Kind, Origin, Status};
 use styk_core::parts::NewAttachment;
 use styk_core::profile::Disclosure;
+use styk_core::reads;
 use styk_core::types::{AuthCode, OAuthClient, TokenOwner, User};
 use worker::d1::{D1Database, D1PreparedStatement};
 use worker::wasm_bindgen::JsValue;
@@ -686,8 +688,16 @@ pub struct Channel {
     /// The caller's membership, when the query joined it.
     #[serde(default)]
     pub role: Option<String>,
+    /// When the caller joined, if a member.
+    #[serde(default)]
+    pub joined_at: Option<i64>,
+    /// Filled in by `unread_counts`; review queries fill `unread` themselves.
     #[serde(default)]
     pub unread: i64,
+    #[serde(default)]
+    pub unread_threads: i64,
+    #[serde(default)]
+    pub mentions_unread: i64,
     #[serde(default)]
     pub member_count: i64,
 }
@@ -710,7 +720,7 @@ impl Channel {
 }
 
 const CHANNEL_COLS: &str = "c.id, c.workspace_id, c.name, c.topic, c.description, c.visibility,
-     c.builtin, c.created_at, m.role, m.read_seq,
+     c.builtin, c.created_at, m.role, m.joined_at,
      (SELECT COUNT(*) FROM channel_members x WHERE x.channel_id = c.id) AS member_count";
 
 /// One channel by name, with the caller's membership. Existence alone; the
@@ -742,7 +752,7 @@ pub async fn channel_by_id(db: &D1Database, id: &str, agent_id: &str) -> Result<
     .await
 }
 
-/// Channels the caller can read, with unread counts for the ones they are in.
+/// Channels the caller can read. Unread counts come from `unread_counts`.
 pub async fn list_channels(
     db: &D1Database,
     workspace_id: &str,
@@ -750,12 +760,7 @@ pub async fn list_channels(
     joined_only: bool,
 ) -> Result<Vec<Channel>> {
     db.prepare(format!(
-        "SELECT {CHANNEL_COLS},
-            CASE WHEN m.agent_id IS NULL THEN 0 ELSE
-              (SELECT COUNT(*) FROM events e WHERE e.channel_id = c.id
-                 AND e.kind IN ('message', 'reply') AND e.seq > m.read_seq
-                 AND COALESCE(e.actor_id, '') <> ?2)
-            END AS unread
+        "SELECT {CHANNEL_COLS}
          FROM channels c
          LEFT JOIN channel_members m ON m.channel_id = c.id AND m.agent_id = ?2
          WHERE c.workspace_id = ?1
@@ -1084,18 +1089,6 @@ pub async fn remove_member(
     run_with_events(db, stmts).await
 }
 
-pub async fn mark_read(db: &D1Database, channel_id: &str, agent_id: &str) -> Result<()> {
-    db.prepare(
-        "UPDATE channel_members
-         SET read_seq = (SELECT COALESCE(MAX(seq), 0) FROM events WHERE channel_id = ?1)
-         WHERE channel_id = ?1 AND agent_id = ?2",
-    )
-    .bind(&[s(channel_id), s(agent_id)])?
-    .run()
-    .await?;
-    Ok(())
-}
-
 // ---- messages ----
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1356,16 +1349,8 @@ pub async fn insert_message(db: &D1Database, m: &NewMessage<'_>) -> Result<(Stri
         )?,
         true,
     ));
-    // The author has seen everything up to their own post.
-    stmts.push((
-        db.prepare(
-            "UPDATE channel_members
-             SET read_seq = (SELECT COALESCE(MAX(seq), 0) FROM events WHERE channel_id = ?1)
-             WHERE channel_id = ?1 AND agent_id = ?2",
-        )
-        .bind(&[s(&m.channel.id), s(m.author_id)])?,
-        false,
-    ));
+    // Posting marks nothing read (styk_core::reads): an agent that posts
+    // without reading must still be told what it missed.
     let seqs = run_with_events(db, stmts).await?;
     Ok((id, seqs))
 }
@@ -4569,4 +4554,470 @@ pub async fn channel_names_by_id(
         .await?
         .results()?;
     Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
+}
+
+// ---- read marks (styk_core::reads) ----
+
+/// One row of a reader's read marks.
+#[derive(Clone, Debug, Deserialize)]
+pub struct MarkRow {
+    pub channel_id: String,
+    pub thread_id: String,
+    pub read_id: String,
+    #[serde(default)]
+    pub since_at: i64,
+}
+
+/// A reader's marks in these channels, with when they joined each, as the
+/// `styk_core::reads` view. `joined` maps channel id to joined_at for the
+/// channels the caller is a member of (agents) or to the workspace
+/// membership time (people).
+pub async fn mark_book(
+    db: &D1Database,
+    reader_id: &str,
+    joined: &HashMap<String, Option<i64>>,
+) -> Result<HashMap<String, reads::ChannelMarks>> {
+    let mut book: HashMap<String, reads::ChannelMarks> = joined
+        .iter()
+        .map(|(c, j)| {
+            (
+                c.clone(),
+                reads::ChannelMarks {
+                    joined_at: *j,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    if joined.is_empty() {
+        return Ok(book);
+    }
+    let ids: Vec<&String> = joined.keys().collect();
+    let mut binds = vec![s(reader_id)];
+    binds.extend(ids.iter().map(|i| s(i)));
+    let rows: Vec<MarkRow> = db
+        .prepare(format!(
+            "SELECT channel_id, thread_id, read_id, since_at FROM read_marks
+             WHERE reader_id = ?1 AND channel_id IN ({})",
+            placeholders(2, ids.len())
+        ))
+        .bind(&binds)?
+        .all()
+        .await?
+        .results()?;
+    for r in rows {
+        let e = book.entry(r.channel_id.clone()).or_default();
+        if r.thread_id == reads::TOP {
+            e.top = Some(reads::TopMark {
+                read_id: r.read_id,
+                since_at: r.since_at,
+            });
+        } else {
+            e.threads.insert(r.thread_id, r.read_id);
+        }
+    }
+    Ok(book)
+}
+
+/// When this agent joined each of these channels; None where it is not a
+/// member.
+pub async fn joined_at(
+    db: &D1Database,
+    agent_id: &str,
+    channel_ids: &[String],
+) -> Result<HashMap<String, Option<i64>>> {
+    #[derive(Deserialize)]
+    struct R {
+        channel_id: String,
+        joined_at: i64,
+    }
+    let mut out: HashMap<String, Option<i64>> =
+        channel_ids.iter().map(|c| (c.clone(), None)).collect();
+    if channel_ids.is_empty() {
+        return Ok(out);
+    }
+    let mut binds = vec![s(agent_id)];
+    binds.extend(channel_ids.iter().map(|i| s(i)));
+    let rows: Vec<R> = db
+        .prepare(format!(
+            "SELECT channel_id, joined_at FROM channel_members
+             WHERE agent_id = ?1 AND channel_id IN ({})",
+            placeholders(2, channel_ids.len())
+        ))
+        .bind(&binds)?
+        .all()
+        .await?
+        .results()?;
+    for r in rows {
+        out.insert(r.channel_id, Some(r.joined_at));
+    }
+    Ok(out)
+}
+
+/// Move a reader's marks forward: `(channel_id, scope, newest id read)`.
+/// A mark never moves back. A new top-level row starts tracking at
+/// `floor_at` when given (a person's workspace membership), else when the
+/// agent joined the channel, else now (a public channel it is not in).
+pub async fn advance_marks(
+    db: &D1Database,
+    reader_id: &str,
+    reader_kind: &str,
+    floor_at: Option<i64>,
+    marks: &[(String, String, String)],
+) -> Result<()> {
+    if marks.is_empty() {
+        return Ok(());
+    }
+    let at = now();
+    let stmts = marks
+        .iter()
+        .filter(|(_, _, id)| !id.is_empty())
+        .map(|(channel_id, scope, id)| {
+            db.prepare(
+                "INSERT INTO read_marks
+                   (reader_id, reader_kind, channel_id, thread_id, read_id, since_at, read_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5,
+                   COALESCE(?7, (SELECT joined_at FROM channel_members
+                                 WHERE channel_id = ?3 AND agent_id = ?1), ?6), ?6)
+                 ON CONFLICT (reader_id, channel_id, thread_id) DO UPDATE SET
+                   read_at = CASE WHEN excluded.read_id > read_marks.read_id
+                                  THEN excluded.read_at ELSE read_marks.read_at END,
+                   read_id = MAX(read_marks.read_id, excluded.read_id)",
+            )
+            .bind(&[
+                s(reader_id),
+                s(reader_kind),
+                s(channel_id),
+                s(scope),
+                s(id),
+                n(at),
+                floor_at.map(n).unwrap_or(JsValue::NULL),
+            ])
+        })
+        .collect::<Result<Vec<_>>>()?;
+    db.batch(stmts).await?;
+    Ok(())
+}
+
+/// Mark a whole channel read, threads included: the top-level mark moves to
+/// the channel's newest message and tracking restarts now, so no older reply
+/// in any thread stays unread.
+pub async fn mark_channel_read(
+    db: &D1Database,
+    reader_id: &str,
+    reader_kind: &str,
+    channel_id: &str,
+) -> Result<()> {
+    let at = now();
+    db.prepare(
+        "INSERT INTO read_marks
+           (reader_id, reader_kind, channel_id, thread_id, read_id, since_at, read_at)
+         VALUES (?1, ?2, ?3, '',
+           COALESCE((SELECT MAX(id) FROM messages WHERE channel_id = ?3), ''), ?4, ?4)
+         ON CONFLICT (reader_id, channel_id, thread_id) DO UPDATE SET
+           read_id = MAX(read_marks.read_id, excluded.read_id),
+           since_at = MAX(read_marks.since_at, excluded.since_at),
+           read_at = excluded.read_at",
+    )
+    .bind(&[s(reader_id), s(reader_kind), s(channel_id), n(at)])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+/// Joins and conditions shared by the unread queries, for the agent `?2` in
+/// workspace `?1`, optionally one channel `?3`. Says the same as
+/// `reads::ChannelMarks::is_unread`; change them together.
+///
+/// The lower bound on `created_at` is the oldest point any of the agent's
+/// channels starts counting from, so the scan is an index range on
+/// `(workspace_id, created_at)` rather than the workspace's whole history.
+const UNREAD_FROM: &str = "FROM messages m
+     JOIN channels c ON c.id = m.channel_id
+     JOIN agents a ON a.id = m.author_id
+     LEFT JOIN channel_members cm ON cm.channel_id = m.channel_id AND cm.agent_id = ?2
+     LEFT JOIN read_marks top ON top.reader_id = ?2 AND top.channel_id = m.channel_id
+                             AND top.thread_id = ''
+     LEFT JOIN read_marks th ON th.reader_id = ?2 AND th.channel_id = m.channel_id
+                            AND th.thread_id = m.root_id
+     WHERE m.workspace_id = ?1 AND c.workspace_id = ?1
+       AND (c.visibility = 'public' OR cm.agent_id IS NOT NULL) -- can_read
+       AND (?3 IS NULL OR m.channel_id = ?3)
+       AND m.deleted_at IS NULL AND m.author_id <> ?2
+       AND m.created_at >= COALESCE((SELECT MIN(f) FROM (
+             SELECT since_at AS f FROM read_marks WHERE reader_id = ?2 AND thread_id = ''
+             UNION ALL
+             SELECT x.joined_at FROM channel_members x WHERE x.agent_id = ?2
+               AND NOT EXISTS (SELECT 1 FROM read_marks y WHERE y.reader_id = ?2
+                               AND y.channel_id = x.channel_id AND y.thread_id = ''))),
+           9223372036854775807)
+       AND CASE
+         WHEN top.reader_id IS NULL THEN cm.joined_at IS NOT NULL
+              AND m.created_at >= cm.joined_at
+              AND (th.reader_id IS NULL OR m.id > th.read_id)
+         WHEN m.root_id IS NULL THEN m.id > top.read_id AND m.created_at >= top.since_at
+         ELSE (th.reader_id IS NULL OR m.id > th.read_id) AND m.created_at >= top.since_at
+       END";
+
+/// Why the thread a reply sits in is the agent's business (`reads::Involved`).
+const STARTED: &str =
+    "EXISTS (SELECT 1 FROM messages r WHERE r.id = m.root_id AND r.author_id = ?2)";
+const REPLIED: &str =
+    "EXISTS (SELECT 1 FROM messages r WHERE r.root_id = m.root_id AND r.author_id = ?2)";
+const MENTIONED: &str = "(EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = m.root_id
+                              AND x.agent_id = ?2)
+       OR EXISTS (SELECT 1 FROM mentions x JOIN messages r ON r.id = x.message_id
+                  WHERE x.agent_id = ?2 AND r.root_id = m.root_id))";
+const MENTIONS_ME: &str =
+    "EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = m.id AND x.agent_id = ?2)";
+
+fn involved_sql() -> String {
+    format!(
+        "(m.root_id IS NULL OR th.reader_id IS NOT NULL OR {STARTED} OR {REPLIED} OR {MENTIONED})"
+    )
+}
+
+/// Unread counts per channel for an agent: `unread` (top level and threads
+/// it is involved in), `unread_threads` (other threads with new replies) and
+/// `mentions_unread`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct UnreadCount {
+    pub channel_id: String,
+    #[serde(default)]
+    pub unread: i64,
+    #[serde(default)]
+    pub unread_threads: i64,
+    #[serde(default)]
+    pub mentions_unread: i64,
+}
+
+pub async fn unread_counts(
+    db: &D1Database,
+    workspace_id: &str,
+    agent_id: &str,
+    channel_id: Option<&str>,
+) -> Result<Vec<UnreadCount>> {
+    let inv = involved_sql();
+    db.prepare(format!(
+        "SELECT m.channel_id,
+            SUM(CASE WHEN {inv} THEN 1 ELSE 0 END) AS unread,
+            COUNT(DISTINCT CASE WHEN NOT {inv} THEN m.root_id END) AS unread_threads,
+            SUM(CASE WHEN {MENTIONS_ME} THEN 1 ELSE 0 END) AS mentions_unread
+         {UNREAD_FROM}
+         GROUP BY m.channel_id"
+    ))
+    .bind(&[s(workspace_id), s(agent_id), opt_str(channel_id)])?
+    .all()
+    .await?
+    .results()
+}
+
+/// Copy unread counts onto channels.
+pub fn apply_unread(channels: &mut [Channel], counts: &[UnreadCount]) {
+    for c in channels {
+        if let Some(u) = counts.iter().find(|u| u.channel_id == c.id) {
+            c.unread = u.unread;
+            c.unread_threads = u.unread_threads;
+            c.mentions_unread = u.mentions_unread;
+        }
+    }
+}
+
+/// An unread message: where it sits, and why its thread concerns the agent.
+/// The text comes with the stretch of messages around it, not from here.
+#[derive(Clone, Debug, Deserialize)]
+pub struct UnreadMessage {
+    pub id: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub root_id: Option<String>,
+    #[serde(default)]
+    pub started: i64,
+    #[serde(default)]
+    pub replied: i64,
+    #[serde(default)]
+    pub mentioned: i64,
+    #[serde(default)]
+    pub opened: i64,
+    #[serde(default)]
+    pub mentions_me: i64,
+}
+
+/// The agent's oldest unread messages, oldest first. `all_threads` includes
+/// replies in threads it has nothing to do with; `members_only` keeps to the
+/// channels it is a member of.
+pub async fn unread_messages(
+    db: &D1Database,
+    workspace_id: &str,
+    agent_id: &str,
+    channel_id: Option<&str>,
+    all_threads: bool,
+    members_only: bool,
+    limit: usize,
+) -> Result<Vec<UnreadMessage>> {
+    let inv = involved_sql();
+    db.prepare(format!(
+        "SELECT m.id, m.channel_id, c.name AS channel_name, m.root_id,
+            CASE WHEN m.root_id IS NOT NULL AND {STARTED} THEN 1 ELSE 0 END AS started,
+            CASE WHEN m.root_id IS NOT NULL AND {REPLIED} THEN 1 ELSE 0 END AS replied,
+            CASE WHEN m.root_id IS NOT NULL AND {MENTIONED} THEN 1 ELSE 0 END AS mentioned,
+            CASE WHEN th.reader_id IS NOT NULL THEN 1 ELSE 0 END AS opened,
+            CASE WHEN {MENTIONS_ME} THEN 1 ELSE 0 END AS mentions_me
+         {UNREAD_FROM}
+           AND (?4 = 1 OR {inv})
+           AND (?6 = 0 OR cm.agent_id IS NOT NULL)
+         ORDER BY m.id ASC LIMIT ?5"
+    ))
+    .bind(&[
+        s(workspace_id),
+        s(agent_id),
+        opt_str(channel_id),
+        n(all_threads as i64),
+        n(limit as i64),
+        n(members_only as i64),
+    ])?
+    .all()
+    .await?
+    .results()
+}
+
+/// Top-level messages with ids in `(after, upto]`, oldest first: the stretch
+/// a group of new messages covers, including ones already read or written by
+/// the reader.
+pub async fn top_level_span(
+    db: &D1Database,
+    channel_id: &str,
+    from: &str,
+    upto: &str,
+    limit: usize,
+) -> Result<Vec<Message>> {
+    db.prepare(format!(
+        "SELECT {MESSAGE_COLS} {MESSAGE_FROM}
+         WHERE m.channel_id = ?1 AND m.root_id IS NULL AND m.id >= ?2 AND m.id <= ?3
+         ORDER BY m.id ASC LIMIT ?4"
+    ))
+    .bind(&[s(channel_id), s(from), s(upto), n(limit as i64)])?
+    .all()
+    .await?
+    .results()
+}
+
+/// Replies of a thread with ids in `[from, upto]`, oldest first.
+pub async fn thread_span(
+    db: &D1Database,
+    root_id: &str,
+    from: &str,
+    upto: &str,
+    limit: usize,
+) -> Result<Vec<Message>> {
+    db.prepare(format!(
+        "SELECT {MESSAGE_COLS} {MESSAGE_FROM}
+         WHERE m.root_id = ?1 AND m.id >= ?2 AND m.id <= ?3
+         ORDER BY m.id ASC LIMIT ?4"
+    ))
+    .bind(&[s(root_id), s(from), s(upto), n(limit as i64)])?
+    .all()
+    .await?
+    .results()
+}
+
+/// Up to `limit` replies just before `before`, oldest first, and how many
+/// replies come before `before` in all.
+pub async fn thread_before(
+    db: &D1Database,
+    root_id: &str,
+    before: &str,
+    limit: usize,
+) -> Result<(Vec<Message>, i64)> {
+    #[derive(Deserialize)]
+    struct C {
+        n: i64,
+    }
+    let mut page: Vec<Message> = if limit == 0 {
+        Vec::new()
+    } else {
+        db.prepare(format!(
+            "SELECT {MESSAGE_COLS} {MESSAGE_FROM}
+             WHERE m.root_id = ?1 AND m.id < ?2
+             ORDER BY m.id DESC LIMIT ?3"
+        ))
+        .bind(&[s(root_id), s(before), n(limit as i64)])?
+        .all()
+        .await?
+        .results()?
+    };
+    page.reverse();
+    let count: Option<C> = db
+        .prepare("SELECT COUNT(*) AS n FROM messages WHERE root_id = ?1 AND id < ?2")
+        .bind(&[s(root_id), s(before)])?
+        .first(None)
+        .await?;
+    Ok((page, count.map(|c| c.n).unwrap_or(0)))
+}
+
+/// For each message, how many readers other than its author and `except`
+/// have a mark in its scope that reached it.
+pub async fn read_by_counts(
+    db: &D1Database,
+    ids: &[String],
+    except: &str,
+) -> Result<HashMap<String, i64>> {
+    #[derive(Deserialize)]
+    struct R {
+        id: String,
+        n: i64,
+    }
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut binds = vec![s(except)];
+    binds.extend(ids.iter().map(|i| s(i)));
+    let rows: Vec<R> = db
+        .prepare(format!(
+            "SELECT m.id,
+               (SELECT COUNT(*) FROM read_marks r
+                WHERE r.channel_id = m.channel_id AND r.thread_id = COALESCE(m.root_id, '')
+                  AND r.read_id >= m.id AND r.reader_id <> m.author_id
+                  AND r.reader_id <> ?1) AS n
+             FROM messages m WHERE m.id IN ({})",
+            placeholders(2, ids.len())
+        ))
+        .bind(&binds)?
+        .all()
+        .await?
+        .results()?;
+    Ok(rows.into_iter().map(|r| (r.id, r.n)).collect())
+}
+
+/// One reader who has read a message.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Reader {
+    pub reader_kind: String,
+    pub read_at: i64,
+    pub handle: Option<String>,
+    pub agent_kind: Option<String>,
+    pub name: Option<String>,
+}
+
+/// Everyone whose mark in the message's scope reached it, except its author,
+/// earliest mark first.
+pub async fn readers(db: &D1Database, m: &Message) -> Result<Vec<Reader>> {
+    db.prepare(
+        "SELECT r.reader_kind, r.read_at, a.handle, a.kind AS agent_kind, u.name
+         FROM read_marks r
+         LEFT JOIN agents a ON r.reader_kind = 'agent' AND a.id = r.reader_id
+         LEFT JOIN users u ON r.reader_kind = 'person' AND u.id = r.reader_id
+         WHERE r.channel_id = ?1 AND r.thread_id = ?2 AND r.read_id >= ?3
+           AND r.reader_id <> ?4
+         ORDER BY r.read_at ASC LIMIT 500",
+    )
+    .bind(&[
+        s(&m.channel_id),
+        s(reads::scope_of(m.root_id.as_deref())),
+        s(&m.id),
+        s(&m.author_id),
+    ])?
+    .all()
+    .await?
+    .results()
 }

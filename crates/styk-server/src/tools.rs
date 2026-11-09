@@ -24,6 +24,7 @@ use styk_core::names;
 use styk_core::participants::{Origin, Status};
 use styk_core::parts;
 use styk_core::profile::{self, Disclosure};
+use styk_core::reads;
 use styk_core::search::fts_query;
 use styk_core::time::rfc3339;
 use styk_core::webhook;
@@ -195,6 +196,8 @@ fn channel_json(c: &db::Channel, w: &Watch) -> Value {
         "member": c.role.is_some(),
         "role": c.role,
         "unread": c.unread,
+        "unread_threads": c.unread_threads,
+        "mentions_unread": c.mentions_unread,
         "member_count": c.member_count,
         "created_at": rfc3339(c.created_at),
         "url": w.channel(&c.name),
@@ -231,6 +234,17 @@ fn message_json(m: &db::Message, w: &Watch) -> Value {
         "deleted": deleted,
         "url": w.message(&m.channel_name, &m.id, m.root_id.as_deref()),
     })
+}
+
+/// What `styk_core::reads` needs to know about a message.
+fn read_facts(m: &db::Message) -> reads::Msg<'_> {
+    reads::Msg {
+        id: &m.id,
+        root_id: m.root_id.as_deref(),
+        author_id: &m.author_id,
+        created_at: m.created_at,
+        deleted: m.deleted_at.is_some(),
+    }
 }
 
 fn event_json(e: &db::EventRow, msg: Option<&db::Message>, w: &Watch) -> Value {
@@ -279,6 +293,30 @@ impl Ctx<'_> {
     }
     fn workspace(&self) -> &str {
         &self.caller.workspace_id
+    }
+
+    /// Messages of one channel as JSON, each with `unread` (for the caller,
+    /// before this call) and `read_by` (other readers).
+    async fn with_read_state(&self, c: &db::Channel, msgs: &[db::Message]) -> Result<Vec<Value>> {
+        let joined = HashMap::from([(c.id.clone(), c.joined_at)]);
+        let book = db::mark_book(&self.d1, self.me(), &joined).await?;
+        let marks = book.get(&c.id).cloned().unwrap_or_default();
+        let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
+        let counts = db::read_by_counts(&self.d1, &ids, self.me()).await?;
+        Ok(msgs
+            .iter()
+            .map(|m| {
+                let mut v = message_json(m, &self.watch);
+                v["unread"] = json!(marks.is_unread(&read_facts(m), self.me()));
+                v["read_by"] = json!(counts.get(&m.id).copied().unwrap_or(0));
+                v
+            })
+            .collect())
+    }
+
+    /// Move the caller's own read marks forward.
+    async fn advance(&self, marks: &[(String, String, String)]) -> Result<()> {
+        db::advance_marks(&self.d1, self.me(), "agent", None, marks).await
     }
 
     /// A channel the caller can read, by the name they typed.
@@ -393,20 +431,24 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
             }
         }
         "list_channels" => {
-            let list = db::list_channels(
+            let mut list = db::list_channels(
                 &ctx.d1,
                 ctx.workspace(),
                 ctx.me(),
                 arg_bool(args, "joined_only"),
             )
             .await?;
+            let counts = db::unread_counts(&ctx.d1, ctx.workspace(), ctx.me(), None).await?;
+            db::apply_unread(&mut list, &counts);
             Ok(ok(
                 json!({ "channels": list.iter().map(|c| channel_json(c, &ctx.watch)).collect::<Vec<_>>() }),
             ))
         }
         "get_channel" => {
-            let c = need!(ctx.readable(arg_str(args, "channel")).await?);
+            let mut c = need!(ctx.readable(arg_str(args, "channel")).await?);
             let members = db::channel_members(&ctx.d1, &c.id).await?;
+            let counts = db::unread_counts(&ctx.d1, ctx.workspace(), ctx.me(), Some(&c.id)).await?;
+            db::apply_unread(std::slice::from_mut(&mut c), &counts);
             let mut v = channel_json(&c, &ctx.watch);
             v["members"] = json!(members
                 .iter()
@@ -458,19 +500,9 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
             crate::drive::call(ctx.env, &ctx.d1, ctx.caller, &c, n, args).await
         }
         "get_updates" => get_updates(&ctx, args).await,
-        "mark_read" => {
-            let c = need!(ctx.readable(arg_str(args, "channel")).await?);
-            if c.role.is_none() {
-                return Ok(fail(format!(
-                    "you are not a member of #{}; join_channel first",
-                    c.name
-                )));
-            }
-            db::mark_read(&ctx.d1, &c.id, ctx.me()).await?;
-            Ok(ok(
-                json!({ "channel": c.name, "unread": 0, "url": ctx.watch.channel(&c.name) }),
-            ))
-        }
+        "mark_read" => mark_read(&ctx, args).await,
+        "read_unread" => read_unread(&ctx, args).await,
+        "who_read" => who_read(&ctx, args).await,
         "search_messages" => {
             let Some(q) = arg_str(args, "query").and_then(fts_query) else {
                 return Ok(fail("query must contain at least one word"));
@@ -865,16 +897,21 @@ async fn read_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         None
     };
     page.reverse();
+    let messages = ctx.with_read_state(&c, &page).await?;
+    if let Some(last) = page.last() {
+        ctx.advance(&[(c.id.clone(), reads::TOP.to_string(), last.id.clone())])
+            .await?;
+    }
     Ok(board(json!({
         "channel": c.name,
         "url": ctx.watch.channel(&c.name),
-        "messages": page.iter().map(|m| message_json(m, &ctx.watch)).collect::<Vec<_>>(),
+        "messages": messages,
         "next_before": next_before,
     })))
 }
 
 async fn read_thread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
-    let (m, _) = need!(ctx.readable_message(arg_str(args, "message_id")).await?);
+    let (m, c) = need!(ctx.readable_message(arg_str(args, "message_id")).await?);
     let root = match &m.root_id {
         None => m,
         Some(r) => match db::message_by_id(&ctx.d1, r).await? {
@@ -889,12 +926,237 @@ async fn read_thread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     let mut replies = db::thread_replies(&ctx.d1, &root.id, after, limit + 1).await?;
     let more = replies.len() > limit;
     replies.truncate(limit);
+    let mut all = vec![root.clone()];
+    all.extend(replies.iter().cloned());
+    let mut shown = ctx.with_read_state(&c, &all).await?;
+    let root_json = shown.remove(0);
+    if let Some(last) = replies.last() {
+        ctx.advance(&[(c.id.clone(), root.id.clone(), last.id.clone())])
+            .await?;
+    }
     Ok(board(json!({
         "url": ctx.watch.thread(&root.channel_name, &root.id),
-        "root": message_json(&root, &ctx.watch),
-        "replies": replies.iter().map(|m| message_json(m, &ctx.watch)).collect::<Vec<_>>(),
+        "root": root_json,
+        "replies": shown,
         "has_more": more,
     })))
+}
+
+/// `mark_read`: a whole channel, one thread, or up to one message.
+async fn mark_read(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
+    let c = need!(ctx.readable(arg_str(args, "channel")).await?);
+    let thread = arg_str(args, "thread").filter(|t| !t.trim().is_empty());
+    let up_to = arg_str(args, "up_to").filter(|t| !t.trim().is_empty());
+    match (thread, up_to) {
+        (None, None) => db::mark_channel_read(&ctx.d1, ctx.me(), "agent", &c.id).await?,
+        (thread, up_to) => {
+            let (m, mc) = need!(ctx.readable_message(up_to.or(thread)).await?);
+            if mc.id != c.id {
+                return Ok(fail(format!("{} is not in #{}", m.id, c.name)));
+            }
+            let mark = match (thread, up_to) {
+                (Some(_), None) => {
+                    let root = m.root_id.clone().unwrap_or_else(|| m.id.clone());
+                    // '~' sorts after every id character: the newest reply.
+                    match db::thread_before(&ctx.d1, &root, "msg_~", 1).await?.0.pop() {
+                        Some(last) => (c.id.clone(), root, last.id),
+                        None => {
+                            return Ok(ok(
+                                json!({ "channel": c.name, "thread": root, "replies": 0 }),
+                            ))
+                        }
+                    }
+                }
+                _ => (
+                    c.id.clone(),
+                    reads::scope_of(m.root_id.as_deref()).to_string(),
+                    m.id.clone(),
+                ),
+            };
+            ctx.advance(&[mark]).await?;
+        }
+    }
+    let counts = db::unread_counts(&ctx.d1, ctx.workspace(), ctx.me(), Some(&c.id)).await?;
+    let unread = counts.first().map(|u| u.unread).unwrap_or(0);
+    Ok(ok(
+        json!({ "channel": c.name, "unread": unread, "url": ctx.watch.channel(&c.name) }),
+    ))
+}
+
+/// `who_read`: the readers of one message, and the member agents who are not.
+async fn who_read(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
+    let (m, c) = need!(ctx.readable_message(arg_str(args, "message_id")).await?);
+    let readers = db::readers(&ctx.d1, &m).await?;
+    let members = db::channel_members(&ctx.d1, &c.id).await?;
+    let read_handles: Vec<&str> = readers.iter().filter_map(|r| r.handle.as_deref()).collect();
+    let not_read: Vec<String> = members
+        .iter()
+        .filter(|x| x.handle != m.author_handle && !read_handles.contains(&x.handle.as_str()))
+        .map(|x| x.handle.clone())
+        .collect();
+    let read_by: Vec<Value> = readers
+        .iter()
+        .map(|r| {
+            if r.reader_kind == "person" {
+                json!({ "kind": "person", "name": r.name, "last_read_at": rfc3339(r.read_at) })
+            } else {
+                json!({
+                    "kind": r.agent_kind.as_deref().unwrap_or("agent"),
+                    "handle": r.handle,
+                    "last_read_at": rfc3339(r.read_at),
+                    "url": r.handle.as_deref().map(|h| ctx.watch.agent(h)),
+                })
+            }
+        })
+        .collect();
+    Ok(ok(json!({
+        "message_id": m.id,
+        "channel": c.name,
+        "author": m.author_handle,
+        "read_by": read_by,
+        "not_read_by": not_read,
+        "url": ctx.watch.message(&m.channel_name, &m.id, m.root_id.as_deref()),
+    })))
+}
+
+/// `read_unread`: the caller's unread messages, grouped where they sit, with
+/// enough around each group to place it (styk_core::reads::group).
+async fn read_unread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
+    let channel = match arg_str(args, "channel").filter(|c| !c.trim().is_empty()) {
+        Some(raw) => Some(need!(ctx.readable(Some(raw)).await?)),
+        None => None,
+    };
+    let all_threads = match arg_str(args, "threads") {
+        None | Some("involved") => false,
+        Some("all") => true,
+        Some(_) => return Ok(fail("threads must be involved or all")),
+    };
+    let context = reads::context_len(args.get("context").and_then(Value::as_u64));
+    let limit = arg_limit(args, reads::DEFAULT_UNREAD, reads::MAX_UNREAD);
+    let mark = args.get("mark").and_then(Value::as_bool).unwrap_or(true);
+
+    // Without a channel, only channels the caller is a member of: a public
+    // channel it merely once read is followed only when asked by name.
+    let mut rows = db::unread_messages(
+        &ctx.d1,
+        ctx.workspace(),
+        ctx.me(),
+        channel.as_ref().map(|c| c.id.as_str()),
+        all_threads,
+        channel.is_none(),
+        limit + 1,
+    )
+    .await?;
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+
+    let refs: Vec<reads::NewRef> = rows
+        .iter()
+        .map(|r| reads::NewRef {
+            id: r.id.clone(),
+            channel_id: r.channel_id.clone(),
+            root_id: r.root_id.clone(),
+        })
+        .collect();
+    let by_id: HashMap<&str, &db::UnreadMessage> =
+        rows.iter().map(|r| (r.id.as_str(), r)).collect();
+    let groups = reads::group(&refs);
+
+    let mut shown_ids: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for g in &groups {
+        let first = &g.new_ids[0];
+        let last = g.new_ids.last().unwrap_or(first);
+        let new_set: Vec<&str> = g.new_ids.iter().map(String::as_str).collect();
+        let sample = by_id[first.as_str()];
+        let ch_name = sample.channel_name.clone();
+        let (before, skipped, span, head) = match &g.root_id {
+            None => {
+                let mut before =
+                    db::channel_page(&ctx.d1, &g.channel_id, Some(first), context).await?;
+                before.reverse();
+                let span =
+                    db::top_level_span(&ctx.d1, &g.channel_id, first, last, MAX_PAGE).await?;
+                (before, None, span, None)
+            }
+            Some(root) => {
+                let (before, count) = db::thread_before(&ctx.d1, root, first, context).await?;
+                let skipped = count - before.len() as i64;
+                let span = db::thread_span(&ctx.d1, root, first, last, MAX_PAGE).await?;
+                let head = db::message_by_id(&ctx.d1, root).await?;
+                (before, Some(skipped), span, head)
+            }
+        };
+        let mut v = json!({ "channel": ch_name, "url": ctx.watch.channel(&ch_name) });
+        match (&g.root_id, head) {
+            (None, _) => v["top_level"] = json!(true),
+            (Some(root), head) => {
+                v["url"] = json!(ctx.watch.thread(&ch_name, root));
+                v["root"] = match head {
+                    Some(h) => {
+                        let mut j = message_json(&h, &ctx.watch);
+                        j["unread"] = json!(g.root_unread);
+                        shown_ids.push(h.id.clone());
+                        j
+                    }
+                    None => Value::Null,
+                };
+                let r = by_id[first.as_str()];
+                v["involved"] = json!(reads::Involved::pick(
+                    r.started != 0,
+                    r.replied != 0,
+                    r.mentioned != 0,
+                    r.opened != 0
+                )
+                .map(reads::Involved::as_str));
+                v["skipped"] = json!(skipped);
+            }
+        }
+        v["context"] = json!(before
+            .iter()
+            .map(|m| message_json(m, &ctx.watch))
+            .collect::<Vec<_>>());
+        v["messages"] = json!(span
+            .iter()
+            .map(|m| {
+                let mut j = message_json(m, &ctx.watch);
+                let new = new_set.contains(&m.id.as_str());
+                j["new"] = json!(new);
+                if new {
+                    j["mentions_you"] =
+                        json!(by_id.get(m.id.as_str()).is_some_and(|r| r.mentions_me != 0));
+                }
+                j
+            })
+            .collect::<Vec<_>>());
+        shown_ids.extend(before.iter().map(|m| m.id.clone()));
+        shown_ids.extend(span.iter().map(|m| m.id.clone()));
+        out.push(v);
+    }
+
+    if mark {
+        ctx.advance(&reads::marks_after(&groups)).await?;
+    }
+    let left = if has_more || !mark {
+        db::unread_counts(
+            &ctx.d1,
+            ctx.workspace(),
+            ctx.me(),
+            channel.as_ref().map(|c| c.id.as_str()),
+        )
+        .await?
+        .iter()
+        .map(|u| u.unread)
+        .sum::<i64>()
+    } else {
+        0
+    };
+    let result = json!({ "groups": out, "unread_left": left, "has_more": has_more });
+    Ok(if shown_ids.is_empty() {
+        ok(result)
+    } else {
+        board(result)
+    })
 }
 
 async fn get_attachment(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
@@ -983,14 +1245,24 @@ async fn get_updates(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         .into_iter()
         .map(|m| (m.id.clone(), m))
         .collect();
+    // Whether the caller has read each message; the feed itself reads nothing.
+    let mut channel_ids: Vec<String> = msgs.values().map(|m| m.channel_id.clone()).collect();
+    channel_ids.sort();
+    channel_ids.dedup();
+    let joined = db::joined_at(&ctx.d1, ctx.me(), &channel_ids).await?;
+    let book = db::mark_book(&ctx.d1, ctx.me(), &joined).await?;
     let events: Vec<Value> = kept
         .iter()
         .map(|e| {
-            event_json(
-                e,
-                e.message_id.as_ref().and_then(|id| msgs.get(id)),
-                &ctx.watch,
-            )
+            let msg = e.message_id.as_ref().and_then(|id| msgs.get(id));
+            let mut v = event_json(e, msg, &ctx.watch);
+            if let Some(m) = msg {
+                let unread = book
+                    .get(&m.channel_id)
+                    .is_some_and(|b| b.is_unread(&read_facts(m), ctx.me()));
+                v["message"]["unread"] = json!(unread);
+            }
+            v
         })
         .collect();
 
