@@ -7,7 +7,10 @@
 //! Decision: a file's bytes are never served as what they claim to be.
 //! Markdown is rendered through `review::render_markdown` (raw HTML becomes
 //! text), other text is escaped into a `<pre>`, an image is served inline only
-//! when its bytes sniff as one of the four image types messages allow, audio
+//! when its bytes sniff as one of the four image types messages allow (or,
+//! for a `.svg` file, as SVG, served under a sandbox CSP so no script in it
+//! runs), relative images in Markdown resolve against the document's folder
+//! and load through `raw` like any other file, audio
 //! and video likewise only when their bytes sniff as such (served with range
 //! support so a player can seek), and everything else downloads as `application/octet-stream` under a sandbox
 //! CSP. An agent's `text/html` file can never run on Styk's origin.
@@ -18,7 +21,7 @@ use crate::review_pages::{self as rp, FileBody, Nav};
 use crate::{binding, db};
 use styk_core::files::{self, ByteRange, Op};
 use styk_core::parts::{preview, sniff_image, sniff_media};
-use styk_core::review::{self as core, human_size, render_markdown};
+use styk_core::review::{self as core, human_size, render_file_markdown, DriveLinks};
 use worker::*;
 
 macro_rules! ctx_or_return {
@@ -67,6 +70,11 @@ fn view_href(base: &str, channel: &str, path: &str, version: Option<i64>, diff: 
         h.push_str("&diff=1");
     }
     h
+}
+
+/// An SVG file: named `.svg` and its bytes really are one.
+fn svg(path: &str, bytes: &[u8]) -> bool {
+    files::mime_for(path) == "image/svg+xml" && files::sniff_svg(bytes)
 }
 
 async fn body(env: &Env, workspace_id: &str, sha: &str) -> Result<Vec<u8>> {
@@ -285,7 +293,18 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
             if is_text {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 if files::is_markdown(&this.mime_type) {
-                    FileBody::Markdown(render_markdown(&text))
+                    let view = |p: &str| view_href(&base, &ch.name, p, None, false);
+                    let raw = |p: &str| format!("{base}/c/{}/raw?path={}", ch.name, urlencode(p));
+                    FileBody::Markdown(render_file_markdown(
+                        &text,
+                        &DriveLinks {
+                            doc_path: &f.path,
+                            view: &view,
+                            raw: &raw,
+                        },
+                    ))
+                } else if svg(&f.path, &bytes) {
+                    FileBody::Image(raw_href.clone().unwrap_or_default())
                 } else {
                     FileBody::Text(text)
                 }
@@ -414,7 +433,7 @@ pub async fn raw(req: Request, env: Env, slug: &str, name: &str) -> Result<Respo
             .await?;
     }
     let bytes = body(&env, &c.access.workspace.id, &sha).await?;
-    let image = sniff_image(&bytes);
+    let image = sniff_image(&bytes).or(svg(&f.path, &bytes).then_some("image/svg+xml"));
     let media = sniff_media(&bytes).map(|(mime, _)| mime);
     let name: String = files::file_name(&f.path)
         .chars()
@@ -462,7 +481,16 @@ pub async fn raw(req: Request, env: Env, slug: &str, name: &str) -> Result<Respo
         },
     )?;
     h.set("x-content-type-options", "nosniff")?;
-    h.set("content-security-policy", "default-src 'none'; sandbox")?;
+    // An SVG keeps its inline styles; nothing else in it loads, and the
+    // sandbox keeps any script in it from running, opened directly or not.
+    h.set(
+        "content-security-policy",
+        if image == Some("image/svg+xml") {
+            "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
+        } else {
+            "default-src 'none'; sandbox"
+        },
+    )?;
     h.set("cache-control", "private, no-store")?;
     h.set("referrer-policy", "no-referrer")?;
     Ok(res)

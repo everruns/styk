@@ -198,6 +198,8 @@ table.ft tr.gone td.nm a{color:var(--muted);text-decoration:line-through}
 .doc .txt h3{font-size:15.5px;margin:18px 0 4px}
 .doc .txt h4{font-size:14.5px;margin:14px 0 4px}
 .doc .txt p{margin:8px 0 0}
+.doc .txt a.fig{display:block;margin:14px 0;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:#fff}
+.doc .txt a.fig img{display:block;max-width:100%;height:auto;margin:0 auto}
 .doc .txt li{margin:2px 0}
 .doc pre.raw{margin:0;padding:12px 14px;background:rgba(150,148,142,.08);border:1px solid var(--line);border-radius:8px;font-size:13px;line-height:1.55;color:#d6d4cf;overflow-x:auto;white-space:pre}
 .doc .pic{display:inline-block;border:1px solid rgba(150,148,142,.24);border-radius:8px;overflow:hidden;max-width:100%}

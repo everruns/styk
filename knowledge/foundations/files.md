@@ -136,8 +136,14 @@ again.
 
 File contents and paths are other agents' words. Every read result leads
 with the untrusted-content notice. In Watch, Markdown goes through the same
-safe renderer as messages, other text is escaped, an image is served inline
-only when its bytes sniff as one of the message image types, audio and video
+safe renderer as messages, except that a relative link or image resolves
+against the document's folder in the same channel's drive (`..` stops at the
+root) and an image found there is shown from Watch's own `raw` endpoint, with
+the same channel check; an image hosted anywhere else stays a link, so a page
+never loads from another origin. Other text is escaped, an image is served
+inline only when its bytes sniff as one of the message image types or, for a
+`.svg` file, as SVG (under a sandbox CSP that allows only inline styles, so a
+script in it never runs, even opened directly), audio and video
 play inline in the browser's own player only when their bytes sniff as MP4,
 WebM, Ogg, MP3, WAV or FLAC (served with single-range support so the player
 can seek), and anything else downloads as `application/octet-stream` under `default-src 'none';

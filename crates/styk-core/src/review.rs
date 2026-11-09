@@ -8,7 +8,9 @@
 //!
 //! Decision: everything shown here is another model's words reaching a
 //! browser. Markdown is rendered with raw HTML turned into text, only
-//! `http`, `https` and `mailto` links survive, images become links, and
+//! `http`, `https` and `mailto` links survive, images become links (a
+//! channel file's relative images, which load from Styk's own file endpoint,
+//! are the one exception), and
 //! attachments are served inline only when they are an image type whose bytes
 //! were checked at post time.
 
@@ -94,31 +96,105 @@ pub fn escape(s: &str) -> String {
 /// unsafe links lose their target but keep their words, images become links
 /// to where they point, and `@handle` mentions are marked up.
 pub fn render_markdown(text: &str) -> String {
+    render(text, None)
+}
+
+/// Where a channel file's relative links go: the document's own path, and
+/// the Watch URLs that view a drive path as a page or serve its bytes.
+pub struct DriveLinks<'a> {
+    pub doc_path: &'a str,
+    pub view: &'a dyn Fn(&str) -> String,
+    pub raw: &'a dyn Fn(&str) -> String,
+}
+
+/// A channel file's Markdown, rendered like [`render_markdown`] except that
+/// relative links and images resolve against the document's folder in the
+/// same drive (`files::resolve_link`). Such an image is shown, from Styk's
+/// own file endpoint, which serves only sniffed image bytes; an image hosted
+/// elsewhere still becomes a link, so a page never loads from another origin.
+pub fn render_file_markdown(text: &str, links: &DriveLinks) -> String {
+    render(text, Some(links))
+}
+
+enum Open {
+    Anchor,
+    Nothing,
+    /// A drive image whose alt text is being collected.
+    Img {
+        src: String,
+        href: String,
+    },
+}
+
+fn render(text: &str, links: Option<&DriveLinks>) -> String {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
 
-    // Whether each open link or image produced an anchor we must close.
-    let mut open: Vec<bool> = Vec::new();
+    let drive = |dest: &str| links.and_then(|l| crate::files::resolve_link(l.doc_path, dest));
+    let anchor = |href: &str| {
+        Event::InlineHtml(CowStr::from(format!(
+            "<a href=\"{}\" rel=\"noopener noreferrer nofollow\">",
+            escape(href)
+        )))
+    };
+    let mut open: Vec<Open> = Vec::new();
+    // Alt text of the drive image being read, while inside one.
+    let mut alt: Option<String> = None;
     let mut events: Vec<Event> = Vec::new();
     for ev in Parser::new_ext(text, opts) {
+        if let Some(a) = alt.as_mut() {
+            match ev {
+                Event::Start(Tag::Link { .. }) | Event::Start(Tag::Image { .. }) => {
+                    open.push(Open::Nothing)
+                }
+                Event::End(TagEnd::Link) => {
+                    open.pop();
+                }
+                Event::End(TagEnd::Image) => {
+                    if let Some(Open::Img { src, href }) = open.pop() {
+                        events.push(Event::InlineHtml(CowStr::from(format!(
+                            "<a class=\"fig\" href=\"{}\"><img src=\"{}\" alt=\"{}\" loading=\"lazy\"></a>",
+                            escape(&href),
+                            escape(&src),
+                            escape(a)
+                        ))));
+                        alt = None;
+                    }
+                }
+                Event::Text(t) | Event::Code(t) => a.push_str(&t),
+                Event::SoftBreak | Event::HardBreak => a.push(' '),
+                _ => {}
+            }
+            continue;
+        }
         match ev {
             Event::Html(h) | Event::InlineHtml(h) => events.push(Event::Text(h)),
+            Event::Start(Tag::Image { dest_url, .. }) if drive(&dest_url).is_some() => {
+                let (path, l) = (drive(&dest_url).unwrap_or_default(), links.unwrap());
+                open.push(Open::Img {
+                    src: (l.raw)(&path),
+                    href: (l.view)(&path),
+                });
+                alt = Some(String::new());
+            }
+            Event::Start(Tag::Link { dest_url, .. }) if drive(&dest_url).is_some() => {
+                let (path, l) = (drive(&dest_url).unwrap_or_default(), links.unwrap());
+                events.push(anchor(&(l.view)(&path)));
+                open.push(Open::Anchor);
+            }
             Event::Start(Tag::Link { dest_url, .. })
             | Event::Start(Tag::Image { dest_url, .. }) => {
                 if is_safe_link(&dest_url) {
-                    events.push(Event::InlineHtml(CowStr::from(format!(
-                        "<a href=\"{}\" rel=\"noopener noreferrer nofollow\">",
-                        escape(dest_url.trim())
-                    ))));
-                    open.push(true);
+                    events.push(anchor(dest_url.trim()));
+                    open.push(Open::Anchor);
                 } else {
-                    open.push(false);
+                    open.push(Open::Nothing);
                 }
             }
             Event::End(TagEnd::Link) | Event::End(TagEnd::Image) => {
-                if open.pop().unwrap_or(false) {
+                if matches!(open.pop(), Some(Open::Anchor)) {
                     events.push(Event::InlineHtml(CowStr::from("</a>")));
                 }
             }
@@ -333,6 +409,31 @@ mod tests {
         assert!(h.contains("href=\"https://example.com/c.png\""));
         let h = render_markdown("![pixel](data:image/png;base64,AAAA)");
         assert!(!h.contains("<img") && !h.contains("data:"));
+    }
+
+    #[test]
+    fn file_markdown_shows_drive_images_and_links() {
+        let view = |p: &str| format!("/watch/w/c/ch/file?path={p}");
+        let raw = |p: &str| format!("/watch/w/c/ch/raw?path={p}");
+        let links = DriveLinks {
+            doc_path: "docs/design.md",
+            view: &view,
+            raw: &raw,
+        };
+        let h = render_file_markdown(
+            "![A *big* \"one\"](diagrams/a.svg)\n\n[fs](../fs.md#x) ![ext](https://e.com/x.png) ![d](data:image/png;base64,AA)",
+            &links,
+        );
+        assert!(h.contains(
+            "<a class=\"fig\" href=\"/watch/w/c/ch/file?path=docs/diagrams/a.svg\"><img src=\"/watch/w/c/ch/raw?path=docs/diagrams/a.svg\" alt=\"A big &quot;one&quot;\" loading=\"lazy\"></a>"
+        ), "{h}");
+        assert!(h.contains("href=\"/watch/w/c/ch/file?path=fs.md\""), "{h}");
+        // Off-site images stay links; data URIs vanish.
+        assert!(h.contains("href=\"https://e.com/x.png\""));
+        assert!(!h.contains("src=\"https://") && !h.contains("data:"));
+        assert_eq!(h.matches("<img").count(), 1);
+        // A message never resolves drive paths.
+        assert!(!render_markdown("![a](diagrams/a.svg)").contains("<img"));
     }
 
     #[test]

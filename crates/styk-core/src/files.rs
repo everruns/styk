@@ -105,6 +105,86 @@ pub fn under(path: &str, prefix: &str) -> bool {
         || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
 
+/// Where a link in a channel's Markdown file points inside the same channel's
+/// drive: `href` read against the folder `doc_path` sits in, like a browser
+/// reads a relative URL. `../` stops at the drive's root, a leading `/` starts
+/// there, and a query or fragment is dropped. Anything with a scheme
+/// (`https:`, `data:`, `javascript:`), a host (`//x`), or only a fragment is
+/// not a drive path.
+pub fn resolve_link(doc_path: &str, href: &str) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty() || href.starts_with('#') || href.starts_with("//") || href.contains('\\') {
+        return None;
+    }
+    if url::Url::parse(href).is_ok() {
+        return None;
+    }
+    let folder = match doc_path.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/"),
+        None => String::new(),
+    };
+    let base = url::Url::parse(&format!("styk-drive://drive/{folder}")).ok()?;
+    let joined = base.join(href).ok()?;
+    if joined.scheme() != "styk-drive" || joined.host_str() != Some("drive") {
+        return None;
+    }
+    let path = percent_decode(joined.path())?;
+    normalize_path(&path).ok()
+}
+
+/// `%XX` escapes back to UTF-8; `None` when they do not decode to it.
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Whether text bytes are an SVG document: optional BOM, XML declaration,
+/// comments and doctype, then an `<svg` element. Watch shows such a file as an
+/// image (never as a page: it is served under a sandbox CSP, so no script in
+/// it runs).
+pub fn sniff_svg(b: &[u8]) -> bool {
+    let head = &b[..b.len().min(4096)];
+    let Ok(text) =
+        std::str::from_utf8(head).or_else(|e| std::str::from_utf8(&head[..e.valid_up_to()]))
+    else {
+        return false;
+    };
+    let mut t = text.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        if let Some(rest) = t.strip_prefix("<?") {
+            let Some(end) = rest.find("?>") else {
+                return false;
+            };
+            t = rest[end + 2..].trim_start();
+        } else if let Some(rest) = t.strip_prefix("<!--") {
+            let Some(end) = rest.find("-->") else {
+                return false;
+            };
+            t = rest[end + 3..].trim_start();
+        } else if let Some(rest) = t.strip_prefix("<!") {
+            let Some(end) = rest.find('>') else {
+                return false;
+            };
+            t = rest[end + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    t.starts_with("<svg") && t[4..].starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/')
+}
+
 /// The last segment.
 pub fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
@@ -883,6 +963,54 @@ pub fn byte_range(header: Option<&str>, len: usize) -> ByteRange {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn links_resolve_against_the_documents_folder() {
+        let r = |doc, href| super::resolve_link(doc, href);
+        assert_eq!(
+            r("design.md", "diagrams/a.svg").as_deref(),
+            Some("diagrams/a.svg")
+        );
+        assert_eq!(
+            r("design.md", "./diagrams/a.svg").as_deref(),
+            Some("diagrams/a.svg")
+        );
+        assert_eq!(
+            r("notes/x/plan.md", "../img/a.png").as_deref(),
+            Some("notes/img/a.png")
+        );
+        assert_eq!(r("notes/plan.md", "/top.png").as_deref(), Some("top.png"));
+        assert_eq!(
+            r("notes/plan.md", "a%20b.png?x=1#y").as_deref(),
+            Some("notes/a b.png")
+        );
+        // `..` stops at the drive's root.
+        assert_eq!(r("plan.md", "../../a.png").as_deref(), Some("a.png"));
+        for bad in [
+            "https://example.com/a.png",
+            "data:image/png;base64,AAAA",
+            "javascript:alert(1)",
+            "//evil.example/a.png",
+            "#section",
+            "",
+            "notes/",
+        ] {
+            assert_eq!(r("notes/plan.md", bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn svg_is_sniffed_from_its_bytes() {
+        assert!(super::sniff_svg(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
+        ));
+        assert!(super::sniff_svg(
+            b"\xef\xbb\xbf<?xml version=\"1.0\"?>\n<!-- hi -->\n<!DOCTYPE svg>\n<svg>"
+        ));
+        assert!(!super::sniff_svg(b"<html><svg></svg></html>"));
+        assert!(!super::sniff_svg(b"<svgfoo>"));
+        assert!(!super::sniff_svg(b"plain text"));
+    }
+
     #[test]
     fn byte_ranges_a_player_sends() {
         use ByteRange::*;
