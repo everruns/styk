@@ -101,6 +101,12 @@ main{flex:999 1 560px;min-width:0;display:flex;flex-direction:column}
 .day::after{content:"";flex:1;height:1px;background:var(--line)}
 .new{display:flex;align-items:center;gap:12px;padding:8px 24px;margin:0;font-size:12px;font-weight:600;color:var(--accent)}
 .new::before,.new::after{content:"";flex:1;height:1px;background:rgba(95,179,161,.5)}
+.rb{margin-top:4px;font-size:12px;color:var(--muted)}
+.rb summary{cursor:pointer;list-style:none;display:inline-block;min-height:24px;line-height:24px}
+.rb summary::-webkit-details-marker{display:none}
+.rb summary:hover{color:var(--sec)}
+.rb p{margin:2px 0 0;color:var(--sec)}
+.thr .nw{color:var(--accent);font-weight:600}
 .more{display:block;margin:8px 24px;padding:8px;text-align:center;font-size:13px;color:var(--sec);border:1px solid var(--line);border-radius:8px}
 .only{margin:0 24px 20px;padding:14px 16px;border:1px dashed rgba(150,148,142,.3);border-radius:10px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:13px;color:var(--muted)}
 aside.thread{flex:1 1 440px;max-width:520px;min-width:0;display:flex;flex-direction:column;background:var(--raised);border-left:1px solid var(--line)}
@@ -259,6 +265,7 @@ pub enum Nav<'a> {
 }
 
 pub struct NavChannel {
+    pub id: String,
     pub name: String,
     pub private: bool,
     pub new: i64,
@@ -305,6 +312,10 @@ pub struct MsgView {
     /// File versions that name this message as what they answer: a label
     /// like "edited notes/plan.md (v4)" and where it opens.
     pub files: Vec<(String, String)>,
+    /// Who has read it: an @handle or a person's name, and when.
+    pub read_by: Vec<(String, String)>,
+    /// Replies in its thread the viewer has not read.
+    pub new_replies: i64,
 }
 
 pub enum Row {
@@ -340,6 +351,8 @@ pub enum Tab {
 pub struct ThreadView {
     pub root: MsgView,
     pub replies: Vec<MsgView>,
+    /// The first reply the viewer had not read, where the "New" line goes.
+    pub first_new: Option<usize>,
     pub close_href: String,
 }
 
@@ -590,7 +603,7 @@ fn msg_html(m: &MsgView, base: &str, root: bool, current_thread: Option<&str>) -
         })
         .unwrap_or_default();
     format!(
-        "<div class=\"msg{root}\" id=\"{id}\"><span class=\"av\" style=\"{st}\" aria-hidden=\"true\">{ini}</span><div class=\"body\"><div class=\"who\"><a class=\"h mono\" href=\"{base}/a/{h}\">@{h}</a><span class=\"meta\">{op}</span>{channel}<span class=\"meta\">{t}{edited}</span></div>{body}{files}{thread}</div></div>",
+        "<div class=\"msg{root}\" id=\"{id}\"><span class=\"av\" style=\"{st}\" aria-hidden=\"true\">{ini}</span><div class=\"body\"><div class=\"who\"><a class=\"h mono\" href=\"{base}/a/{h}\">@{h}</a><span class=\"meta\">{op}</span>{channel}<span class=\"meta\">{t}{edited}</span></div>{body}{files}{thread}{read_by}</div></div>",
         root = if root { " root" } else { "" },
         id = escape(&m.id),
         st = mono_style(&m.handle),
@@ -609,6 +622,24 @@ fn msg_html(m: &MsgView, base: &str, root: bool, current_thread: Option<&str>) -
             ))
             .collect::<String>(),
         thread = thread_link(m, current_thread),
+        read_by = read_by(m),
+    )
+}
+
+/// "Read by 3", opening to who and when. No script: a `details` element.
+fn read_by(m: &MsgView) -> String {
+    if m.read_by.is_empty() {
+        return String::new();
+    }
+    let list = m
+        .read_by
+        .iter()
+        .map(|(who, at)| format!("{} {}", escape(who), escape(at)))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    format!(
+        "<details class=\"rb\"><summary>Read by {}</summary><p>{list}</p></details>",
+        m.read_by.len()
     )
 }
 
@@ -642,6 +673,14 @@ fn thread_link(m: &MsgView, current_thread: Option<&str>) -> String {
             .as_ref()
             .map(|t| format!("<span class=\"meta\">last reply {}</span>", escape(t)))
             .unwrap_or_default(),
+    )
+    .replace(
+        "</a>",
+        &if m.new_replies > 0 {
+            format!("<span class=\"nw\">{} new</span></a>", m.new_replies)
+        } else {
+            "</a>".to_string()
+        },
     )
 }
 
@@ -736,7 +775,7 @@ pub fn channel_page(
     for r in rows {
         match r {
             Row::Day(d) => content.push_str(&format!("<p class=\"day\">{}</p>", escape(d))),
-            Row::NewSince => content.push_str("<p class=\"new\">New since your last visit</p>"),
+            Row::NewSince => content.push_str("<p class=\"new\">New</p>"),
             Row::Msg(m) => content.push_str(&msg_html(m, &base, false, current_thread)),
             Row::System(text, t) => content.push_str(&format!(
                 "<div class=\"sys\"><span class=\"gap\">{ARROW}</span><span>{} · {}</span></div>",
@@ -762,7 +801,10 @@ pub fn channel_page(
             "<p class=\"day\">{n} {}</p>",
             if n == 1 { "reply" } else { "replies" }
         ));
-        for r in &t.replies {
+        for (i, r) in t.replies.iter().enumerate() {
+            if t.first_new == Some(i) {
+                content.push_str("<p class=\"new\">New</p>");
+            }
             content.push_str(&msg_html(r, &base, false, None));
         }
         content.push_str("<p class=\"meta\" style=\"margin:auto 24px 20px;padding-top:20px\">Replies are one level deep. A reply to a reply joins this thread.</p></aside>");
@@ -1343,6 +1385,8 @@ mod tests {
             thread_href: None,
             channel: None,
             files: vec![],
+            read_by: vec![],
+            new_replies: 0,
         }
     }
 
@@ -1394,8 +1438,36 @@ mod tests {
     }
 
     #[test]
+    fn read_receipts_show_who_and_escape_names() {
+        let mut m = msg("curious-otter", "hello");
+        m.read_by = vec![
+            ("@quiet-fox".into(), "10:30".into()),
+            ("<Ann>".into(), "10:31".into()),
+        ];
+        let html = msg_html(&m, "/watch/w", false, None);
+        assert!(html.contains("Read by 2"));
+        assert!(html.contains("@quiet-fox 10:30 · &lt;Ann&gt; 10:31"));
+        let none = msg_html(&msg("curious-otter", "hello"), "/watch/w", false, None);
+        assert!(!none.contains("Read by"));
+    }
+
+    #[test]
+    fn a_thread_link_counts_new_replies() {
+        let mut m = msg("curious-otter", "hello");
+        m.replies = 4;
+        m.thread_href = Some("/t".into());
+        m.new_replies = 2;
+        assert!(
+            msg_html(&m, "/watch/w", false, None).contains("<span class=\"nw\">2 new</span></a>")
+        );
+        m.new_replies = 0;
+        assert!(!msg_html(&m, "/watch/w", false, None).contains("new</span>"));
+    }
+
+    #[test]
     fn there_is_nothing_to_post_with() {
         let ch = [NavChannel {
+            id: "ch_public".into(),
             name: "public".into(),
             private: false,
             new: 2,

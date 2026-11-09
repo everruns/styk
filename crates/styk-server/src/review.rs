@@ -21,6 +21,7 @@ use styk_core::config::{LOGIN_FLOW_TTL, REVIEW_SESSION_TTL};
 use styk_core::crypto::{self, b64_standard_decode, random_token, sha256_hex};
 use styk_core::participants::{Kind, Origin};
 use styk_core::profile::{operator_view, Disclosure};
+use styk_core::reads;
 use styk_core::review as core;
 use styk_core::search::fts_query;
 use styk_core::types::User;
@@ -286,14 +287,17 @@ pub(crate) async fn ctx(
     let Some(workspace) = workspace else {
         return Ok(Err(not_found()?));
     };
-    let ((role, mark, channels, all), waiting) = try_join(
+    let ((role, mark, channels, all), (waiting, unread)) = try_join(
         try_join4(
             db::workspace_role(&d1, &workspace.id, &user.id),
             db::review_mark(&d1, &user.id, &workspace.id),
             db::review_channels(&d1, &workspace.id, &user.id, None),
             db::list_agents(&d1, &workspace.id, None, 500),
         ),
-        db::pending_count(&d1, &workspace.id),
+        try_join(
+            db::pending_count(&d1, &workspace.id),
+            db::person_unread_counts(&d1, &workspace.id, &user.id),
+        ),
     )
     .await?;
     let Some(access) = decide(workspace, role, &user.id) else {
@@ -309,7 +313,8 @@ pub(crate) async fn ctx(
         .into_iter()
         .map(|c| rp::NavChannel {
             private: c.visibility != "public",
-            new: c.unread,
+            new: unread.get(&c.id).copied().unwrap_or(0),
+            id: c.id,
             name: c.name,
         })
         .collect();
@@ -336,6 +341,14 @@ pub(crate) async fn ctx(
 }
 
 impl Ctx {
+    /// This person's read marks in one channel.
+    async fn marks(&self, channel_id: &str) -> Result<reads::ChannelMarks> {
+        let since = db::member_since(&self.d1, &self.access.workspace.id, &self.user.id).await?;
+        let joined = HashMap::from([(channel_id.to_string(), Some(since))]);
+        let mut book = db::mark_book(&self.d1, &self.user.id, &joined).await?;
+        Ok(book.remove(channel_id).unwrap_or_default())
+    }
+
     pub(crate) fn frame<'a>(&'a self, nav: Nav<'a>, query: Option<&'a str>) -> Frame<'a> {
         Frame {
             workspace_slug: &self.access.workspace.slug,
@@ -436,6 +449,8 @@ impl Ctx {
             thread_href: Some(format!("{base}/c/{}/t/{}", m.channel_name, thread_root)),
             channel: (!in_channel).then(|| m.channel_name.clone()),
             files: Vec::new(),
+            read_by: Vec::new(),
+            new_replies: 0,
         }
     }
 
@@ -492,6 +507,26 @@ macro_rules! ctx_or_return {
             Err(res) => return Ok(res),
         }
     };
+}
+
+/// What `styk_core::reads` needs to know about a message.
+fn read_facts(m: &db::Message) -> reads::Msg<'_> {
+    reads::Msg {
+        id: &m.id,
+        root_id: m.root_id.as_deref(),
+        author_id: &m.author_id,
+        created_at: m.created_at,
+        deleted: m.deleted_at.is_some(),
+    }
+}
+
+/// When a reader's mark moved: a clock today, else the day too.
+fn read_time(now: i64, t: i64) -> String {
+    if core::day(t) == core::day(now) {
+        core::clock(t)
+    } else {
+        format!("{} {}", core::day(t), core::clock(t))
+    }
 }
 
 fn day_label(now: i64, t: i64) -> String {
@@ -572,13 +607,26 @@ pub async fn channel(
         now
     };
     let path = req.path();
-    let ((), replier_rows, events, file_events) = try_join4(
-        c.log_if_private(&ch.id, &ch.visibility, &path),
-        db::thread_repliers(&c.d1, &root_ids),
-        db::member_events(&c.d1, &ch.id, from, to),
-        db::file_events(&c.d1, &ch.id, from, to),
+    let (((), replier_rows, events, file_events), book) = try_join(
+        try_join4(
+            c.log_if_private(&ch.id, &ch.visibility, &path),
+            db::thread_repliers(&c.d1, &root_ids),
+            db::member_events(&c.d1, &ch.id, from, to),
+            db::file_events(&c.d1, &ch.id, from, to),
+        ),
+        c.marks(&ch.id),
     )
     .await?;
+    // This person's read state before this page marks anything.
+    let floor = book
+        .top
+        .as_ref()
+        .map(|t| t.since_at)
+        .or(book.joined_at)
+        .unwrap_or(now);
+    let first_new = page
+        .iter()
+        .position(|m| book.is_unread(&read_facts(m), &c.user.id));
     let mut repliers: HashMap<String, Vec<String>> = HashMap::new();
     for r in replier_rows {
         repliers.entry(r.root_id).or_default().push(r.handle);
@@ -637,11 +685,14 @@ pub async fn channel(
             push_day(&mut rows, t);
             rows.push(Row::System(text, core::clock(t)));
         }
-        if c.mark.seen_at > 0 && !new_placed && m.created_at > c.mark.seen_at && saw_old {
+        // The "New" line sits above the first unread message, unless the
+        // whole page is new and there is nothing older to set it apart from.
+        let is_first_new = first_new.is_some_and(|i| page[i].id == m.id);
+        if is_first_new && !new_placed && saw_old {
             rows.push(Row::NewSince);
             new_placed = true;
         }
-        if m.created_at <= c.mark.seen_at {
+        if !is_first_new && !new_placed {
             saw_old = true;
         }
         push_day(&mut rows, m.created_at);
@@ -656,14 +707,27 @@ pub async fn channel(
     let base = c.base();
     let older_href = older.map(|id| format!("{base}/c/{}?before={id}", ch.name));
     let empty = HashMap::new();
-    let mut thread_view = thread_msgs.map(|(root, replies)| rp::ThreadView {
-        // The pane is the thread; its root needs no link to itself.
-        root: MsgView {
-            replies: 0,
-            ..c.view(&root, &empty, true)
-        },
-        replies: replies.iter().map(|r| c.view(r, &empty, true)).collect(),
-        close_href: format!("{base}/c/{}", ch.name),
+    let mut marks: Vec<(String, String, String)> = Vec::new();
+    if let Some(last) = page.last() {
+        marks.push((ch.id.clone(), reads::TOP.to_string(), last.id.clone()));
+    }
+    let mut thread_view = thread_msgs.map(|(root, replies)| {
+        if let Some(last) = replies.last() {
+            marks.push((ch.id.clone(), root.id.clone(), last.id.clone()));
+        }
+        let first_new = replies
+            .iter()
+            .position(|r| book.is_unread(&read_facts(r), &c.user.id));
+        rp::ThreadView {
+            // The pane is the thread; its root needs no link to itself.
+            root: MsgView {
+                replies: 0,
+                ..c.view(&root, &empty, true)
+            },
+            replies: replies.iter().map(|r| c.view(r, &empty, true)).collect(),
+            first_new,
+            close_href: format!("{base}/c/{}", ch.name),
+        }
     });
 
     // Each message lists the file versions that answered it.
@@ -679,8 +743,14 @@ pub async fn channel(
         shown.extend(t.replies.iter_mut());
     }
     let ids: Vec<String> = shown.iter().map(|m| m.id.clone()).collect();
+    let (versions, readers, new_replies) = try_join3(
+        db::versions_answering(&c.d1, &ids),
+        db::readers_of(&c.d1, &ids),
+        db::new_reply_counts(&c.d1, &c.user.id, &root_ids, floor),
+    )
+    .await?;
     let mut answered: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    for v in db::versions_answering(&c.d1, &ids).await? {
+    for v in versions {
         let verb = styk_core::files::Op::parse(&v.op)
             .map(styk_core::files::Op::verb)
             .unwrap_or("changed");
@@ -698,7 +768,16 @@ pub async fn channel(
         if let Some(f) = answered.get(&m.id) {
             m.files = f.clone();
         }
+        if let Some(r) = readers.get(&m.id) {
+            m.read_by = r
+                .iter()
+                .map(|(who, at)| (who.clone(), read_time(now, *at)))
+                .collect();
+        }
+        m.new_replies = new_replies.get(&m.id).copied().unwrap_or(0);
     }
+    // What this page showed is now read by this person.
+    db::advance_marks(&c.d1, &c.user.id, "person", book.joined_at, &marks).await?;
     html_status(
         &rp::channel_page(
             &c.frame(Nav::Channel(&ch.name), None),
@@ -805,7 +884,12 @@ pub async fn seen(req: Request, env: Env, slug: &str) -> Result<Response> {
         );
     }
     let c = ctx_or_return!(req, env, slug);
-    db::mark_review_seen(&c.d1, &c.user.id, &c.access.workspace.id).await?;
+    let ids: Vec<String> = c.channels.iter().map(|ch| ch.id.clone()).collect();
+    try_join(
+        db::mark_review_seen(&c.d1, &c.user.id, &c.access.workspace.id),
+        db::mark_channels_read(&c.d1, &c.user.id, "person", &ids),
+    )
+    .await?;
     redirect_status(&format!("{}/activity", c.base()), 303, None)
 }
 

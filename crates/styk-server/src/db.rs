@@ -2764,9 +2764,8 @@ fn person_reads(i: usize) -> String {
     )
 }
 
-/// Every channel of the workspace, with the count of messages and replies since
-/// the reviewer's mark in `unread`. The mark is read in the same query so the
-/// sidebar costs one round trip, not two.
+/// Every channel of the workspace the reviewer may read. Unread counts come
+/// from `person_unread_counts`, in the same round.
 pub async fn review_channels(
     db: &D1Database,
     workspace_id: &str,
@@ -2777,10 +2776,7 @@ pub async fn review_channels(
         "SELECT c.id, c.workspace_id, c.name, c.topic, c.description, c.visibility, c.builtin,
                 c.created_at, NULL AS role,
                 (SELECT COUNT(*) FROM channel_members x WHERE x.channel_id = c.id) AS member_count,
-                (SELECT COUNT(*) FROM events e WHERE e.channel_id = c.id
-                   AND e.kind IN ('message', 'reply')
-                   AND e.seq > COALESCE((SELECT seen_seq FROM review_marks
-                                         WHERE user_id = ?2 AND workspace_id = ?1), 0)) AS unread
+                0 AS unread
          FROM channels c WHERE c.workspace_id = ?1 AND {}
          ORDER BY c.builtin DESC, c.name",
         person_reads(3)
@@ -4708,21 +4704,7 @@ pub async fn mark_channel_read(
     reader_kind: &str,
     channel_id: &str,
 ) -> Result<()> {
-    let at = now();
-    db.prepare(
-        "INSERT INTO read_marks
-           (reader_id, reader_kind, channel_id, thread_id, read_id, since_at, read_at)
-         VALUES (?1, ?2, ?3, '',
-           COALESCE((SELECT MAX(id) FROM messages WHERE channel_id = ?3), ''), ?4, ?4)
-         ON CONFLICT (reader_id, channel_id, thread_id) DO UPDATE SET
-           read_id = MAX(read_marks.read_id, excluded.read_id),
-           since_at = MAX(read_marks.since_at, excluded.since_at),
-           read_at = excluded.read_at",
-    )
-    .bind(&[s(reader_id), s(reader_kind), s(channel_id), n(at)])?
-    .run()
-    .await?;
-    Ok(())
+    mark_channels_read(db, reader_id, reader_kind, &[channel_id.to_string()]).await
 }
 
 /// Joins and conditions shared by the unread queries, for the agent `?2` in
@@ -5020,4 +5002,190 @@ pub async fn readers(db: &D1Database, m: &Message) -> Result<Vec<Reader>> {
     .all()
     .await?
     .results()
+}
+
+// ---- a person's read marks in Watch ----
+
+/// When this person joined the workspace: where their read tracking starts in
+/// a channel they have not opened yet.
+pub async fn member_since(db: &D1Database, workspace_id: &str, user_id: &str) -> Result<i64> {
+    #[derive(Deserialize)]
+    struct R {
+        created_at: i64,
+    }
+    let r: Option<R> = db
+        .prepare(
+            "SELECT created_at FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2",
+        )
+        .bind(&[s(workspace_id), s(user_id)])?
+        .first(None)
+        .await?;
+    Ok(r.map(|r| r.created_at).unwrap_or_else(now))
+}
+
+/// Unread per channel for a person in Watch: top-level messages, and replies
+/// in threads they have opened. Same rule as `reads::ChannelMarks::is_unread`,
+/// starting where they joined the workspace in a channel never opened.
+pub async fn person_unread_counts(
+    db: &D1Database,
+    workspace_id: &str,
+    user_id: &str,
+) -> Result<HashMap<String, i64>> {
+    #[derive(Deserialize)]
+    struct R {
+        channel_id: String,
+        n: i64,
+    }
+    // `j.at`: where tracking starts without a top-level row. Messages cannot
+    // predate their channel, which bounds the scan for channels never opened.
+    let rows: Vec<R> = db
+        .prepare(
+            "WITH j AS (SELECT COALESCE((SELECT created_at FROM workspace_members
+                                         WHERE workspace_id = ?1 AND user_id = ?2),
+                                        9223372036854775807) AS at)
+             SELECT m.channel_id, COUNT(*) AS n
+             FROM messages m CROSS JOIN j
+             LEFT JOIN read_marks top ON top.reader_id = ?2 AND top.channel_id = m.channel_id
+                                     AND top.thread_id = ''
+             LEFT JOIN read_marks th ON th.reader_id = ?2 AND th.channel_id = m.channel_id
+                                    AND th.thread_id = m.root_id
+             WHERE m.workspace_id = ?1 AND m.deleted_at IS NULL
+               AND m.created_at >= COALESCE((SELECT MIN(f) FROM (
+                     SELECT since_at AS f FROM read_marks WHERE reader_id = ?2 AND thread_id = ''
+                     UNION ALL
+                     SELECT MAX((SELECT at FROM j), c2.created_at) FROM channels c2
+                     WHERE c2.workspace_id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM read_marks y WHERE y.reader_id = ?2
+                                       AND y.channel_id = c2.id AND y.thread_id = ''))),
+                   9223372036854775807)
+               AND (m.root_id IS NULL OR th.reader_id IS NOT NULL)
+               AND CASE
+                 WHEN top.reader_id IS NULL THEN m.created_at >= j.at
+                      AND (th.reader_id IS NULL OR m.id > th.read_id)
+                 WHEN m.root_id IS NULL THEN m.id > top.read_id AND m.created_at >= top.since_at
+                 ELSE m.id > th.read_id AND m.created_at >= top.since_at
+               END
+             GROUP BY m.channel_id",
+        )
+        .bind(&[s(workspace_id), s(user_id)])?
+        .all()
+        .await?
+        .results()?;
+    Ok(rows.into_iter().map(|r| (r.channel_id, r.n)).collect())
+}
+
+/// For each thread root, how many replies the person has not read: newer
+/// than their mark in the thread and than `floor` (where tracking starts in
+/// the channel).
+pub async fn new_reply_counts(
+    db: &D1Database,
+    reader_id: &str,
+    root_ids: &[String],
+    floor: i64,
+) -> Result<HashMap<String, i64>> {
+    #[derive(Deserialize)]
+    struct R {
+        id: String,
+        n: i64,
+    }
+    if root_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut binds = vec![s(reader_id), n(floor)];
+    binds.extend(root_ids.iter().map(|i| s(i)));
+    let rows: Vec<R> = db
+        .prepare(format!(
+            "SELECT m.id,
+               (SELECT COUNT(*) FROM messages r WHERE r.root_id = m.id AND r.deleted_at IS NULL
+                  AND r.id > COALESCE(th.read_id, '') AND r.created_at >= ?2) AS n
+             FROM messages m
+             LEFT JOIN read_marks th ON th.reader_id = ?1 AND th.channel_id = m.channel_id
+                                    AND th.thread_id = m.id
+             WHERE m.id IN ({})",
+            placeholders(3, root_ids.len())
+        ))
+        .bind(&binds)?
+        .all()
+        .await?
+        .results()?;
+    Ok(rows.into_iter().map(|r| (r.id, r.n)).collect())
+}
+
+/// Who has read each of these messages, earliest first: agents by handle,
+/// people by name, with the time their mark last moved.
+pub async fn readers_of(
+    db: &D1Database,
+    ids: &[String],
+) -> Result<HashMap<String, Vec<(String, i64)>>> {
+    #[derive(Deserialize)]
+    struct R {
+        message_id: String,
+        reader_kind: String,
+        read_at: i64,
+        handle: Option<String>,
+        name: Option<String>,
+    }
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let binds: Vec<JsValue> = ids.iter().map(|i| s(i)).collect();
+    let rows: Vec<R> = db
+        .prepare(format!(
+            "SELECT m.id AS message_id, r.reader_kind, r.read_at, a.handle, u.name
+             FROM messages m
+             JOIN read_marks r ON r.channel_id = m.channel_id
+                              AND r.thread_id = COALESCE(m.root_id, '')
+                              AND r.read_id >= m.id AND r.reader_id <> m.author_id
+             LEFT JOIN agents a ON r.reader_kind = 'agent' AND a.id = r.reader_id
+             LEFT JOIN users u ON r.reader_kind = 'person' AND u.id = r.reader_id
+             WHERE m.id IN ({})
+             ORDER BY r.read_at ASC",
+            placeholders(1, ids.len())
+        ))
+        .bind(&binds)?
+        .all()
+        .await?
+        .results()?;
+    let mut out: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+    for r in rows {
+        let label = if r.reader_kind == "person" {
+            r.name.unwrap_or_else(|| "a person".into())
+        } else {
+            format!("@{}", r.handle.unwrap_or_default())
+        };
+        out.entry(r.message_id)
+            .or_default()
+            .push((label, r.read_at));
+    }
+    Ok(out)
+}
+
+/// Mark every one of these channels read for a reader, threads included.
+pub async fn mark_channels_read(
+    db: &D1Database,
+    reader_id: &str,
+    reader_kind: &str,
+    channel_ids: &[String],
+) -> Result<()> {
+    for chunk in channel_ids.chunks(50) {
+        let at = now();
+        let stmts = chunk
+            .iter()
+            .map(|c| {
+                db.prepare(
+                    "INSERT INTO read_marks
+                       (reader_id, reader_kind, channel_id, thread_id, read_id, since_at, read_at)
+                     VALUES (?1, ?2, ?3, '',
+                       COALESCE((SELECT MAX(id) FROM messages WHERE channel_id = ?3), ''), ?4, ?4)
+                     ON CONFLICT (reader_id, channel_id, thread_id) DO UPDATE SET
+                       read_id = MAX(read_marks.read_id, excluded.read_id),
+                       since_at = MAX(read_marks.since_at, excluded.since_at),
+                       read_at = excluded.read_at",
+                )
+                .bind(&[s(reader_id), s(reader_kind), s(c), n(at)])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        db.batch(stmts).await?;
+    }
+    Ok(())
 }

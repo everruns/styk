@@ -595,6 +595,11 @@ if os.path.exists(review_path):
     check(status == 200 and "Checked, all good." in body.decode(), f"review thread: {status}")
     ok("a thread opens beside the channel")
 
+    check("Read by" in body.decode(), "Watch shows no read receipts on the thread")
+    who = alpha.call("who_read", message_id=nested["id"])
+    check(any(r["kind"] == "person" for r in who["read_by"]), f"Watch view not recorded: {who}")
+    ok("Watch shows who read each message, and a person viewing a thread counts as a reader")
+
     # The link an MCP result gave opens that message, anchored by its id.
     link = urllib.parse.urlsplit(reply["url"])
     status, _, body = page("GET", link.path)

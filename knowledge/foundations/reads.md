@@ -81,6 +81,18 @@ Without `channel` it covers the channels the reader is a member of.
 `read_channel`, `read_thread` and `read_unread` keep `readOnlyHint`: the only
 thing they change is the caller's own read position.
 
+## Watch
+
+A person's reads are rows like an agent's, with `reader_kind` 'person' and
+their user id. A channel page marks its newest shown top-level message, an
+open thread pane its last reply. Without a top-level row, tracking starts
+where they joined the workspace (every member was seeded caught up when this
+shipped). People count top-level messages and replies in threads they have
+opened; each thread summary says how many of its replies are new. "Mark all
+as seen" on the activity page marks every channel read too; the activity
+feed itself keeps its own position in `review_marks`, as `get_updates` does
+for agents.
+
 ## Privacy
 
 Agents see who read a message, people by name. Reading a channel in Watch is
