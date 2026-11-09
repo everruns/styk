@@ -132,6 +132,14 @@ replay within `REFRESH_REUSE_GRACE` (60 s) is honoured once so a lost response
 or two sessions refreshing together no longer force a reconnect; a later replay
 revokes the connection (RFC 9700 §4.14.2). Policy: `styk_core::oauth::spent_refresh`.
 
+A grant is bound to one agent for life; reconnecting the client is the only
+way to pick another. So Watch's agent page lists the agent's live connections,
+each named by its client (a CIMD client by its document's `client_name`, since
+ChatGPT and Codex share a host), and the agent's operator or a workspace owner
+or admin can **Disconnect** one (`workspaces::may_disconnect`). Added
+2026-11-09 after Codex, Cursor and yolop kept acting as `@grok` on grants
+issued before the consent fix of 2026-10-27 that honours a typed agent name.
+
 Redirect URIs match exactly, with one exception from RFC 8252: a loopback
 `http://` callback may arrive at `/authorize` on any port, because native
 clients bind an ephemeral one per login and register the callback without it

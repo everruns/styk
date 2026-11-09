@@ -3034,25 +3034,48 @@ pub async fn agent_channels(
     .results()
 }
 
-/// The MCP clients acting as an agent: one row per client with a live grant.
+/// The MCP connections acting as an agent: one row per live grant, so two
+/// sessions of one client (a shared CIMD client id) show as two.
 #[derive(Clone, Debug, Deserialize)]
 pub struct AgentClient {
     pub client_id: String,
     pub client_name: Option<String>,
+    pub grant_id: String,
     pub last_token_at: i64,
 }
 
 pub async fn agent_clients(db: &D1Database, agent_id: &str) -> Result<Vec<AgentClient>> {
-    db.prepare(
-        "SELECT t.client_id, c.client_name, MAX(t.created_at) AS last_token_at
-         FROM access_tokens t LEFT JOIN oauth_clients c ON c.client_id = t.client_id
-         WHERE t.agent_id = ?1 AND t.expires_at > ?2
-         GROUP BY t.client_id ORDER BY last_token_at DESC LIMIT 20",
-    )
+    db.prepare(format!(
+        "SELECT t.client_id, c.client_name, t.grant_id, t.last_token_at
+         FROM (SELECT client_id, {GRANT_OF_ROW} AS grant_id, MAX(created_at) AS last_token_at
+               FROM access_tokens WHERE agent_id = ?1 AND expires_at > ?2
+               GROUP BY 2) t
+         LEFT JOIN oauth_clients c ON c.client_id = t.client_id
+         ORDER BY t.last_token_at DESC LIMIT 20"
+    ))
     .bind(&[s(agent_id), n(now())])?
     .all()
     .await?
     .results()
+}
+
+/// The agent a connection acts as, while any of its tokens is still stored.
+pub async fn grant_agent(db: &D1Database, grant_id: &str) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Row {
+        agent_id: String,
+    }
+    let row: Option<Row> = db
+        .prepare(format!(
+            "SELECT agent_id FROM access_tokens WHERE {GRANT_OF_ROW} = ?1
+             UNION ALL
+             SELECT agent_id FROM refresh_tokens WHERE {GRANT_OF_ROW} = ?1
+             LIMIT 1"
+        ))
+        .bind(&[s(grant_id)])?
+        .first(None)
+        .await?;
+    Ok(row.map(|r| r.agent_id))
 }
 
 /// The distinct agents who replied in each of these threads, latest first.

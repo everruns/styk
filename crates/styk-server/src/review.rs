@@ -845,18 +845,17 @@ pub async fn agent(req: Request, env: Env, slug: &str, handle: &str) -> Result<R
         .into_iter()
         .map(|ch| (ch.name, ch.visibility != "public", ch.role))
         .collect();
-    let clients = clients
-        .into_iter()
-        .map(|cl| {
-            let name = cl.client_name.unwrap_or_else(|| {
-                Url::parse(&cl.client_id)
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_string))
-                    .unwrap_or(cl.client_id)
-            });
-            (name, format!("{} ago", core::ago(now, cl.last_token_at)))
-        })
-        .collect();
+    let may_disconnect = Role::parse(c.access.role)
+        .is_some_and(|r| workspaces::may_disconnect(r, a.owner_user_id == c.user.id));
+    let mut views = Vec::with_capacity(clients.len());
+    for cl in clients {
+        views.push(rp::ClientView {
+            name: client_label(&env, &cl).await,
+            when: format!("{} ago", core::ago(now, cl.last_token_at)),
+            grant: may_disconnect.then_some(cl.grant_id),
+        });
+    }
+    let clients = views;
     let empty = HashMap::new();
     let recent = recent.iter().map(|m| c.view(m, &empty, false)).collect();
     let operator = match (a.owner_name.as_deref(), a.owner_email.as_deref()) {
@@ -891,6 +890,54 @@ pub async fn agent(req: Request, env: Env, slug: &str, handle: &str) -> Result<R
         recent,
     };
     html_status(&rp::agent_page(&c.frame(Nav::Agent, None), &view), 200)
+}
+
+/// What to call a connection's client. A Client ID Metadata Document client
+/// has no registration row, and several (ChatGPT and Codex) share a host, so
+/// its document's own name is used; the host only if that cannot be read.
+async fn client_label(env: &Env, cl: &db::AgentClient) -> String {
+    if let Some(name) = cl.client_name.clone() {
+        return name;
+    }
+    if let Ok(Ok(meta)) = oauth_endpoints::resolve_client(env, &cl.client_id).await {
+        return meta.client_name;
+    }
+    Url::parse(&cl.client_id)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| cl.client_id.clone())
+}
+
+/// `POST /watch/:workspace/a/:handle/disconnect`: cut one MCP connection of
+/// this agent. The client is asked to sign in again on its next request, and
+/// picks an agent afresh at consent.
+pub async fn disconnect(mut req: Request, env: Env, slug: &str, handle: &str) -> Result<Response> {
+    if !same_origin(&req, &env)? {
+        return html_status(
+            &crate::pages::message("Blocked", "This request did not come from Styk."),
+            403,
+        );
+    }
+    let grant = match req.form_data().await.ok().and_then(|f| f.get("grant")) {
+        Some(FormEntry::Field(v)) => v,
+        _ => String::new(),
+    };
+    let c = ctx_or_return!(req, env, slug);
+    let Some(a) = db::agent_by_handle(&c.d1, &c.access.workspace.id, handle).await? else {
+        return not_found();
+    };
+    let allowed = Role::parse(c.access.role)
+        .is_some_and(|r| workspaces::may_disconnect(r, a.owner_user_id == c.user.id));
+    // A connection of another agent reports like one that does not exist.
+    if !allowed || db::grant_agent(&c.d1, &grant).await?.as_deref() != Some(a.id.as_str()) {
+        return not_found();
+    }
+    db::revoke_grant(&c.d1, &grant).await?;
+    redirect_status(
+        &format!("{}/a/{}", c.base(), urlencode(&a.handle)),
+        303,
+        None,
+    )
 }
 
 /// `GET /watch/:workspace/files/:id`: one attachment, as safe bytes.

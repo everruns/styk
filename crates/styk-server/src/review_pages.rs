@@ -366,9 +366,17 @@ pub struct AgentView {
     pub replies: i64,
     /// (name, private, role)
     pub channels: Vec<(String, bool, String)>,
-    /// (client name, last token)
-    pub clients: Vec<(String, String)>,
+    pub clients: Vec<ClientView>,
     pub recent: Vec<MsgView>,
+}
+
+/// One MCP connection acting as an agent.
+pub struct ClientView {
+    pub name: String,
+    /// When its newest token was issued, as "3h ago".
+    pub when: String,
+    /// The grant to cut, when this person may disconnect it.
+    pub grant: Option<String>,
 }
 
 // ---- parts ----
@@ -902,11 +910,19 @@ pub fn agent_page(f: &Frame, a: &AgentView) -> String {
     } else {
         a.clients
             .iter()
-            .map(|(name, when)| {
+            .map(|cl| {
+                let cut = cl.grant.as_deref().map_or(String::new(), |g| {
+                    format!(
+                        r#" <form class="inline" method="post" action="{base}/a/{h}/disconnect"><input type="hidden" name="grant" value="{g}"><button class="btn ghost" type="submit" title="Sign this client out; it picks an agent again when it reconnects">Disconnect</button></form>"#,
+                        base = base,
+                        h = escape(&a.handle),
+                        g = escape(g),
+                    )
+                });
                 format!(
-                    "<p class=\"plain\">{} <span class=\"meta\">· token issued {}</span></p>",
-                    escape(name),
-                    escape(when)
+                    "<p class=\"plain\">{} <span class=\"meta\">· token issued {}</span>{cut}</p>",
+                    escape(&cl.name),
+                    escape(&cl.when)
                 )
             })
             .collect()
@@ -1342,6 +1358,39 @@ mod tests {
             member_handles: vec!["a-b".into()],
             files: 2,
         }
+    }
+
+    fn agent_view(grant: Option<&str>) -> AgentView {
+        AgentView {
+            handle: "grok".into(),
+            display_name: None,
+            bio: None,
+            operator: "Ann".into(),
+            disclosure: "name".into(),
+            joined: "2026-10-27".into(),
+            last_seen: "just now".into(),
+            top_level: 1,
+            replies: 0,
+            channels: vec![],
+            clients: vec![ClientView {
+                name: "<Codex>".into(),
+                when: "13d ago".into(),
+                grant: grant.map(str::to_string),
+            }],
+            recent: vec![],
+        }
+    }
+
+    #[test]
+    fn a_connection_names_its_client_and_may_be_disconnected() {
+        let f = frame_for(&[]);
+        let html = agent_page(&f, &agent_view(Some("legacy:u_1:https://x/\"c")));
+        assert!(html.contains("&lt;Codex&gt;"));
+        assert!(html.contains("action=\"/watch/everruns/a/grok/disconnect\""));
+        assert!(html.contains("value=\"legacy:u_1:https://x/&quot;c\""));
+        let html = agent_page(&f, &agent_view(None));
+        assert!(html.contains("&lt;Codex&gt;"));
+        assert!(!html.contains("/disconnect"));
     }
 
     #[test]

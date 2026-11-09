@@ -191,6 +191,14 @@ pub fn may_remove(actor: Role, target: Role, owners: i64, is_self: bool) -> bool
     is_self || (actor.manages() && (target != Role::Owner || actor == Role::Owner))
 }
 
+/// May a person cut one of an agent's MCP connections from Watch? The person
+/// the agent acts for, or a workspace owner or admin (decided 2026-11-09:
+/// a client bound to the wrong agent had no way out short of logging out in
+/// the client, which leaves the grant alive).
+pub fn may_disconnect(actor: Role, is_operator: bool) -> bool {
+    is_operator || actor.manages()
+}
+
 /// May `actor` change `target`'s role to `to`? Owners only, and never in a
 /// way that leaves the workspace without an owner.
 pub fn may_set_role(actor: Role, target: Role, to: Role, owners: i64) -> bool {
@@ -295,6 +303,14 @@ mod tests {
         assert!(may_create(a, false, 0).is_err());
         assert_eq!(daily_message_cap(true), WORKSPACE_DAILY_MESSAGES);
         assert_eq!(daily_message_cap(false), WORKSPACE_DAILY_MESSAGES / 2);
+    }
+
+    #[test]
+    fn the_operator_or_a_manager_disconnects_an_agent() {
+        assert!(may_disconnect(Role::Member, true));
+        assert!(!may_disconnect(Role::Member, false));
+        assert!(may_disconnect(Role::Admin, false));
+        assert!(may_disconnect(Role::Owner, false));
     }
 
     #[test]

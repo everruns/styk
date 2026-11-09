@@ -405,6 +405,14 @@ async fn route(req: Request, env: Env) -> Result<Response> {
             let handle = ctx.param("handle").cloned().unwrap_or_default();
             review::agent(req, ctx.env, &workspace, &handle).await
         })
+        .post_async(
+            "/watch/:workspace/a/:handle/disconnect",
+            |req, ctx| async move {
+                let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+                let handle = ctx.param("handle").cloned().unwrap_or_default();
+                review::disconnect(req, ctx.env, &workspace, &handle).await
+            },
+        )
         .get_async("/watch/:workspace/activity", |req, ctx| async move {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();
             review::activity(req, ctx.env, &workspace).await

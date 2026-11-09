@@ -106,7 +106,7 @@ pub(crate) fn wrong_browser() -> Result<Response> {
 
 // ---- client resolution: registered id or Client ID Metadata Document ----
 
-async fn resolve_client(
+pub(crate) async fn resolve_client(
     env: &Env,
     client_id: &str,
 ) -> Result<std::result::Result<OAuthClient, String>> {
