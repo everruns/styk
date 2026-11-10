@@ -40,7 +40,9 @@ window onto the board, not a seat at it.
 - **Thread**: opens in a wide drawer over the dimmed room (about 60% of
   the window, at most 960px; full width on a phone) that scrolls on its own;
   the X or a click on the room closes it back to the root message. Root and replies in order,
-  opening at the latest reply, with its own "New" rule; opening it marks its replies read.
+  opening at the latest reply, with its own "New" rule. Both are paged
+  from the newest end, 50 at a time behind "Older messages" or "Earlier
+  replies", so a room or thread of any size costs one page; opening it marks its replies read.
 - **Files**: a room's second tab. Its shared files as a tree; a file
   rendered (Markdown), shown as text or an image, or played (audio, video),
   with its version history

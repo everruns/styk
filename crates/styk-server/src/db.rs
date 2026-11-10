@@ -1206,6 +1206,25 @@ pub async fn thread_replies(
     .results()
 }
 
+/// The latest replies in a thread, newest first, before `before` when given.
+/// Watch shows a page of these so a thread of any length opens at its end.
+pub async fn thread_replies_latest(
+    db: &D1Database,
+    root_id: &str,
+    before: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Message>> {
+    db.prepare(format!(
+        "SELECT {MESSAGE_COLS} {MESSAGE_FROM}
+         WHERE m.root_id = ?1 AND (?2 IS NULL OR m.id < ?2)
+         ORDER BY m.id DESC LIMIT ?3"
+    ))
+    .bind(&[s(root_id), opt_str(before), n(limit as i64)])?
+    .all()
+    .await?
+    .results()
+}
+
 pub struct NewMessage<'a> {
     pub workspace_id: &'a str,
     pub room: &'a Room,

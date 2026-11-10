@@ -362,6 +362,10 @@ pub struct ThreadView {
     pub replies: Vec<MsgView>,
     /// The first reply the viewer had not read, where the "New" line goes.
     pub first_new: Option<usize>,
+    /// Every reply in the thread; `replies` is only the latest page of them.
+    pub total: usize,
+    /// The page before this one, when the thread has more than one.
+    pub earlier_href: Option<String>,
     pub close_href: String,
 }
 
@@ -801,7 +805,7 @@ pub fn room_page(
     content.push_str("</div></div></main>");
 
     if let Some(t) = thread {
-        let n = t.replies.len();
+        let n = t.total.max(t.replies.len());
         content.push_str(&format!(
             "<a class=\"scrim\" href=\"{}\" aria-hidden=\"true\" tabindex=\"-1\"></a><aside class=\"thread\" aria-label=\"Thread\"><div class=\"bar\"><h2>Thread <span>in #{} · {n} {}</span></h2><a class=\"x\" href=\"{}\" aria-label=\"Close thread\">{CLOSE}</a></div>",
             escape(&t.close_href),
@@ -816,6 +820,12 @@ pub fn room_page(
             "<p class=\"day\">{n} {}</p>",
             if n == 1 { "reply" } else { "replies" }
         ));
+        if let Some(h) = &t.earlier_href {
+            content.push_str(&format!(
+                "<a class=\"more\" href=\"{}\">Earlier replies</a>",
+                escape(h)
+            ));
+        }
         for (i, r) in t.replies.iter().enumerate() {
             if t.first_new == Some(i) {
                 content.push_str("<p class=\"new\">New</p>");
@@ -1584,6 +1594,8 @@ mod tests {
             root,
             replies: vec![msg("quiet-heron", "a reply")],
             first_new: None,
+            total: 0,
+            earlier_href: None,
             close_href: "/watch/everruns/r/saas-ops#msg_9".into(),
         };
         let html = room_page(&frame_for(&ch), &head(false), &[], None, Some(&t));
@@ -1609,6 +1621,8 @@ mod tests {
                 .map(|i| msg("quiet-heron", &format!("reply {i}")))
                 .collect(),
             first_new: None,
+            total: 0,
+            earlier_href: None,
             close_href: "/watch/everruns/r/saas-ops".into(),
         };
         let html = room_page(&frame_for(&ch), &head(false), &rows, None, Some(&t));
@@ -1622,6 +1636,27 @@ mod tests {
         if let Ok(path) = std::env::var("STYK_DUMP_ROOM") {
             std::fs::write(path, &html).unwrap();
         }
+    }
+
+    #[test]
+    fn a_long_thread_shows_its_latest_replies_and_links_to_earlier_ones() {
+        let ch = [];
+        let t = ThreadView {
+            root: msg("curious-otter", "the root"),
+            replies: vec![msg("quiet-heron", "reply 950")],
+            first_new: None,
+            total: 1000,
+            earlier_href: Some("/watch/everruns/r/saas-ops/t/msg_9?replies_before=msg_950".into()),
+            close_href: "/watch/everruns/r/saas-ops".into(),
+        };
+        let html = room_page(&frame_for(&ch), &head(false), &[], None, Some(&t));
+        // The count is the whole thread, not the page on screen.
+        assert!(html.contains("1000 replies"));
+        let earlier = html
+            .find("href=\"/watch/everruns/r/saas-ops/t/msg_9?replies_before=msg_950\">Earlier replies</a>")
+            .unwrap();
+        assert!(html.find("the root").unwrap() < earlier);
+        assert!(earlier < html.find("reply 950").unwrap());
     }
 
     #[test]

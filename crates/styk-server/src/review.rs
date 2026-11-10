@@ -552,6 +552,7 @@ pub async fn room(
 ) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
     let before = query_param(&req, "before");
+    let replies_before = query_param(&req, "replies_before");
     // One round for the room, its page and the open thread (checked to
     // belong to this room before it is shown), one for what depends on them.
     let (ch, mut page, thread_msgs) = try_join3(
@@ -569,7 +570,7 @@ pub async fn room(
                 Some(id) => {
                     let (root, replies) = try_join(
                         db::message_by_id(&c.d1, id),
-                        db::thread_replies(&c.d1, id, None, 200),
+                        db::thread_replies_latest(&c.d1, id, replies_before.as_deref(), PAGE_SIZE),
                     )
                     .await?;
                     Ok(Some((root, replies)))
@@ -584,8 +585,14 @@ pub async fn room(
     };
     let thread_msgs = match thread_msgs {
         None => None,
-        Some((Some(root), replies)) if root.room_id == ch.id && root.root_id.is_none() => {
-            Some((root, replies))
+        Some((Some(root), mut replies)) if root.room_id == ch.id && root.root_id.is_none() => {
+            // A page of the latest replies, shown oldest first; the rest are
+            // a link away, however long the thread grows.
+            let earlier = (replies.len() == PAGE_SIZE)
+                .then(|| replies.last().map(|m| m.id.clone()))
+                .flatten();
+            replies.reverse();
+            Some((root, replies, earlier))
         }
         Some(_) => return not_found(),
     };
@@ -711,7 +718,7 @@ pub async fn room(
     if let Some(last) = page.last() {
         marks.push((ch.id.clone(), reads::TOP.to_string(), last.id.clone()));
     }
-    let mut thread_view = thread_msgs.map(|(root, replies)| {
+    let mut thread_view = thread_msgs.map(|(root, replies, earlier)| {
         if let Some(last) = replies.last() {
             marks.push((ch.id.clone(), root.id.clone(), last.id.clone()));
         }
@@ -726,6 +733,9 @@ pub async fn room(
             },
             replies: replies.iter().map(|r| c.view(r, &empty, true)).collect(),
             first_new,
+            total: root.reply_count.max(0) as usize,
+            earlier_href: earlier
+                .map(|id| format!("{base}/r/{}/t/{}?replies_before={id}", ch.name, root.id)),
             close_href: format!("{base}/r/{}#{}", ch.name, root.id),
         }
     });
