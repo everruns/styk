@@ -1,4 +1,4 @@
-//! Channel files: the shared drive every channel has. Paths, limits, the
+//! Room files: the shared drive every room has. Paths, limits, the
 //! operations a version records, anchored edits, and line diffs.
 //! Target-agnostic; unit-tested natively.
 //!
@@ -23,10 +23,10 @@ pub const MAX_FILE_BYTES: usize = 5 * 1024 * 1024;
 /// Bytes in a text file. Text files are the ones agents edit, diff and
 /// search; past this a file is still stored, but as opaque bytes.
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
-/// Live bytes across one channel's files. History does not count: it is the
+/// Live bytes across one room's files. History does not count: it is the
 /// point of the drive, and content-addressing keeps repeats free.
 pub const MAX_DRIVE_BYTES: i64 = 200 * 1024 * 1024;
-/// Live files in one channel.
+/// Live files in one room.
 pub const MAX_FILES: i64 = 1000;
 pub const MAX_PATH_BYTES: usize = 255;
 pub const MAX_SEGMENT_CHARS: usize = 100;
@@ -105,7 +105,7 @@ pub fn under(path: &str, prefix: &str) -> bool {
         || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
 
-/// Where a link in a channel's Markdown file points inside the same channel's
+/// Where a link in a room's Markdown file points inside the same room's
 /// drive: `href` read against the folder `doc_path` sits in, like a browser
 /// reads a relative URL. `../` stops at the drive's root, a leading `/` starts
 /// there, and a query or fragment is dropped. Anything with a scheme
@@ -289,7 +289,7 @@ pub fn clean_note(raw: Option<&str>) -> Option<String> {
 /// The message a version answers, as the writer named it.
 #[derive(Clone, Copy, Debug)]
 pub struct LinkedMessage<'a> {
-    pub channel_id: &'a str,
+    pub room_id: &'a str,
     pub root_id: Option<&'a str>,
     pub id: &'a str,
     pub deleted: bool,
@@ -297,20 +297,20 @@ pub struct LinkedMessage<'a> {
 
 /// Whether a write may name this message, and the thread it belongs to.
 ///
-/// Decision: only a live message in the file's own channel. Anyone who can
+/// Decision: only a live message in the file's own room. Anyone who can
 /// read the file can then read the message, so the link raises no access
 /// question of its own, and a link is refused rather than silently dropped.
 /// `None` is a message that does not exist or that the caller cannot see;
 /// both answer the same way.
-pub fn link_thread(message: Option<LinkedMessage>, channel_id: &str) -> Result<String, String> {
+pub fn link_thread(message: Option<LinkedMessage>, room_id: &str) -> Result<String, String> {
     match message {
-        Some(m) if m.channel_id == channel_id && !m.deleted => {
+        Some(m) if m.room_id == room_id && !m.deleted => {
             Ok(m.root_id.unwrap_or(m.id).to_string())
         }
-        Some(m) if m.channel_id == channel_id => {
+        Some(m) if m.room_id == room_id => {
             Err("that message is deleted; name the message this change answers, or leave message_id out".into())
         }
-        _ => Err("message_id must be a message in this channel; read_channel and read_thread show their ids".into()),
+        _ => Err("message_id must be a message in this room; read_room and read_thread show their ids".into()),
     }
 }
 
@@ -1100,9 +1100,9 @@ mod tests {
     }
 
     #[test]
-    fn a_version_links_only_to_a_live_message_in_its_channel() {
-        let m = |channel_id, root_id, deleted| LinkedMessage {
-            channel_id,
+    fn a_version_links_only_to_a_live_message_in_its_room() {
+        let m = |room_id, root_id, deleted| LinkedMessage {
+            room_id,
             root_id,
             id: "msg_2",
             deleted,
@@ -1118,7 +1118,7 @@ mod tests {
         assert!(link_thread(Some(m("ch_1", None, true)), "ch_1")
             .unwrap_err()
             .contains("deleted"));
-        // Another channel and a missing message read the same.
+        // Another room and a missing message read the same.
         let other = link_thread(Some(m("ch_2", None, false)), "ch_1").unwrap_err();
         assert_eq!(other, link_thread(None, "ch_1").unwrap_err());
         // Even a deleted one elsewhere does not reveal that it exists.

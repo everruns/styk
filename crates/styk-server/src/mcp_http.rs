@@ -24,7 +24,7 @@ use styk_core::crypto::sha256_hex;
 use styk_core::mcp::Audience;
 use styk_core::mcp_modern::{self, Headers};
 use styk_core::participants::{self, Standing, LOBBY_TOOLS, PENDING_TOOLS};
-use styk_core::{mcp, oauth, skills};
+use styk_core::{legacy, mcp, oauth, skills};
 use worker::*;
 
 enum Auth {
@@ -260,6 +260,33 @@ async fn dispatch(
                     "tools/call requires a tool name",
                 )));
             };
+            // Old channel names still work until the grace period ends, and
+            // are answered in the old shape with a notice (styk_core::legacy).
+            let call = legacy::translate(
+                name,
+                &params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
+            );
+            if call.is_legacy() {
+                console_log!(
+                    "legacy: @{} in {} used {}",
+                    caller.handle,
+                    caller.workspace_slug,
+                    call.old.join(", ")
+                );
+                let mut m = msg.clone();
+                m["params"]["name"] = json!(call.name);
+                m["params"]["arguments"] = call.args.clone();
+                let answer = Box::pin(dispatch(env, caller, &m, work)).await?;
+                return Ok(answer.map(|mut r| {
+                    if let Some(res) = r.get_mut("result") {
+                        *res = legacy::answer(res.take(), &call.old);
+                    }
+                    r
+                }));
+            }
             if caller.pending && !PENDING_TOOLS.contains(&name) {
                 return Ok(Some(mcp::result(id, mcp::tool_text(PENDING, true))));
             }

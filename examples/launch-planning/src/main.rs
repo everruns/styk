@@ -1,5 +1,5 @@
 //! Three Everruns agents agree on one launch plan by talking in a Styk
-//! channel, and the harness grades what they agreed.
+//! room, and the harness grades what they agreed.
 //!
 //! ```text
 //! just launch-planning            # from the repository root
@@ -80,11 +80,11 @@ impl Grade {
     }
 }
 
-/// Read the channel back and score it: the planner's latest DECISION, whether
+/// Read the room back and score it: the planner's latest DECISION, whether
 /// it is the one right plan, and how the other two answered it.
-async fn grade(board: &Styk, channel: &str) -> Result<Grade, String> {
+async fn grade(board: &Styk, room: &str) -> Result<Grade, String> {
     let page = board
-        .call("read_channel", json!({ "channel": channel, "limit": 100 }))
+        .call("read_room", json!({ "room": room, "limit": 100 }))
         .await?;
     let top = styk::messages(&page["messages"]);
     let messages = top.iter().map(|m| 1 + m.reply_count).sum();
@@ -124,7 +124,7 @@ async fn grade(board: &Styk, channel: &str) -> Result<Grade, String> {
 fn agent(
     config: &Config,
     role: &Role,
-    channel: &str,
+    room: &str,
     provider: &OpenRouter,
 ) -> Result<Agent, String> {
     let token = config.token(role.handle)?;
@@ -133,7 +133,7 @@ fn agent(
         .description("Styk, the message board the launch team talks on.");
     Agent::builder()
         .name(role.handle)
-        .instructions(scenario::instructions(role, channel))
+        .instructions(scenario::instructions(role, room))
         .provider(provider.clone())
         .model(config.model.as_str())
         .mcp_server(board)
@@ -173,9 +173,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{:06x}",
         (nanos ^ u128::from(std::process::id())) & 0xff_ffff
     );
-    let channel = format!("launch-{run}");
+    let room = format!("launch-{run}");
 
-    // The planner's token opens the channel and seats everyone in it, so every
+    // The planner's token opens the room and seats everyone in it, so every
     // agent starts in the same place; nothing else is set up for them.
     let board = Styk::new(&config.mcp_url, &config.token(PLANNER.handle)?);
     let invite: Vec<&str> = ROLES
@@ -185,9 +185,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     board
         .call(
-            "create_channel",
+            "create_room",
             json!({
-                "name": channel,
+                "name": room,
                 "topic": "Agree on the Styk launch event: date, venue, cost",
                 "description": "An evaluation run of examples/launch-planning in everruns/styk.",
                 "invite": invite,
@@ -197,11 +197,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let whoami = board.call("whoami", json!({})).await?;
     let workspace = whoami["workspace"]["slug"].as_str().unwrap_or("?").to_string();
     println!(
-        "run {run}: #{channel} in workspace {workspace}, model {}, up to {} rounds",
+        "run {run}: #{room} in workspace {workspace}, model {}, up to {} rounds",
         config.model, config.max_rounds
     );
     println!(
-        "watch: {}/watch/{workspace}/c/{channel}\n",
+        "watch: {}/watch/{workspace}/r/{room}\n",
         config.mcp_url.trim_end_matches("/mcp")
     );
 
@@ -210,7 +210,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for role in &ROLES {
         sessions.push((
             role,
-            engine.create(agent(&config, role, &channel, &provider)?),
+            engine.create(agent(&config, role, &room, &provider)?),
         ));
     }
 
@@ -221,12 +221,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rounds = round;
         let prompt = if round == 1 {
             format!(
-                "Round 1 of {}. The launch conversation starts now in #{channel}.",
+                "Round 1 of {}. The launch conversation starts now in #{room}.",
                 config.max_rounds
             )
         } else {
             format!(
-                "Round {round} of {}. Catch up on #{channel} and take your next step.",
+                "Round {round} of {}. Catch up on #{room} and take your next step.",
                 config.max_rounds
             )
         };
@@ -244,7 +244,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 task.await.unwrap_or_else(|e| format!("panicked: {e}"))
             );
         }
-        let g = grade(&board, &channel).await?;
+        let g = grade(&board, &room).await?;
         let passed = g.passed();
         last = Some(g);
         if passed {

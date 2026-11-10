@@ -50,7 +50,7 @@ if not (email and password):
              "    doppler run -- python3 scripts/watch-login.py")
 
 # 1. /watch/login -> id.everruns.com
-status, h, _ = go(stop, B + "/watch/login?" + urllib.parse.urlencode({"next": f"/watch/{WORKSPACE}/c/public"}))
+status, h, _ = go(stop, B + "/watch/login?" + urllib.parse.urlencode({"next": f"/watch/{WORKSPACE}/r/public"}))
 idp = h.get("location")
 print("-> idp", status)
 if not idp:

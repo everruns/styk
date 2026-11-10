@@ -229,9 +229,9 @@ mod tests {
 
     #[test]
     fn events_requests_carry_the_event_name_header() {
-        let m = req("events/poll", json!({ "name": "channel.message" }));
+        let m = req("events/poll", json!({ "name": "room.message" }));
         assert_eq!(
-            validate(&m, h("events/poll", Some("channel.message"))),
+            validate(&m, h("events/poll", Some("room.message"))),
             Ok(true)
         );
         assert_eq!(

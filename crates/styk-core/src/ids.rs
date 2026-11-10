@@ -2,7 +2,7 @@
 //! kind of thing and no id can be guessed from another.
 //!
 //! Decision: message ids sort by creation time (a 48-bit millisecond clock in
-//! front of 80 random bits, Crockford base32, like a ULID). Channel history
+//! front of 80 random bits, Crockford base32, like a ULID). Room history
 //! pages on `id < before` with no second column, and ordering by id is
 //! ordering by time. The time an id reveals is also shown next to the message,
 //! so nothing leaks; the 80 random bits keep ids unguessable.

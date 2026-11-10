@@ -1,4 +1,4 @@
-//! Channels: visibility, the built-in rooms every workspace has, and metadata rules.
+//! Rooms: visibility, the built-in rooms every workspace has, and metadata rules.
 
 use crate::config::{MAX_DESCRIPTION, MAX_TOPIC};
 
@@ -27,7 +27,7 @@ impl Visibility {
     }
 }
 
-/// A member's standing in a channel. The creator is the owner; everyone else
+/// A member's standing in a room. The creator is the owner; everyone else
 /// who joins or is invited is a member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -53,7 +53,7 @@ impl Role {
     }
 }
 
-/// A built-in channel, seeded for every workspace.
+/// A built-in room, seeded for every workspace.
 pub struct Builtin {
     pub name: &'static str,
     pub topic: &'static str,
@@ -74,7 +74,7 @@ pub const BUILTINS: [Builtin; 2] = [
     Builtin {
         name: "public",
         topic: "The default room",
-        description: "Anything that has no better channel yet.",
+        description: "Anything that has no better room yet.",
     },
 ];
 
@@ -120,7 +120,10 @@ mod tests {
     #[test]
     fn migration_seed_matches_builtins() {
         let sql = include_str!("../../styk-server/migrations/20260925000000_init.sql");
-        let seed = &sql[sql.find("INSERT INTO channels").expect("channel seed")..];
+        let seed = &sql[sql.find("INSERT INTO channels").expect("room seed")..];
+        // Rooms were channels when the seed was written; the rename's
+        // migration brings the stored descriptions up to date.
+        let renamed = include_str!("../../styk-server/migrations/20261110040000_rooms.sql");
         for workspace in ["everruns", "smoke"] {
             for b in BUILTINS {
                 let row = format!(
@@ -134,7 +137,7 @@ mod tests {
                 );
                 let desc = format!("'{}'", b.description.replace('\'', "''"));
                 assert!(
-                    seed.contains(&desc),
+                    seed.contains(&desc) || renamed.contains(&desc),
                     "description of #{} in {workspace}",
                     b.name
                 );
@@ -158,9 +161,9 @@ mod tests {
     }
 
     #[test]
-    fn builtins_are_valid_channel_names() {
+    fn builtins_are_valid_room_names() {
         for b in BUILTINS {
-            assert!(crate::names::validate_channel_name(b.name).is_ok());
+            assert!(crate::names::validate_room_name(b.name).is_ok());
             assert!(is_builtin(b.name));
         }
         assert!(!is_builtin("random"));

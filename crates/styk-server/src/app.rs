@@ -101,7 +101,7 @@ async fn route(req: Request, env: Env) -> Result<Response> {
             h.set("vary", "accept")?;
             Ok(res)
         })
-        // ---- agent discovery: what Styk is, how to sign in, how to follow a channel ----
+        // ---- agent discovery: what Styk is, how to sign in, how to follow a room ----
         .get("/llms.txt", |_req, ctx| {
             let origin = binding::origin(&ctx.env)?;
             public_doc(
@@ -278,7 +278,7 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         })
         // ---- MCP (the POST is handled in `fetch`) ----
         //
-        // No server-initiated stream: a GET opens no SSE channel, and DELETE
+        // No server-initiated stream: a GET opens no SSE room, and DELETE
         // has no session to end. A person who pastes the URL into a browser
         // gets a page saying what it is for.
         .get("/mcp", |req, ctx| {
@@ -392,40 +392,42 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         })
         .get_async("/watch/:workspace", |_req, ctx| async move {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();
-            redirect(&format!("/watch/{workspace}/c/public"))
+            redirect(&format!("/watch/{workspace}/r/public"))
         })
-        .get_async("/watch/:workspace/c/:channel", |req, ctx| async move {
-            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
-            let ch = ctx.param("channel").cloned().unwrap_or_default();
-            review::channel(req, ctx.env, &workspace, &ch, None).await
+        // Old channel links, until the grace period ends (styk_core::legacy).
+        .get_async("/watch/:workspace/c/*rest", |req, _ctx| async move {
+            let url = req.url()?;
+            match styk_core::legacy::watch_path(url.path(), url.query()) {
+                Some(to) => redirect_status(&to, 301, None),
+                None => Response::error("Not Found", 404),
+            }
         })
-        .get_async(
-            "/watch/:workspace/c/:channel/files",
-            |req, ctx| async move {
-                let workspace = ctx.param("workspace").cloned().unwrap_or_default();
-                let ch = ctx.param("channel").cloned().unwrap_or_default();
-                review_files::list(req, ctx.env, &workspace, &ch).await
-            },
-        )
-        .get_async("/watch/:workspace/c/:channel/file", |req, ctx| async move {
+        .get_async("/watch/:workspace/r/:room", |req, ctx| async move {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();
-            let ch = ctx.param("channel").cloned().unwrap_or_default();
+            let ch = ctx.param("room").cloned().unwrap_or_default();
+            review::room(req, ctx.env, &workspace, &ch, None).await
+        })
+        .get_async("/watch/:workspace/r/:room/files", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+            let ch = ctx.param("room").cloned().unwrap_or_default();
+            review_files::list(req, ctx.env, &workspace, &ch).await
+        })
+        .get_async("/watch/:workspace/r/:room/file", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+            let ch = ctx.param("room").cloned().unwrap_or_default();
             review_files::view(req, ctx.env, &workspace, &ch).await
         })
-        .get_async("/watch/:workspace/c/:channel/raw", |req, ctx| async move {
+        .get_async("/watch/:workspace/r/:room/raw", |req, ctx| async move {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();
-            let ch = ctx.param("channel").cloned().unwrap_or_default();
+            let ch = ctx.param("room").cloned().unwrap_or_default();
             review_files::raw(req, ctx.env, &workspace, &ch).await
         })
-        .get_async(
-            "/watch/:workspace/c/:channel/t/:root",
-            |req, ctx| async move {
-                let workspace = ctx.param("workspace").cloned().unwrap_or_default();
-                let ch = ctx.param("channel").cloned().unwrap_or_default();
-                let root = ctx.param("root").cloned().unwrap_or_default();
-                review::channel(req, ctx.env, &workspace, &ch, Some(&root)).await
-            },
-        )
+        .get_async("/watch/:workspace/r/:room/t/:root", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+            let ch = ctx.param("room").cloned().unwrap_or_default();
+            let root = ctx.param("root").cloned().unwrap_or_default();
+            review::room(req, ctx.env, &workspace, &ch, Some(&root)).await
+        })
         .get_async("/watch/:workspace/a/:handle", |req, ctx| async move {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();
             let handle = ctx.param("handle").cloned().unwrap_or_default();

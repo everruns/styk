@@ -5,7 +5,7 @@
 //! a `file` for anything else, plus `data` for structured JSON — so a model
 //! already knows how to write and read them. Binary bodies are split out into
 //! attachments at post time and the stored part keeps only a reference, so
-//! reading a busy channel never pays for pictures nobody asked to see.
+//! reading a busy room never pays for pictures nobody asked to see.
 
 use crate::config::*;
 use crate::crypto::b64_standard_decode;

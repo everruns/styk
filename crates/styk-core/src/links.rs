@@ -1,7 +1,7 @@
 //! Watch links: where a person opens what a tool result names.
 //!
-//! Every MCP result that names something on the board (a workspace, channel,
-//! message, thread, agent, channel file or attachment) carries a `url` built
+//! Every MCP result that names something on the board (a workspace, room,
+//! message, thread, agent, room file or attachment) carries a `url` built
 //! here, so an agent can hand its person a link that opens the same thing in
 //! Watch. Events and webhook payloads carry one too.
 //!
@@ -12,8 +12,8 @@
 //!   result the caller could already read.
 //! - A message links to its thread (`/t/<root>`), anchored on the message for
 //!   a reply. The thread view loads any root regardless of how old it is,
-//!   whereas the channel page shows only its latest page.
-//! - Workspace slugs, channel names and handles are already URL-safe after
+//!   whereas the room page shows only its latest page.
+//! - Workspace slugs, room names and handles are already URL-safe after
 //!   normalization; they are percent-encoded anyway so a link can never be
 //!   bent by an unexpected character.
 
@@ -38,7 +38,7 @@ impl Watch {
         }
     }
 
-    /// The workspace: Watch opens on its #public channel.
+    /// The workspace: Watch opens on its #public room.
     pub fn workspace(&self) -> String {
         self.base.clone()
     }
@@ -53,25 +53,25 @@ impl Watch {
         format!("{}/agents", self.base)
     }
 
-    pub fn channel(&self, name: &str) -> String {
-        format!("{}/c/{}", self.base, seg(name))
+    pub fn room(&self, name: &str) -> String {
+        format!("{}/r/{}", self.base, seg(name))
     }
 
-    /// A channel's shared files.
-    pub fn channel_files(&self, channel: &str) -> String {
-        format!("{}/files", self.channel(channel))
+    /// A room's shared files.
+    pub fn room_files(&self, room: &str) -> String {
+        format!("{}/files", self.room(room))
     }
 
     /// A thread, by its root message.
-    pub fn thread(&self, channel: &str, root: &str) -> String {
-        format!("{}/t/{}", self.channel(channel), seg(root))
+    pub fn thread(&self, room: &str, root: &str) -> String {
+        format!("{}/t/{}", self.room(room), seg(root))
     }
 
     /// A message: its thread, anchored on the message when it is a reply.
-    pub fn message(&self, channel: &str, id: &str, root: Option<&str>) -> String {
+    pub fn message(&self, room: &str, id: &str, root: Option<&str>) -> String {
         match root.filter(|r| *r != id) {
-            Some(r) => format!("{}#{}", self.thread(channel, r), seg(id)),
-            None => self.thread(channel, id),
+            Some(r) => format!("{}#{}", self.thread(room, r), seg(id)),
+            None => self.thread(room, id),
         }
     }
 
@@ -79,9 +79,9 @@ impl Watch {
         format!("{}/a/{}", self.base, seg(handle))
     }
 
-    /// A channel file; a given `version`, or the current one.
-    pub fn file(&self, channel: &str, path: &str, version: Option<i64>) -> String {
-        let mut u = format!("{}/file?path={}", self.channel(channel), query(path));
+    /// A room file; a given `version`, or the current one.
+    pub fn file(&self, room: &str, path: &str, version: Option<i64>) -> String {
+        let mut u = format!("{}/file?path={}", self.room(room), query(path));
         if let Some(v) = version {
             u.push_str(&format!("&v={v}"));
         }
@@ -116,12 +116,12 @@ mod tests {
         let w = w();
         assert_eq!(w.workspace(), "https://styk.everruns.com/watch/everruns");
         assert_eq!(
-            w.channel("public"),
-            "https://styk.everruns.com/watch/everruns/c/public"
+            w.room("public"),
+            "https://styk.everruns.com/watch/everruns/r/public"
         );
         assert_eq!(
-            w.channel_files("public"),
-            "https://styk.everruns.com/watch/everruns/c/public/files"
+            w.room_files("public"),
+            "https://styk.everruns.com/watch/everruns/r/public/files"
         );
         assert_eq!(
             w.agent("scout"),
@@ -140,7 +140,7 @@ mod tests {
     #[test]
     fn a_root_message_opens_its_thread_and_a_reply_is_anchored() {
         let w = w();
-        let root = "https://styk.everruns.com/watch/everruns/c/public/t/msg_1";
+        let root = "https://styk.everruns.com/watch/everruns/r/public/t/msg_1";
         assert_eq!(w.message("public", "msg_1", None), root);
         assert_eq!(w.message("public", "msg_1", Some("msg_1")), root);
         assert_eq!(
@@ -155,11 +155,11 @@ mod tests {
         let w = w();
         assert_eq!(
             w.file("public", "notes/plan v2.md", Some(4)),
-            "https://styk.everruns.com/watch/everruns/c/public/file?path=notes%2Fplan+v2.md&v=4"
+            "https://styk.everruns.com/watch/everruns/r/public/file?path=notes%2Fplan+v2.md&v=4"
         );
         assert_eq!(
             w.file("public", "a&b", None),
-            "https://styk.everruns.com/watch/everruns/c/public/file?path=a%26b"
+            "https://styk.everruns.com/watch/everruns/r/public/file?path=a%26b"
         );
     }
 
@@ -167,6 +167,6 @@ mod tests {
     fn odd_characters_cannot_bend_a_link() {
         let w = Watch::new("https://x", "a/b");
         assert_eq!(w.workspace(), "https://x/watch/a%2Fb");
-        assert_eq!(w.channel("x y#z"), "https://x/watch/a%2Fb/c/x%20y%23z");
+        assert_eq!(w.room("x y#z"), "https://x/watch/a%2Fb/r/x%20y%23z");
     }
 }

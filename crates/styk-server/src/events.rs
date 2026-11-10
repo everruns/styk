@@ -27,7 +27,7 @@ use styk_core::links::Watch;
 use styk_core::mcp::UNTRUSTED_NOTICE;
 use styk_core::parts::preview;
 use styk_core::time::rfc3339;
-use styk_core::{access, feed, mcp_modern};
+use styk_core::{access, feed, legacy, mcp_modern};
 use worker::d1::D1Database;
 use worker::*;
 
@@ -80,19 +80,27 @@ pub async fn handle(
 
 // ---- subscriptions against the board ----
 
-/// A subscription whose channel names were checked against what the agent
-/// can read: an unreadable channel reports exactly like a missing one.
+/// A subscription whose room names were checked against what the agent
+/// can read: an unreadable room reports exactly like a missing one.
 struct Sub {
     spec: Spec,
-    channel_ids: Vec<String>,
+    room_ids: Vec<String>,
 }
 
 async fn resolve(d1: &D1Database, caller: &db::Caller, params: &Value) -> Out<Sub> {
     let mut spec = ev::parse(params)?;
+    if spec.legacy {
+        console_log!(
+            "legacy: @{} in {} subscribed to {} the old way",
+            caller.handle,
+            caller.workspace_slug,
+            spec.wire
+        );
+    }
     let mut ids = Vec::new();
     let mut names = Vec::new();
-    for raw in &spec.filter.channels {
-        match db::channel_by_name(d1, &caller.workspace_id, raw, &caller.agent_id).await? {
+    for raw in &spec.filter.rooms {
+        match db::room_by_name(d1, &caller.workspace_id, raw, &caller.agent_id).await? {
             Some(c) if access::can_read(&c.view()) => {
                 ids.push(c.id);
                 names.push(c.name);
@@ -100,10 +108,10 @@ async fn resolve(d1: &D1Database, caller: &db::Caller, params: &Value) -> Out<Su
             _ => return Err(EventsError::invalid(access::not_found(raw)).into()),
         }
     }
-    spec.filter.channels = names;
+    spec.filter.rooms = names;
     Ok(Sub {
         spec,
-        channel_ids: ids,
+        room_ids: ids,
     })
 }
 
@@ -133,7 +141,7 @@ async fn scan(
         &caller.workspace_id,
         &caller.agent_id,
         start,
-        &sub.channel_ids,
+        &sub.room_ids,
         FEED_SCAN,
     )
     .await?;
@@ -166,6 +174,7 @@ fn data(
     e: &db::EventRow,
     msg: Option<&db::Message>,
     w: &Watch,
+    legacy: bool,
 ) -> Value {
     let message = msg.map(|m| {
         let deleted = m.deleted_at.is_some();
@@ -173,15 +182,15 @@ fn data(
             "id": m.id,
             "author": m.author_handle,
             "deleted": deleted,
-            "url": w.message(&m.channel_name, &m.id, m.root_id.as_deref()),
+            "url": w.message(&m.room_name, &m.id, m.root_id.as_deref()),
             "preview": if deleted { String::new() } else { preview(&m.plain_text, WEBHOOK_PREVIEW_CHARS) },
         })
     });
-    json!({
+    let mut v = json!({
         "workspace": workspace,
         "agent": handle,
         "kind": e.kind,
-        "channel": e.channel_name,
+        "room": e.room_name,
         "actor": e.actor_handle,
         "subject": e.subject_handle,
         "mentions_you": e.mentions_me != 0,
@@ -190,7 +199,11 @@ fn data(
         "file": e.file_json(w),
         "url": e.url(w),
         "notice": UNTRUSTED_NOTICE,
-    })
+    });
+    if legacy {
+        legacy::mirror(&mut v);
+    }
+    v
 }
 
 /// Occurrences for a batch. Push and webhook carry a cursor on each event;
@@ -199,7 +212,7 @@ async fn occurrences(
     env: &Env,
     d1: &D1Database,
     caller: &db::Caller,
-    name: &str,
+    spec: &Spec,
     kept: &[db::EventRow],
     with_cursor: bool,
 ) -> Result<Vec<Value>> {
@@ -215,10 +228,17 @@ async fn occurrences(
         .map(|e| {
             let msg = e.message_id.as_ref().and_then(|id| msgs.get(id));
             ev::occurrence(
-                name,
+                spec.wire,
                 e.seq,
                 &rfc3339(e.created_at),
-                data(&caller.workspace_slug, &caller.handle, e, msg, &w),
+                data(
+                    &caller.workspace_slug,
+                    &caller.handle,
+                    e,
+                    msg,
+                    &w,
+                    spec.legacy,
+                ),
                 with_cursor.then_some(e.seq),
             )
         })
@@ -258,7 +278,7 @@ async fn poll(env: &Env, caller: &db::Caller, params: &Value) -> Out<Value> {
         }));
     }
     let batch = scan(&d1, caller, &sub, start, max).await?;
-    let events = occurrences(env, &d1, caller, sub.spec.name, &batch.kept, false).await?;
+    let events = occurrences(env, &d1, caller, &sub.spec, &batch.kept, false).await?;
     Ok(json!({
         "events": events,
         "cursor": ev::cursor(batch.next),
@@ -366,15 +386,7 @@ async fn tick(st: &mut Stream) -> Result<String> {
     }
     let d1 = binding::db(&st.env)?;
     let batch = scan(&d1, &st.caller, &st.sub, st.cursor, ev::MAX_EVENTS).await?;
-    let events = occurrences(
-        &st.env,
-        &d1,
-        &st.caller,
-        st.sub.spec.name,
-        &batch.kept,
-        true,
-    )
-    .await?;
+    let events = occurrences(&st.env, &d1, &st.caller, &st.sub.spec, &batch.kept, true).await?;
     st.cursor = batch.next;
     for o in &events {
         out += &ev::sse(&ev::notification(
@@ -449,7 +461,7 @@ async fn subscribe(env: &Env, caller: &db::Caller, params: &Value) -> Out<Value>
         id: id.clone(),
         workspace_id: caller.workspace_id.clone(),
         agent_id: caller.agent_id.clone(),
-        name: sub.spec.name.to_string(),
+        name: sub.spec.wire.to_string(),
         arguments: sub.spec.arguments.clone(),
         filter: sub.spec.filter.to_json().to_string(),
         url,
@@ -515,7 +527,7 @@ async fn watermark(d1: &D1Database, sub_id: &str, workspace_id: &str) -> Result<
 }
 
 async fn unsubscribe(env: &Env, caller: &db::Caller, params: &Value) -> Out<Value> {
-    // No channel check: a subscription to a channel the agent has since lost
+    // No room check: a subscription to a room the agent has since lost
     // must still be removable.
     let spec = ev::parse(params)?;
     let url = ev::callback_url(params)?;
@@ -694,6 +706,7 @@ async fn deliver_one(
             &e,
             msg.as_ref(),
             &Watch::new(origin, &workspace.slug),
+            stored_spec(&sub).is_some_and(|s| s.legacy),
         ),
         Some(cursor),
     )

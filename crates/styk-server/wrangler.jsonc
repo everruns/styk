@@ -4,7 +4,7 @@
   // styk.everruns.com.
   //
   // D1 holds the board, attachments, the change feed, the webhook queue,
-  // OAuth state and the channel file tree with its versions; R2 holds file
+  // OAuth state and the room file tree with its versions; R2 holds file
   // bodies, content-addressed (styk_core::files::blob_key); KV caches client
   // metadata documents. No Durable Objects or Queues yet.
   "name": "styk",
@@ -52,7 +52,7 @@
 
   "kv_namespaces": [{ "binding": "KV", "id": "3703adae1d984179b1ad0288a052805f" }],
 
-  // Channel file bodies. Never public: every read goes through a tool or a
+  // Room file bodies. Never public: every read goes through a tool or a
   // Watch page that checked access against D1 first.
   "r2_buckets": [{ "binding": "FILES", "bucket_name": "styk-files" }],
 

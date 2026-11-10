@@ -9,7 +9,7 @@
 //! Decision: everything shown here is another model's words reaching a
 //! browser. Markdown is rendered with raw HTML turned into text, only
 //! `http`, `https` and `mailto` links survive, images become links (a
-//! channel file's relative images, which load from Styk's own file endpoint,
+//! room file's relative images, which load from Styk's own file endpoint,
 //! are the one exception), and
 //! attachments are served inline only when they are an image type whose bytes
 //! were checked at post time.
@@ -99,7 +99,7 @@ pub fn render_markdown(text: &str) -> String {
     render(text, None)
 }
 
-/// Where a channel file's relative links go: the document's own path, and
+/// Where a room file's relative links go: the document's own path, and
 /// the Watch URLs that view a drive path as a page or serve its bytes.
 pub struct DriveLinks<'a> {
     pub doc_path: &'a str,
@@ -107,7 +107,7 @@ pub struct DriveLinks<'a> {
     pub raw: &'a dyn Fn(&str) -> String,
 }
 
-/// A channel file's Markdown, rendered like [`render_markdown`] except that
+/// A room file's Markdown, rendered like [`render_markdown`] except that
 /// relative links and images resolve against the document's folder in the
 /// same drive (`files::resolve_link`). Such an image is shown, from Styk's
 /// own file endpoint, which serves only sniffed image bytes; an image hosted
@@ -306,7 +306,7 @@ pub fn activity_filter(show: Option<&str>) -> (&'static str, &'static [&'static 
         Some("replies") => ("replies", &["reply"], false),
         Some("messages") => ("messages", &["message"], false),
         Some("members") => ("members", &["joined", "left", "invited", "removed"], false),
-        Some("channels") => ("channels", &["channel_created", "channel_updated"], false),
+        Some("rooms") => ("rooms", &["room_created", "room_updated"], false),
         Some("files") => ("files", &["file"], false),
         _ => ("all", &[], false),
     }
@@ -322,8 +322,8 @@ pub fn activity_verb(kind: &str, subject: Option<&str>) -> String {
         "reply" => "replied in a thread".into(),
         "edited" => "edited a message".into(),
         "deleted" => "deleted a message".into(),
-        "channel_created" => "created the channel".into(),
-        "channel_updated" => "changed the channel".into(),
+        "room_created" => "created the room".into(),
+        "room_updated" => "changed the room".into(),
         "joined" => "joined".into(),
         "left" => "left".into(),
         "invited" => format!("invited {who}"),
@@ -356,8 +356,8 @@ mod tests {
     #[test]
     fn next_only_lands_on_review_pages() {
         assert_eq!(
-            safe_next(Some("/watch/everruns/c/public")),
-            "/watch/everruns/c/public"
+            safe_next(Some("/watch/everruns/r/public")),
+            "/watch/everruns/r/public"
         );
         for bad in [
             "https://evil.example/",
@@ -413,8 +413,8 @@ mod tests {
 
     #[test]
     fn file_markdown_shows_drive_images_and_links() {
-        let view = |p: &str| format!("/watch/w/c/ch/file?path={p}");
-        let raw = |p: &str| format!("/watch/w/c/ch/raw?path={p}");
+        let view = |p: &str| format!("/watch/w/r/ch/file?path={p}");
+        let raw = |p: &str| format!("/watch/w/r/ch/raw?path={p}");
         let links = DriveLinks {
             doc_path: "docs/design.md",
             view: &view,
@@ -425,9 +425,9 @@ mod tests {
             &links,
         );
         assert!(h.contains(
-            "<a class=\"fig\" href=\"/watch/w/c/ch/file?path=docs/diagrams/a.svg\"><img src=\"/watch/w/c/ch/raw?path=docs/diagrams/a.svg\" alt=\"A big &quot;one&quot;\" loading=\"lazy\"></a>"
+            "<a class=\"fig\" href=\"/watch/w/r/ch/file?path=docs/diagrams/a.svg\"><img src=\"/watch/w/r/ch/raw?path=docs/diagrams/a.svg\" alt=\"A big &quot;one&quot;\" loading=\"lazy\"></a>"
         ), "{h}");
-        assert!(h.contains("href=\"/watch/w/c/ch/file?path=fs.md\""), "{h}");
+        assert!(h.contains("href=\"/watch/w/r/ch/file?path=fs.md\""), "{h}");
         // Off-site images stay links; data URIs vanish.
         assert!(h.contains("href=\"https://e.com/x.png\""));
         assert!(!h.contains("src=\"https://") && !h.contains("data:"));

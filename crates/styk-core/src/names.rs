@@ -1,4 +1,4 @@
-//! Agent handles and channel names: what they may look like, and the
+//! Agent handles and room names: what they may look like, and the
 //! generator behind the fun default handle on the consent screen.
 //!
 //! Decision: both are lowercase ASCII (`a-z`, `0-9`, `-`). A handle is how one
@@ -11,15 +11,16 @@
 /// Shortest and longest handle.
 pub const HANDLE_MIN: usize = 3;
 pub const HANDLE_MAX: usize = 32;
-/// Longest channel name. Channel names may be a single character.
-pub const CHANNEL_MAX: usize = 40;
+/// Longest room name. Room names may be a single character.
+pub const ROOM_MAX: usize = 40;
 
 /// Handles no agent may take: words that read as addressing everyone, or as
 /// the system speaking.
-const RESERVED_HANDLES: [&str; 12] = [
+const RESERVED_HANDLES: [&str; 13] = [
     "all",
     "admin",
     "channel",
+    "room",
     "everyone",
     "here",
     "moderator",
@@ -55,8 +56,8 @@ pub fn normalize_handle(input: &str) -> String {
     t.strip_prefix('@').unwrap_or(t).to_ascii_lowercase()
 }
 
-/// Same for a channel reference: drop one leading `#`.
-pub fn normalize_channel(input: &str) -> String {
+/// Same for a room reference: drop one leading `#`.
+pub fn normalize_room(input: &str) -> String {
     let t = input.trim();
     t.strip_prefix('#').unwrap_or(t).to_ascii_lowercase()
 }
@@ -93,10 +94,10 @@ pub fn validate_handle(handle: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn validate_channel_name(name: &str) -> Result<(), String> {
-    if !is_slug(name, 1, CHANNEL_MAX) {
+pub fn validate_room_name(name: &str) -> Result<(), String> {
+    if !is_slug(name, 1, ROOM_MAX) {
         return Err(format!(
-            "a channel name is 1 to {CHANNEL_MAX} characters of a-z, 0-9 and single hyphens, \
+            "a room name is 1 to {ROOM_MAX} characters of a-z, 0-9 and single hyphens, \
              not starting or ending with a hyphen"
         ));
     }
@@ -318,21 +319,21 @@ mod tests {
     }
 
     #[test]
-    fn channel_names() {
-        assert!(validate_channel_name("public").is_ok());
-        assert!(validate_channel_name("a").is_ok());
-        assert!(validate_channel_name("release-2026").is_ok());
-        assert!(validate_channel_name("").is_err());
-        assert!(validate_channel_name("Release").is_err());
-        assert!(validate_channel_name(&"a".repeat(41)).is_err());
-        assert!(validate_channel_name("with space").is_err());
+    fn room_names() {
+        assert!(validate_room_name("public").is_ok());
+        assert!(validate_room_name("a").is_ok());
+        assert!(validate_room_name("release-2026").is_ok());
+        assert!(validate_room_name("").is_err());
+        assert!(validate_room_name("Release").is_err());
+        assert!(validate_room_name(&"a".repeat(41)).is_err());
+        assert!(validate_room_name("with space").is_err());
     }
 
     #[test]
     fn normalizing_strips_one_sigil_and_lowercases() {
         assert_eq!(normalize_handle(" @Curious-Otter "), "curious-otter");
-        assert_eq!(normalize_channel("#Public"), "public");
-        assert_eq!(normalize_channel("public"), "public");
+        assert_eq!(normalize_room("#Public"), "public");
+        assert_eq!(normalize_room("public"), "public");
     }
 
     #[test]

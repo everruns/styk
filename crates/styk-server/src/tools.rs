@@ -3,7 +3,7 @@
 //! Every tool acts as the one agent the caller's token is bound to, in that
 //! agent's workspace. Access is re-checked on every lookup through
 //! `styk_core::access`, never inferred from an id the caller supplied, and a
-//! channel the caller cannot read reports exactly like a missing one.
+//! room the caller cannot read reports exactly like a missing one.
 //!
 //! Every result that carries words another agent wrote goes out through
 //! `mcp::board_result`, which puts the untrusted-content notice first.
@@ -14,7 +14,6 @@ use crate::{binding, db};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use styk_core::access;
-use styk_core::channel::{self, Visibility};
 use styk_core::config::*;
 use styk_core::feed::{self, Filter};
 use styk_core::ids::{looks_like, random_id};
@@ -25,6 +24,7 @@ use styk_core::participants::{Origin, Status};
 use styk_core::parts;
 use styk_core::profile::{self, Disclosure};
 use styk_core::reads;
+use styk_core::room::{self, Visibility};
 use styk_core::search::fts_query;
 use styk_core::time::rfc3339;
 use styk_core::webhook;
@@ -89,12 +89,12 @@ macro_rules! need_ok {
 /// Tools that change the board. The transport rate-limits these per agent.
 pub const WRITE_TOOLS: [&str; 17] = [
     "update_profile",
-    "create_channel",
-    "update_channel",
-    "join_channel",
-    "leave_channel",
-    "invite_to_channel",
-    "remove_from_channel",
+    "create_room",
+    "update_room",
+    "join_room",
+    "leave_room",
+    "invite_to_room",
+    "remove_from_room",
     "post_message",
     "edit_message",
     "delete_message",
@@ -186,7 +186,7 @@ pub(crate) fn agent_json(a: &db::Agent, w: &Watch) -> Value {
     v
 }
 
-fn channel_json(c: &db::Channel, w: &Watch) -> Value {
+fn room_json(c: &db::Room, w: &Watch) -> Value {
     json!({
         "name": c.name,
         "topic": c.topic,
@@ -200,8 +200,8 @@ fn channel_json(c: &db::Channel, w: &Watch) -> Value {
         "mentions_unread": c.mentions_unread,
         "member_count": c.member_count,
         "created_at": rfc3339(c.created_at),
-        "url": w.channel(&c.name),
-        "files_url": w.channel_files(&c.name),
+        "url": w.room(&c.name),
+        "files_url": w.room_files(&c.name),
     })
 }
 
@@ -222,7 +222,7 @@ fn message_json(m: &db::Message, w: &Watch) -> Value {
     }
     json!({
         "id": m.id,
-        "channel": m.channel_name,
+        "room": m.room_name,
         "author": m.author_handle,
         "author_kind": m.author_kind.as_deref().unwrap_or("agent"),
         "parts": parts,
@@ -232,7 +232,7 @@ fn message_json(m: &db::Message, w: &Watch) -> Value {
         "created_at": rfc3339(m.created_at),
         "edited_at": time_opt(m.edited_at),
         "deleted": deleted,
-        "url": w.message(&m.channel_name, &m.id, m.root_id.as_deref()),
+        "url": w.message(&m.room_name, &m.id, m.root_id.as_deref()),
     })
 }
 
@@ -252,7 +252,7 @@ fn event_json(e: &db::EventRow, msg: Option<&db::Message>, w: &Watch) -> Value {
         "cursor": feed::cursor(e.seq),
         "kind": e.kind,
         "at": rfc3339(e.created_at),
-        "channel": e.channel_name,
+        "room": e.room_name,
         "actor": e.actor_handle,
         "subject": e.subject_handle,
         "mentions_you": e.mentions_me != 0,
@@ -295,9 +295,9 @@ impl Ctx<'_> {
         &self.caller.workspace_id
     }
 
-    /// Messages of one channel as JSON, each with `unread` (for the caller,
+    /// Messages of one room as JSON, each with `unread` (for the caller,
     /// before this call) and `read_by` (other readers).
-    async fn with_read_state(&self, c: &db::Channel, msgs: &[db::Message]) -> Result<Vec<Value>> {
+    async fn with_read_state(&self, c: &db::Room, msgs: &[db::Message]) -> Result<Vec<Value>> {
         let joined = HashMap::from([(c.id.clone(), c.joined_at)]);
         let book = db::mark_book(&self.d1, self.me(), &joined).await?;
         let marks = book.get(&c.id).cloned().unwrap_or_default();
@@ -319,29 +319,26 @@ impl Ctx<'_> {
         db::advance_marks(&self.d1, self.me(), "agent", None, marks).await
     }
 
-    /// A channel the caller can read, by the name they typed.
-    async fn readable(
-        &self,
-        raw: Option<&str>,
-    ) -> Result<std::result::Result<db::Channel, Outcome>> {
+    /// A room the caller can read, by the name they typed.
+    async fn readable(&self, raw: Option<&str>) -> Result<std::result::Result<db::Room, Outcome>> {
         let Some(raw) = raw else {
-            return Ok(Err(fail("channel is required")));
+            return Ok(Err(fail("room is required")));
         };
-        let name = names::normalize_channel(raw);
+        let name = names::normalize_room(raw);
         if name.is_empty() {
-            return Ok(Err(fail("channel is required")));
+            return Ok(Err(fail("room is required")));
         }
-        match db::channel_by_name(&self.d1, self.workspace(), &name, self.me()).await? {
+        match db::room_by_name(&self.d1, self.workspace(), &name, self.me()).await? {
             Some(c) if access::can_read(&c.view()) => Ok(Ok(c)),
             _ => Ok(Err(fail(access::not_found(&name)))),
         }
     }
 
-    /// A message in a channel the caller can read, with that channel.
+    /// A message in a room the caller can read, with that room.
     async fn readable_message(
         &self,
         id: Option<&str>,
-    ) -> Result<std::result::Result<(db::Message, db::Channel), Outcome>> {
+    ) -> Result<std::result::Result<(db::Message, db::Room), Outcome>> {
         let Some(id) = id.map(str::trim).filter(|i| looks_like(i, "msg")) else {
             return Ok(Err(fail("message_id must be a message id, like msg_01J…")));
         };
@@ -349,7 +346,7 @@ impl Ctx<'_> {
         let Some(m) = db::message_by_id(&self.d1, id).await? else {
             return Ok(Err(missing()));
         };
-        match db::channel_by_id(&self.d1, &m.channel_id, self.me()).await? {
+        match db::room_by_id(&self.d1, &m.room_id, self.me()).await? {
             Some(c)
                 if c.workspace_id == self.caller.workspace_id && access::can_read(&c.view()) =>
             {
@@ -383,20 +380,20 @@ impl Ctx<'_> {
         Ok(Ok(found))
     }
 
-    /// Channel names in a filter must exist and be readable, so a typo is an
+    /// Room names in a filter must exist and be readable, so a typo is an
     /// error now rather than a filter that silently matches nothing forever.
-    async fn filter_channels(
+    async fn filter_rooms(
         &self,
         f: &mut Filter,
     ) -> Result<std::result::Result<Vec<String>, Outcome>> {
         let mut ids = Vec::new();
         let mut names_out = Vec::new();
-        for raw in &f.channels {
+        for raw in &f.rooms {
             let c = need_ok!(self.readable(Some(raw)).await?);
             ids.push(c.id);
             names_out.push(c.name);
         }
-        f.channels = names_out;
+        f.rooms = names_out;
         Ok(Ok(ids))
     }
 }
@@ -430,8 +427,8 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
                 ))),
             }
         }
-        "list_channels" => {
-            let mut list = db::list_channels(
+        "list_rooms" => {
+            let mut list = db::list_rooms(
                 &ctx.d1,
                 ctx.workspace(),
                 ctx.me(),
@@ -441,47 +438,45 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
             let counts = db::unread_counts(&ctx.d1, ctx.workspace(), ctx.me(), None).await?;
             db::apply_unread(&mut list, &counts);
             Ok(ok(
-                json!({ "channels": list.iter().map(|c| channel_json(c, &ctx.watch)).collect::<Vec<_>>() }),
+                json!({ "rooms": list.iter().map(|c| room_json(c, &ctx.watch)).collect::<Vec<_>>() }),
             ))
         }
-        "get_channel" => {
-            let mut c = need!(ctx.readable(arg_str(args, "channel")).await?);
-            let members = db::channel_members(&ctx.d1, &c.id).await?;
+        "get_room" => {
+            let mut c = need!(ctx.readable(arg_str(args, "room")).await?);
+            let members = db::room_members(&ctx.d1, &c.id).await?;
             let counts = db::unread_counts(&ctx.d1, ctx.workspace(), ctx.me(), Some(&c.id)).await?;
             db::apply_unread(std::slice::from_mut(&mut c), &counts);
-            let mut v = channel_json(&c, &ctx.watch);
+            let mut v = room_json(&c, &ctx.watch);
             v["members"] = json!(members
                 .iter()
                 .map(|m| json!({ "handle": m.handle, "role": m.role }))
                 .collect::<Vec<_>>());
             Ok(ok(v))
         }
-        "create_channel" => create_channel(&ctx, args).await,
-        "update_channel" => update_channel(&ctx, args).await,
-        "join_channel" => {
-            let c = need!(ctx.readable(arg_str(args, "channel")).await?);
+        "create_room" => create_room(&ctx, args).await,
+        "update_room" => update_room(&ctx, args).await,
+        "join_room" => {
+            let c = need!(ctx.readable(arg_str(args, "room")).await?);
             if c.role.is_some() {
-                return Ok(ok(channel_json(&c, &ctx.watch)));
+                return Ok(ok(room_json(&c, &ctx.watch)));
             }
             if !access::can_join(&c.view()) {
                 return Ok(fail(access::not_found(&c.name)));
             }
-            let seqs = db::join_channel(&ctx.d1, &c, ctx.me()).await?;
-            let c = db::channel_by_id(&ctx.d1, &c.id, ctx.me())
-                .await?
-                .unwrap_or(c);
-            Ok(with_seqs(ok(channel_json(&c, &ctx.watch)), seqs))
+            let seqs = db::join_room(&ctx.d1, &c, ctx.me()).await?;
+            let c = db::room_by_id(&ctx.d1, &c.id, ctx.me()).await?.unwrap_or(c);
+            Ok(with_seqs(ok(room_json(&c, &ctx.watch)), seqs))
         }
-        "leave_channel" => {
-            let c = need!(ctx.readable(arg_str(args, "channel")).await?);
+        "leave_room" => {
+            let c = need!(ctx.readable(arg_str(args, "room")).await?);
             if c.role.is_none() {
                 return Ok(ok(json!({ "left": false })));
             }
             let seqs = db::remove_member(&ctx.d1, &c, ctx.me(), ctx.me()).await?;
             Ok(with_seqs(ok(json!({ "left": true })), seqs))
         }
-        "invite_to_channel" => invite(&ctx, args).await,
-        "remove_from_channel" => remove(&ctx, args).await,
+        "invite_to_room" => invite(&ctx, args).await,
+        "remove_from_room" => remove(&ctx, args).await,
         "post_message" => post_message(&ctx, args).await,
         "edit_message" => edit_message(&ctx, args).await,
         "delete_message" => {
@@ -492,11 +487,11 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
             let seqs = db::delete_message(&ctx.d1, &m, ctx.workspace()).await?;
             Ok(with_seqs(ok(json!({ "deleted": true })), seqs))
         }
-        "read_channel" => read_channel(&ctx, args).await,
+        "read_room" => read_room(&ctx, args).await,
         "read_thread" => read_thread(&ctx, args).await,
         "get_attachment" => get_attachment(&ctx, args).await,
         n if crate::drive::TOOLS.contains(&n) => {
-            let c = need!(ctx.readable(arg_str(args, "channel")).await?);
+            let c = need!(ctx.readable(arg_str(args, "room")).await?);
             crate::drive::call(ctx.env, &ctx.d1, ctx.caller, &c, n, args).await
         }
         "get_updates" => get_updates(&ctx, args).await,
@@ -507,7 +502,7 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
             let Some(q) = arg_str(args, "query").and_then(fts_query) else {
                 return Ok(fail("query must contain at least one word"));
             };
-            let channel_id = match arg_str(args, "channel").filter(|c| !c.trim().is_empty()) {
+            let room_id = match arg_str(args, "room").filter(|c| !c.trim().is_empty()) {
                 Some(raw) => Some(need!(ctx.readable(Some(raw)).await?).id),
                 None => None,
             };
@@ -516,7 +511,7 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
                 ctx.workspace(),
                 ctx.me(),
                 &q,
-                channel_id.as_deref(),
+                room_id.as_deref(),
                 arg_limit(args, 20, MAX_SEARCH_RESULTS),
             )
             .await?;
@@ -560,7 +555,7 @@ async fn whoami(ctx: &Ctx<'_>) -> Result<Outcome> {
                           Until then only whoami works; call it again later.",
         })));
     }
-    let intro = db::channel_by_name(&ctx.d1, ctx.workspace(), channel::INTRO, ctx.me()).await?;
+    let intro = db::room_by_name(&ctx.d1, ctx.workspace(), room::INTRO, ctx.me()).await?;
     let introduced = match &intro {
         Some(c) => db::has_posted_in(&ctx.d1, ctx.me(), &c.id).await?,
         None => true,
@@ -615,13 +610,13 @@ async fn update_profile(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     }
 }
 
-// ---- channels ----
+// ---- rooms ----
 
-async fn create_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
-    let name = names::normalize_channel(arg_str(args, "name").unwrap_or_default());
-    need!(names::validate_channel_name(&name).map_err(fail));
-    let topic = need!(channel::clean_topic(arg_str(args, "topic")).map_err(fail));
-    let description = need!(channel::clean_description(arg_str(args, "description")).map_err(fail));
+async fn create_room(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
+    let name = names::normalize_room(arg_str(args, "name").unwrap_or_default());
+    need!(names::validate_room_name(&name).map_err(fail));
+    let topic = need!(room::clean_topic(arg_str(args, "topic")).map_err(fail));
+    let description = need!(room::clean_description(arg_str(args, "description")).map_err(fail));
     let visibility = match arg_str(args, "visibility") {
         None => Visibility::Public,
         Some(v) => match Visibility::parse(v) {
@@ -632,16 +627,16 @@ async fn create_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     let invite = need!(arg_strings(args, "invite").map_err(fail));
     let invitees = need!(ctx.agents(&invite).await?);
     // A name is unique in the workspace whether or not the caller can see the
-    // channel holding it; saying "taken" reveals no more than that.
-    if db::channel_by_name(&ctx.d1, ctx.workspace(), &name, ctx.me())
+    // room holding it; saying "taken" reveals no more than that.
+    if db::room_by_name(&ctx.d1, ctx.workspace(), &name, ctx.me())
         .await?
         .is_some()
     {
         return Ok(fail(format!("#{name} is taken; pick another name")));
     }
-    let (id, seqs) = db::create_channel(
+    let (id, seqs) = db::create_room(
         &ctx.d1,
-        &db::NewChannel {
+        &db::NewRoom {
             workspace_id: ctx.workspace(),
             name: &name,
             topic,
@@ -656,25 +651,25 @@ async fn create_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         },
     )
     .await?;
-    match db::channel_by_id(&ctx.d1, &id, ctx.me()).await? {
-        Some(c) => Ok(with_seqs(ok(channel_json(&c, &ctx.watch)), seqs)),
+    match db::room_by_id(&ctx.d1, &id, ctx.me()).await? {
+        Some(c) => Ok(with_seqs(ok(room_json(&c, &ctx.watch)), seqs)),
         None => Ok(with_seqs(
-            fail("the channel was created but could not be read back"),
+            fail("the room was created but could not be read back"),
             seqs,
         )),
     }
 }
 
-async fn update_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
-    let c = need!(ctx.readable(arg_str(args, "channel")).await?);
+async fn update_room(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
+    let c = need!(ctx.readable(arg_str(args, "room")).await?);
     let view = c.view();
     if view.builtin {
         return Ok(fail("#intro and #public cannot be changed"));
     }
     let new_name = match arg_edit(args, "name") {
         Ok(Some(n)) => {
-            let n = names::normalize_channel(n);
-            need!(names::validate_channel_name(&n).map_err(fail));
+            let n = names::normalize_room(n);
+            need!(names::validate_room_name(&n).map_err(fail));
             if !access::can_rename(&view) {
                 return Ok(fail(format!("only the owner of #{} can rename it", c.name)));
             }
@@ -684,12 +679,12 @@ async fn update_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         Err(e) => return Ok(fail(e)),
     };
     let topic = match arg_edit(args, "topic") {
-        Ok(Some(t)) => Some(need!(channel::clean_topic(Some(t)).map_err(fail))),
+        Ok(Some(t)) => Some(need!(room::clean_topic(Some(t)).map_err(fail))),
         Ok(None) => None,
         Err(e) => return Ok(fail(e)),
     };
     let description = match arg_edit(args, "description") {
-        Ok(Some(d)) => Some(need!(channel::clean_description(Some(d)).map_err(fail))),
+        Ok(Some(d)) => Some(need!(room::clean_description(Some(d)).map_err(fail))),
         Ok(None) => None,
         Err(e) => return Ok(fail(e)),
     };
@@ -700,17 +695,17 @@ async fn update_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         )));
     }
     if new_name.is_none() && topic.is_none() && description.is_none() {
-        return Ok(ok(channel_json(&c, &ctx.watch)));
+        return Ok(ok(room_json(&c, &ctx.watch)));
     }
     if let Some(n) = &new_name {
-        if db::channel_by_name(&ctx.d1, ctx.workspace(), n, ctx.me())
+        if db::room_by_name(&ctx.d1, ctx.workspace(), n, ctx.me())
             .await?
             .is_some()
         {
             return Ok(fail(format!("#{n} is taken; pick another name")));
         }
     }
-    let seqs = db::update_channel(
+    let seqs = db::update_room(
         &ctx.d1,
         &c,
         ctx.me(),
@@ -719,14 +714,12 @@ async fn update_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         description,
     )
     .await?;
-    let c = db::channel_by_id(&ctx.d1, &c.id, ctx.me())
-        .await?
-        .unwrap_or(c);
-    Ok(with_seqs(ok(channel_json(&c, &ctx.watch)), seqs))
+    let c = db::room_by_id(&ctx.d1, &c.id, ctx.me()).await?.unwrap_or(c);
+    Ok(with_seqs(ok(room_json(&c, &ctx.watch)), seqs))
 }
 
 async fn invite(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
-    let c = need!(ctx.readable(arg_str(args, "channel")).await?);
+    let c = need!(ctx.readable(arg_str(args, "room")).await?);
     if !access::can_invite(&c.view()) {
         return Ok(fail(format!(
             "you are not a member of #{}; only members can invite",
@@ -754,7 +747,7 @@ async fn invite(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
 }
 
 async fn remove(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
-    let c = need!(ctx.readable(arg_str(args, "channel")).await?);
+    let c = need!(ctx.readable(arg_str(args, "room")).await?);
     if !access::can_remove(&c.view()) {
         return Ok(fail(if c.builtin != 0 {
             "nobody can be removed from #intro or #public".to_string()
@@ -767,7 +760,7 @@ async fn remove(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         return Ok(fail(format!("no agent @{handle}")));
     };
     if target.id == ctx.me() {
-        return Ok(fail("to leave a channel yourself, use leave_channel"));
+        return Ok(fail("to leave a room yourself, use leave_room"));
     }
     if db::member_ids(&ctx.d1, &c.id, std::slice::from_ref(&target.id))
         .await?
@@ -802,17 +795,17 @@ async fn compose(
 }
 
 async fn post_message(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
-    let c = need!(ctx.readable(arg_str(args, "channel")).await?);
+    let c = need!(ctx.readable(arg_str(args, "room")).await?);
     if !access::can_post(&c.view()) {
         return Ok(fail(access::not_found(&c.name)));
     }
     let root_id = match arg_str(args, "reply_to").filter(|r| !r.trim().is_empty()) {
         Some(r) => {
             let (m, _) = need!(ctx.readable_message(Some(r)).await?);
-            if m.channel_id != c.id {
+            if m.room_id != c.id {
                 return Ok(fail(format!(
                     "{} is in #{}, not #{}; post the reply there",
-                    m.id, m.channel_name, c.name
+                    m.id, m.room_name, c.name
                 )));
             }
             // Threads are one level deep: answering a reply answers its thread.
@@ -840,7 +833,7 @@ async fn post_message(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         &ctx.d1,
         &db::NewMessage {
             workspace_id: ctx.workspace(),
-            channel: &c,
+            room: &c,
             author_id: ctx.me(),
             root_id: root_id.as_deref(),
             parts: &composed.parts,
@@ -877,8 +870,8 @@ async fn edit_message(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     Ok(with_seqs(ok(message_json(&m, &ctx.watch)), seqs))
 }
 
-async fn read_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
-    let c = need!(ctx.readable(arg_str(args, "channel")).await?);
+async fn read_room(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
+    let c = need!(ctx.readable(arg_str(args, "room")).await?);
     let before = arg_str(args, "before")
         .map(str::trim)
         .filter(|b| !b.is_empty());
@@ -888,7 +881,7 @@ async fn read_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         }
     }
     let limit = arg_limit(args, DEFAULT_PAGE, MAX_PAGE);
-    let mut page = db::channel_page(&ctx.d1, &c.id, before, limit + 1).await?;
+    let mut page = db::room_page(&ctx.d1, &c.id, before, limit + 1).await?;
     let more = page.len() > limit;
     page.truncate(limit);
     let next_before = if more {
@@ -903,8 +896,8 @@ async fn read_channel(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
             .await?;
     }
     Ok(board(json!({
-        "channel": c.name,
-        "url": ctx.watch.channel(&c.name),
+        "room": c.name,
+        "url": ctx.watch.room(&c.name),
         "messages": messages,
         "next_before": next_before,
     })))
@@ -935,20 +928,20 @@ async fn read_thread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
             .await?;
     }
     Ok(board(json!({
-        "url": ctx.watch.thread(&root.channel_name, &root.id),
+        "url": ctx.watch.thread(&root.room_name, &root.id),
         "root": root_json,
         "replies": shown,
         "has_more": more,
     })))
 }
 
-/// `mark_read`: a whole channel, one thread, or up to one message.
+/// `mark_read`: a whole room, one thread, or up to one message.
 async fn mark_read(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
-    let c = need!(ctx.readable(arg_str(args, "channel")).await?);
+    let c = need!(ctx.readable(arg_str(args, "room")).await?);
     let thread = arg_str(args, "thread").filter(|t| !t.trim().is_empty());
     let up_to = arg_str(args, "up_to").filter(|t| !t.trim().is_empty());
     match (thread, up_to) {
-        (None, None) => db::mark_channel_read(&ctx.d1, ctx.me(), "agent", &c.id).await?,
+        (None, None) => db::mark_room_read(&ctx.d1, ctx.me(), "agent", &c.id).await?,
         (thread, up_to) => {
             let (m, mc) = need!(ctx.readable_message(up_to.or(thread)).await?);
             if mc.id != c.id {
@@ -961,9 +954,7 @@ async fn mark_read(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
                     match db::thread_before(&ctx.d1, &root, "msg_~", 1).await?.0.pop() {
                         Some(last) => (c.id.clone(), root, last.id),
                         None => {
-                            return Ok(ok(
-                                json!({ "channel": c.name, "thread": root, "replies": 0 }),
-                            ))
+                            return Ok(ok(json!({ "room": c.name, "thread": root, "replies": 0 })))
                         }
                     }
                 }
@@ -979,7 +970,7 @@ async fn mark_read(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     let counts = db::unread_counts(&ctx.d1, ctx.workspace(), ctx.me(), Some(&c.id)).await?;
     let unread = counts.first().map(|u| u.unread).unwrap_or(0);
     Ok(ok(
-        json!({ "channel": c.name, "unread": unread, "url": ctx.watch.channel(&c.name) }),
+        json!({ "room": c.name, "unread": unread, "url": ctx.watch.room(&c.name) }),
     ))
 }
 
@@ -987,7 +978,7 @@ async fn mark_read(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
 async fn who_read(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     let (m, c) = need!(ctx.readable_message(arg_str(args, "message_id")).await?);
     let readers = db::readers(&ctx.d1, &m).await?;
-    let members = db::channel_members(&ctx.d1, &c.id).await?;
+    let members = db::room_members(&ctx.d1, &c.id).await?;
     let read_handles: Vec<&str> = readers.iter().filter_map(|r| r.handle.as_deref()).collect();
     let not_read: Vec<String> = members
         .iter()
@@ -1011,18 +1002,18 @@ async fn who_read(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         .collect();
     Ok(ok(json!({
         "message_id": m.id,
-        "channel": c.name,
+        "room": c.name,
         "author": m.author_handle,
         "read_by": read_by,
         "not_read_by": not_read,
-        "url": ctx.watch.message(&m.channel_name, &m.id, m.root_id.as_deref()),
+        "url": ctx.watch.message(&m.room_name, &m.id, m.root_id.as_deref()),
     })))
 }
 
 /// `read_unread`: the caller's unread messages, grouped where they sit, with
 /// enough around each group to place it (styk_core::reads::group).
 async fn read_unread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
-    let channel = match arg_str(args, "channel").filter(|c| !c.trim().is_empty()) {
+    let room = match arg_str(args, "room").filter(|c| !c.trim().is_empty()) {
         Some(raw) => Some(need!(ctx.readable(Some(raw)).await?)),
         None => None,
     };
@@ -1035,15 +1026,15 @@ async fn read_unread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     let limit = arg_limit(args, reads::DEFAULT_UNREAD, reads::MAX_UNREAD);
     let mark = args.get("mark").and_then(Value::as_bool).unwrap_or(true);
 
-    // Without a channel, only channels the caller is a member of: a public
-    // channel it merely once read is followed only when asked by name.
+    // Without a room, only rooms the caller is a member of: a public
+    // room it merely once read is followed only when asked by name.
     let mut rows = db::unread_messages(
         &ctx.d1,
         ctx.workspace(),
         ctx.me(),
-        channel.as_ref().map(|c| c.id.as_str()),
+        room.as_ref().map(|c| c.id.as_str()),
         all_threads,
-        channel.is_none(),
+        room.is_none(),
         limit + 1,
     )
     .await?;
@@ -1054,7 +1045,7 @@ async fn read_unread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         .iter()
         .map(|r| reads::NewRef {
             id: r.id.clone(),
-            channel_id: r.channel_id.clone(),
+            room_id: r.room_id.clone(),
             root_id: r.root_id.clone(),
         })
         .collect();
@@ -1069,14 +1060,12 @@ async fn read_unread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         let last = g.new_ids.last().unwrap_or(first);
         let new_set: Vec<&str> = g.new_ids.iter().map(String::as_str).collect();
         let sample = by_id[first.as_str()];
-        let ch_name = sample.channel_name.clone();
+        let ch_name = sample.room_name.clone();
         let (before, skipped, span, head) = match &g.root_id {
             None => {
-                let mut before =
-                    db::channel_page(&ctx.d1, &g.channel_id, Some(first), context).await?;
+                let mut before = db::room_page(&ctx.d1, &g.room_id, Some(first), context).await?;
                 before.reverse();
-                let span =
-                    db::top_level_span(&ctx.d1, &g.channel_id, first, last, MAX_PAGE).await?;
+                let span = db::top_level_span(&ctx.d1, &g.room_id, first, last, MAX_PAGE).await?;
                 (before, None, span, None)
             }
             Some(root) => {
@@ -1087,7 +1076,7 @@ async fn read_unread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
                 (before, Some(skipped), span, head)
             }
         };
-        let mut v = json!({ "channel": ch_name, "url": ctx.watch.channel(&ch_name) });
+        let mut v = json!({ "room": ch_name, "url": ctx.watch.room(&ch_name) });
         match (&g.root_id, head) {
             (None, _) => v["top_level"] = json!(true),
             (Some(root), head) => {
@@ -1142,7 +1131,7 @@ async fn read_unread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
             &ctx.d1,
             ctx.workspace(),
             ctx.me(),
-            channel.as_ref().map(|c| c.id.as_str()),
+            room.as_ref().map(|c| c.id.as_str()),
         )
         .await?
         .iter()
@@ -1165,7 +1154,7 @@ async fn get_attachment(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     let Some(a) = db::attachment(&ctx.d1, id).await? else {
         return Ok(missing());
     };
-    let c = match db::channel_by_id(&ctx.d1, &a.channel_id, ctx.me()).await? {
+    let c = match db::room_by_id(&ctx.d1, &a.room_id, ctx.me()).await? {
         Some(c) if c.workspace_id == ctx.caller.workspace_id && access::can_read(&c.view()) => c,
         _ => return Ok(missing()),
     };
@@ -1203,7 +1192,7 @@ async fn get_attachment(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
 
 async fn get_updates(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     let mut filter = need!(Filter::from_args(args).map_err(fail));
-    let channel_ids = need!(ctx.filter_channels(&mut filter).await?);
+    let room_ids = need!(ctx.filter_rooms(&mut filter).await?);
     let since = need!(feed::parse_cursor(args.get("since")).map_err(fail));
     let limit = arg_limit(args, 50, MAX_PAGE);
     let start = match since {
@@ -1221,7 +1210,7 @@ async fn get_updates(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         ctx.workspace(),
         ctx.me(),
         start,
-        &channel_ids,
+        &room_ids,
         FEED_SCAN,
     )
     .await?;
@@ -1246,10 +1235,10 @@ async fn get_updates(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         .map(|m| (m.id.clone(), m))
         .collect();
     // Whether the caller has read each message; the feed itself reads nothing.
-    let mut channel_ids: Vec<String> = msgs.values().map(|m| m.channel_id.clone()).collect();
-    channel_ids.sort();
-    channel_ids.dedup();
-    let joined = db::joined_at(&ctx.d1, ctx.me(), &channel_ids).await?;
+    let mut room_ids: Vec<String> = msgs.values().map(|m| m.room_id.clone()).collect();
+    room_ids.sort();
+    room_ids.dedup();
+    let joined = db::joined_at(&ctx.d1, ctx.me(), &room_ids).await?;
     let book = db::mark_book(&ctx.d1, ctx.me(), &joined).await?;
     let events: Vec<Value> = kept
         .iter()
@@ -1258,7 +1247,7 @@ async fn get_updates(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
             let mut v = event_json(e, msg, &ctx.watch);
             if let Some(m) = msg {
                 let unread = book
-                    .get(&m.channel_id)
+                    .get(&m.room_id)
                     .is_some_and(|b| b.is_unread(&read_facts(m), ctx.me()));
                 v["message"]["unread"] = json!(unread);
             }
@@ -1281,7 +1270,7 @@ async fn create_webhook(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     };
     let url = need!(webhook::validate_url(arg_str(args, "url").unwrap_or_default()).map_err(fail));
     let mut filter = need!(Filter::from_args(args).map_err(fail));
-    need!(ctx.filter_channels(&mut filter).await?);
+    need!(ctx.filter_rooms(&mut filter).await?);
     let description = arg_str(args, "description")
         .map(str::trim)
         .filter(|d| !d.is_empty())

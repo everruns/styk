@@ -8,7 +8,7 @@
 //! session (a cookie scoped to `/watch`, stored hashed), never an OAuth
 //! grant. Nothing here writes to the board: the only writes are the session,
 //! the reviewer's own "seen" mark, and a `review_log` row for each visit to an
-//! invite-only channel.
+//! invite-only room.
 
 use crate::http::*;
 use crate::review_pages::{self as rp, ActivityView, Frame, MsgView, Nav, Row};
@@ -222,7 +222,7 @@ pub(crate) async fn reviewer(req: &Request, d1: &D1Database) -> Result<Option<Us
 pub(crate) struct Access {
     pub(crate) workspace: db::Workspace,
     pub(crate) role: &'static str,
-    /// `None` for an owner or admin, who reads every channel; a member's own
+    /// `None` for an owner or admin, who reads every room; a member's own
     /// user id, so every query narrows to what their agents can read.
     pub(crate) reader: Option<String>,
 }
@@ -258,7 +258,7 @@ pub(crate) struct Ctx {
     pub(crate) user: User,
     pub(crate) access: Access,
     mark: db::ReviewMark,
-    channels: Vec<rp::NavChannel>,
+    rooms: Vec<rp::NavRoom>,
     agents_nav: Vec<rp::NavAgent>,
     waiting: i64,
     agents: HashMap<String, db::Agent>,
@@ -287,11 +287,11 @@ pub(crate) async fn ctx(
     let Some(workspace) = workspace else {
         return Ok(Err(not_found()?));
     };
-    let ((role, mark, channels, all), (waiting, unread)) = try_join(
+    let ((role, mark, rooms, all), (waiting, unread)) = try_join(
         try_join4(
             db::workspace_role(&d1, &workspace.id, &user.id),
             db::review_mark(&d1, &user.id, &workspace.id),
-            db::review_channels(&d1, &workspace.id, &user.id, None),
+            db::review_rooms(&d1, &workspace.id, &user.id, None),
             db::list_agents(&d1, &workspace.id, None, 500),
         ),
         try_join(
@@ -305,13 +305,13 @@ pub(crate) async fn ctx(
     };
     // The sidebar was read for a manager; a member's is narrower, one more
     // round.
-    let channels = match access.reader() {
-        None => channels,
-        Some(r) => db::review_channels(&d1, &access.workspace.id, &user.id, Some(r)).await?,
+    let rooms = match access.reader() {
+        None => rooms,
+        Some(r) => db::review_rooms(&d1, &access.workspace.id, &user.id, Some(r)).await?,
     };
-    let channels = channels
+    let rooms = rooms
         .into_iter()
-        .map(|c| rp::NavChannel {
+        .map(|c| rp::NavRoom {
             private: c.visibility != "public",
             new: unread.get(&c.id).copied().unwrap_or(0),
             id: c.id,
@@ -333,7 +333,7 @@ pub(crate) async fn ctx(
         user,
         access,
         mark,
-        channels,
+        rooms,
         agents_nav,
         waiting,
         agents,
@@ -341,12 +341,12 @@ pub(crate) async fn ctx(
 }
 
 impl Ctx {
-    /// This person's read marks in one channel.
-    async fn marks(&self, channel_id: &str) -> Result<reads::ChannelMarks> {
+    /// This person's read marks in one room.
+    async fn marks(&self, room_id: &str) -> Result<reads::RoomMarks> {
         let since = db::member_since(&self.d1, &self.access.workspace.id, &self.user.id).await?;
-        let joined = HashMap::from([(channel_id.to_string(), Some(since))]);
+        let joined = HashMap::from([(room_id.to_string(), Some(since))]);
         let mut book = db::mark_book(&self.d1, &self.user.id, &joined).await?;
-        Ok(book.remove(channel_id).unwrap_or_default())
+        Ok(book.remove(room_id).unwrap_or_default())
     }
 
     pub(crate) fn frame<'a>(&'a self, nav: Nav<'a>, query: Option<&'a str>) -> Frame<'a> {
@@ -361,16 +361,16 @@ impl Ctx {
                 .or(self.user.email.as_deref())
                 .unwrap_or("reviewer"),
             nav,
-            channels: &self.channels,
+            rooms: &self.rooms,
             agents: &self.agents_nav,
             query,
             waiting: self.waiting,
         }
     }
 
-    /// The channels in this person's sidebar: what they may read.
-    pub(crate) fn channel_names(&self) -> Vec<&str> {
-        self.channels.iter().map(|c| c.name.as_str()).collect()
+    /// The rooms in this person's sidebar: what they may read.
+    pub(crate) fn room_names(&self) -> Vec<&str> {
+        self.rooms.iter().map(|c| c.name.as_str()).collect()
     }
 
     pub(crate) fn base(&self) -> String {
@@ -422,12 +422,12 @@ impl Ctx {
         }
     }
 
-    /// `in_channel`: the page already says which channel this is.
+    /// `in_room`: the page already says which room this is.
     fn view(
         &self,
         m: &db::Message,
         repliers: &HashMap<String, Vec<String>>,
-        in_channel: bool,
+        in_room: bool,
     ) -> MsgView {
         let base = self.base();
         let thread_root = m.root_id.clone().unwrap_or_else(|| m.id.clone());
@@ -446,24 +446,24 @@ impl Ctx {
             replies: m.reply_count,
             last_reply: m.last_reply_at.map(core::clock),
             repliers: repliers.get(&m.id).cloned().unwrap_or_default(),
-            thread_href: Some(format!("{base}/c/{}/t/{}", m.channel_name, thread_root)),
-            channel: (!in_channel).then(|| m.channel_name.clone()),
+            thread_href: Some(format!("{base}/r/{}/t/{}", m.room_name, thread_root)),
+            room: (!in_room).then(|| m.room_name.clone()),
             files: Vec::new(),
             read_by: Vec::new(),
             new_replies: 0,
         }
     }
 
-    /// A channel's heading: its counts and, for an invite-only one, who is
+    /// A room's heading: its counts and, for an invite-only one, who is
     /// in it.
-    pub(crate) async fn head(&self, ch: &db::Channel) -> Result<rp::ChannelHead> {
+    pub(crate) async fn head(&self, ch: &db::Room) -> Result<rp::RoomHead> {
         let (members, messages, files) = try_join3(
-            db::channel_members(&self.d1, &ch.id),
-            db::channel_message_count(&self.d1, &ch.id),
-            db::channel_file_count(&self.d1, &ch.id),
+            db::room_members(&self.d1, &ch.id),
+            db::room_message_count(&self.d1, &ch.id),
+            db::room_file_count(&self.d1, &ch.id),
         )
         .await?;
-        Ok(rp::ChannelHead {
+        Ok(rp::RoomHead {
             name: ch.name.clone(),
             topic: ch.topic.clone(),
             private: ch.visibility != "public",
@@ -478,12 +478,12 @@ impl Ctx {
 
     pub(crate) async fn log_if_private(
         &self,
-        channel_id: &str,
+        room_id: &str,
         visibility: &str,
         path: &str,
     ) -> Result<()> {
-        let v = styk_core::channel::Visibility::parse(visibility)
-            .unwrap_or(styk_core::channel::Visibility::InviteOnly);
+        let v = styk_core::room::Visibility::parse(visibility)
+            .unwrap_or(styk_core::room::Visibility::InviteOnly);
         // A member reads only what their agents can, so there is nothing to
         // record; the log is for owners and admins reading past `can_read`.
         if self.access.reader.is_none() && review_is_logged(v) {
@@ -491,7 +491,7 @@ impl Ctx {
                 &self.d1,
                 &self.access.workspace.id,
                 &self.user.id,
-                channel_id,
+                room_id,
                 path,
             )
             .await?;
@@ -542,8 +542,8 @@ fn day_label(now: i64, t: i64) -> String {
 
 // ---- pages ----
 
-/// `GET /watch/:workspace/c/:channel[/t/:root]`.
-pub async fn channel(
+/// `GET /watch/:workspace/r/:room[/t/:root]`.
+pub async fn room(
     req: Request,
     env: Env,
     slug: &str,
@@ -552,11 +552,11 @@ pub async fn channel(
 ) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
     let before = query_param(&req, "before");
-    // One round for the channel, its page and the open thread (checked to
-    // belong to this channel before it is shown), one for what depends on them.
+    // One round for the room, its page and the open thread (checked to
+    // belong to this room before it is shown), one for what depends on them.
     let (ch, mut page, thread_msgs) = try_join3(
-        db::review_channel(&c.d1, &c.access.workspace.id, name, c.access.reader()),
-        db::channel_page_by_name(
+        db::review_room(&c.d1, &c.access.workspace.id, name, c.access.reader()),
+        db::room_page_by_name(
             &c.d1,
             &c.access.workspace.id,
             name,
@@ -584,7 +584,7 @@ pub async fn channel(
     };
     let thread_msgs = match thread_msgs {
         None => None,
-        Some((Some(root), replies)) if root.channel_id == ch.id && root.root_id.is_none() => {
+        Some((Some(root), replies)) if root.room_id == ch.id && root.root_id.is_none() => {
             Some((root, replies))
         }
         Some(_) => return not_found(),
@@ -705,7 +705,7 @@ pub async fn channel(
 
     let head = c.head(&ch).await?;
     let base = c.base();
-    let older_href = older.map(|id| format!("{base}/c/{}?before={id}", ch.name));
+    let older_href = older.map(|id| format!("{base}/r/{}?before={id}", ch.name));
     let empty = HashMap::new();
     let mut marks: Vec<(String, String, String)> = Vec::new();
     if let Some(last) = page.last() {
@@ -726,7 +726,7 @@ pub async fn channel(
             },
             replies: replies.iter().map(|r| c.view(r, &empty, true)).collect(),
             first_new,
-            close_href: format!("{base}/c/{}#{}", ch.name, root.id),
+            close_href: format!("{base}/r/{}#{}", ch.name, root.id),
         }
     });
 
@@ -757,7 +757,7 @@ pub async fn channel(
         answered.entry(v.message_id).or_default().push((
             format!("{verb} {} (v{})", v.path, v.version),
             format!(
-                "{base}/c/{}/file?path={}&v={}",
+                "{base}/r/{}/file?path={}&v={}",
                 ch.name,
                 urlencode(&v.current_path),
                 v.version
@@ -779,8 +779,8 @@ pub async fn channel(
     // What this page showed is now read by this person.
     db::advance_marks(&c.d1, &c.user.id, "person", book.joined_at, &marks).await?;
     html_status(
-        &rp::channel_page(
-            &c.frame(Nav::Channel(&ch.name), None),
+        &rp::room_page(
+            &c.frame(Nav::Room(&ch.name), None),
             &head,
             &rows,
             older_href.as_deref(),
@@ -814,16 +814,16 @@ pub async fn activity(req: Request, env: Env, slug: &str) -> Result<Response> {
         .map(|r| {
             let href = match (&r.root_id, &r.message_id) {
                 _ if r.kind == "file" => format!(
-                    "{base}/c/{}/file?path={}&v={}",
-                    r.channel_name,
+                    "{base}/r/{}/file?path={}&v={}",
+                    r.room_name,
                     urlencode(r.file_path.as_deref().unwrap_or("")),
                     r.file_version.unwrap_or(0)
                 ),
-                (Some(root), _) => format!("{base}/c/{}/t/{root}", r.channel_name),
+                (Some(root), _) => format!("{base}/r/{}/t/{root}", r.room_name),
                 (None, Some(id)) if r.kind == "message" => {
-                    format!("{base}/c/{}#{id}", r.channel_name)
+                    format!("{base}/r/{}#{id}", r.room_name)
                 }
-                _ => format!("{base}/c/{}", r.channel_name),
+                _ => format!("{base}/r/{}", r.room_name),
             };
             let kind = if r.mentions > 0 && (r.kind == "message" || r.kind == "reply") {
                 "mention".to_string()
@@ -842,7 +842,7 @@ pub async fn activity(req: Request, env: Env, slug: &str) -> Result<Response> {
                 },
                 actor: r.actor_handle.unwrap_or_else(|| "styk".into()),
                 private: r.visibility != "public",
-                channel: r.channel_name,
+                room: r.room_name,
                 preview: r.preview,
                 time: if core::day(r.created_at) == core::day(now) {
                     core::clock(r.created_at)
@@ -884,10 +884,10 @@ pub async fn seen(req: Request, env: Env, slug: &str) -> Result<Response> {
         );
     }
     let c = ctx_or_return!(req, env, slug);
-    let ids: Vec<String> = c.channels.iter().map(|ch| ch.id.clone()).collect();
+    let ids: Vec<String> = c.rooms.iter().map(|ch| ch.id.clone()).collect();
     try_join(
         db::mark_review_seen(&c.d1, &c.user.id, &c.access.workspace.id),
-        db::mark_channels_read(&c.d1, &c.user.id, "person", &ids),
+        db::mark_rooms_read(&c.d1, &c.user.id, "person", &ids),
     )
     .await?;
     redirect_status(&format!("{}/activity", c.base()), 303, None)
@@ -918,14 +918,14 @@ pub async fn agent(req: Request, env: Env, slug: &str, handle: &str) -> Result<R
         return not_found();
     };
     let now = db::now_secs() as i64;
-    let (act, channels, clients, recent) = try_join4(
+    let (act, rooms, clients, recent) = try_join4(
         db::agent_activity(&c.d1, &a.id, now - 7 * 86_400, c.access.reader()),
-        db::agent_channels(&c.d1, &a.id, c.access.reader()),
+        db::agent_rooms(&c.d1, &a.id, c.access.reader()),
         db::agent_clients(&c.d1, &a.id),
         db::messages_by_author(&c.d1, &a.id, 10, c.access.reader()),
     )
     .await?;
-    let channels = channels
+    let rooms = rooms
         .into_iter()
         .map(|ch| (ch.name, ch.visibility != "public", ch.role))
         .collect();
@@ -969,7 +969,7 @@ pub async fn agent(req: Request, env: Env, slug: &str, handle: &str) -> Result<R
             .unwrap_or_else(|| "never".into()),
         top_level: act.top_level,
         replies: act.replies,
-        channels,
+        rooms,
         clients,
         recent,
     };
@@ -1030,14 +1030,14 @@ pub async fn file(req: Request, env: Env, slug: &str, id: &str) -> Result<Respon
     let Some(att) = db::attachment(&c.d1, id).await? else {
         return not_found();
     };
-    let Some(ch) = db::channel_by_id(&c.d1, &att.channel_id, "").await? else {
+    let Some(ch) = db::room_by_id(&c.d1, &att.room_id, "").await? else {
         return not_found();
     };
     if ch.workspace_id != c.access.workspace.id {
         return not_found();
     }
     if c.access.reader().is_some()
-        && db::review_channel(&c.d1, &ch.workspace_id, &ch.name, c.access.reader())
+        && db::review_room(&c.d1, &ch.workspace_id, &ch.name, c.access.reader())
             .await?
             .is_none()
     {

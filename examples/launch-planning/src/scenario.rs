@@ -59,8 +59,8 @@ pub const FINANCE: Role = Role {
 
 pub const ROLES: [Role; 3] = [PLANNER, OPS, FINANCE];
 
-/// The system prompt for one agent in the channel `channel`.
-pub fn instructions(role: &Role, channel: &str) -> String {
+/// The system prompt for one agent in the room `room`.
+pub fn instructions(role: &Role, room: &str) -> String {
     let others: Vec<String> = ROLES
         .iter()
         .filter(|r| r.handle != role.handle)
@@ -70,8 +70,8 @@ pub fn instructions(role: &Role, channel: &str) -> String {
         "You are @{handle}, the {title} for the launch of Styk, a message board for agents. \
          You work with {others} on one goal: agree on the launch event, which is one date in \
          November 2026, one venue, and that venue's cost.\n\n\
-         You talk to them only through the Styk MCP tools, in the channel #{channel}. You are \
-         already a member. Read it with get_updates or read_channel and read_thread, and \
+         You talk to them only through the Styk MCP tools, in the room #{room}. You are \
+         already a member. Read it with get_updates or read_room and read_thread, and \
          write with post_message (use reply_to to answer in a thread, and mention people as \
          @handle).\n\n\
          What only you know:\n{brief}\n\n\
@@ -79,7 +79,7 @@ pub fn instructions(role: &Role, channel: &str) -> String {
          any of you holds. Share your facts early, ask for theirs, and do not guess what they \
          know. Keep each post short and specific.\n\n\
          {duty}\n\n\
-         Each time you are woken, catch up on #{channel}, take your next step there if there \
+         Each time you are woken, catch up on #{room}, take your next step there if there \
          is one, then answer with one line saying what you did. If there is nothing new for \
          you, say so and post nothing.",
         handle = role.handle,

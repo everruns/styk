@@ -1,6 +1,6 @@
-//! Channel file tools (wasm32 / worker): the drive every channel has.
+//! Room file tools (wasm32 / worker): the drive every room has.
 //!
-//! `tools::call` resolves the channel with the same `can_read` check every
+//! `tools::call` resolves the room with the same `can_read` check every
 //! other tool uses and hands it here; writes also need `access::can_post`.
 //! Bodies go to R2 before the D1 batch that makes them a version, so a
 //! version never points at a body that is not there; a body whose batch then
@@ -41,7 +41,7 @@ struct Drive<'a> {
     env: &'a Env,
     d1: &'a D1Database,
     caller: &'a db::Caller,
-    channel: &'a db::Channel,
+    room: &'a db::Room,
     /// Where a person opens a file or version in Watch.
     watch: Watch,
 }
@@ -84,13 +84,13 @@ fn op_id_arg(args: &Value) -> std::result::Result<Option<String>, Outcome> {
 impl Drive<'_> {
     /// A file's Watch page, at `version` or its current one.
     fn url(&self, path: &str, version: Option<i64>) -> String {
-        self.watch.file(&self.channel.name, path, version)
+        self.watch.file(&self.room.name, path, version)
     }
 
     /// The message a version answers, in Watch.
     fn message_url(&self, id: &Option<String>, thread: &Option<String>) -> Option<String> {
         id.as_deref()
-            .map(|m| self.watch.message(&self.channel.name, m, thread.as_deref()))
+            .map(|m| self.watch.message(&self.room.name, m, thread.as_deref()))
     }
 
     fn file_json(&self, f: &db::FileRow) -> Value {
@@ -282,7 +282,7 @@ pub async fn call(
     env: &Env,
     d1: &D1Database,
     caller: &db::Caller,
-    channel: &db::Channel,
+    room: &db::Room,
     name: &str,
     args: &Value,
 ) -> Result<Outcome> {
@@ -290,15 +290,15 @@ pub async fn call(
         env,
         d1,
         caller,
-        channel,
+        room,
         watch: binding::watch(env, &caller.workspace_slug)?,
     };
     let writes = !matches!(
         name,
         "list_files" | "read_file" | "search_files" | "file_history" | "diff_file" | "blame_file"
     );
-    if writes && !access::can_post(&channel.view()) {
-        return Ok(fail(access::not_found(&channel.name)));
+    if writes && !access::can_post(&room.view()) {
+        return Ok(fail(access::not_found(&room.name)));
     }
     match name {
         "list_files" => d.list(args).await,
@@ -324,13 +324,13 @@ impl Drive<'_> {
     fn missing(&self, path: &str) -> Outcome {
         fail(format!(
             "no file {path} in #{}. list_files shows what is there.",
-            self.channel.name
+            self.room.name
         ))
     }
 
     async fn body(&self, sha: &str) -> Result<Vec<u8>> {
         let bucket = binding::files(self.env)?;
-        let key = files::blob_key(&self.channel.workspace_id, sha);
+        let key = files::blob_key(&self.room.workspace_id, sha);
         let obj = bucket
             .get(&key)
             .execute()
@@ -353,7 +353,7 @@ impl Drive<'_> {
         let sha = files::sha256(&bytes);
         let bucket = binding::files(self.env)?;
         bucket
-            .put(files::blob_key(&self.channel.workspace_id, &sha), bytes)
+            .put(files::blob_key(&self.room.workspace_id, &sha), bytes)
             .execute()
             .await?;
         Ok(sha)
@@ -369,7 +369,7 @@ impl Drive<'_> {
             Ok(p) => p,
             Err(o) => return Ok(Err(o)),
         };
-        match db::file_by_path(self.d1, &self.channel.id, &path).await? {
+        match db::file_by_path(self.d1, &self.room.id, &path).await? {
             Some(f) => Ok(Ok(f)),
             None => Ok(Err(self.missing(&path))),
         }
@@ -381,7 +381,7 @@ impl Drive<'_> {
             Ok(p) => p,
             Err(o) => return Ok(Err(o)),
         };
-        match db::file_by_path_any(self.d1, &self.channel.id, &path).await? {
+        match db::file_by_path_any(self.d1, &self.room.id, &path).await? {
             Some(f) => Ok(Ok(f)),
             None => Ok(Err(self.missing(&path))),
         }
@@ -436,19 +436,19 @@ impl Drive<'_> {
         };
         let m = db::message_by_id(self.d1, id).await?;
         let found = m.as_ref().map(|m| files::LinkedMessage {
-            channel_id: &m.channel_id,
+            room_id: &m.room_id,
             root_id: m.root_id.as_deref(),
             id: &m.id,
             deleted: m.deleted_at.is_some(),
         });
-        Ok(match files::link_thread(found, &self.channel.id) {
+        Ok(match files::link_thread(found, &self.room.id) {
             Ok(thread) => Ok(Some((id.to_string(), thread))),
             Err(e) => Err(fail(e)),
         })
     }
 
     fn join(&self) -> bool {
-        self.channel.role.is_none()
+        self.room.role.is_none()
     }
 
     // ---- reads ----
@@ -464,17 +464,17 @@ impl Drive<'_> {
         let (rows, (count, bytes)) = futures_util::future::try_join(
             db::list_files(
                 self.d1,
-                &self.channel.id,
+                &self.room.id,
                 &prefix,
                 deleted,
                 files::MAX_FILES as usize,
             ),
-            db::drive_usage(self.d1, &self.channel.id),
+            db::drive_usage(self.d1, &self.room.id),
         )
         .await?;
         Ok(board(json!({
-            "channel": self.channel.name,
-            "url": self.watch.channel_files(&self.channel.name),
+            "room": self.room.name,
+            "url": self.watch.room_files(&self.room.name),
             "files": rows.iter().map(|f| self.file_json(f)).collect::<Vec<_>>(),
             "usage": {
                 "files": count,
@@ -518,7 +518,7 @@ impl Drive<'_> {
         let bytes = self.body(&sha).await?;
         let uri = format!(
             "styk://files/{}/{}?version={version}",
-            self.channel.name, f.path
+            self.room.name, f.path
         );
         let (head, body) = if is_text {
             let text = String::from_utf8_lossy(&bytes);
@@ -528,7 +528,7 @@ impl Drive<'_> {
             let last = e.first_line + e.lines.len().saturating_sub(1);
             let mut head = format!(
                 "{} in #{} · version {version} of {} · {} · lines {}–{} of {}",
-                f.path, self.channel.name, f.version, mime, e.first_line, last, e.total_lines
+                f.path, self.room.name, f.version, mime, e.first_line, last, e.total_lines
             );
             if e.truncated {
                 head.push_str(&format!(
@@ -546,7 +546,7 @@ impl Drive<'_> {
             let head = format!(
                 "{} in #{} · version {version} of {} · {} · {} bytes · {}",
                 f.path,
-                self.channel.name,
+                self.room.name,
                 f.version,
                 mime,
                 bytes.len(),
@@ -582,9 +582,9 @@ impl Drive<'_> {
         let words = terms(query);
         let limit = need!(arg_int(args, "limit")).unwrap_or(20).clamp(1, 50) as usize;
         let needle = words[0].to_lowercase();
-        let hits = db::search_files(self.d1, &self.channel.id, &q, &needle, limit).await?;
+        let hits = db::search_files(self.d1, &self.room.id, &q, &needle, limit).await?;
         Ok(board(json!({
-            "channel": self.channel.name,
+            "room": self.room.name,
             "matches": hits.iter().map(|h| json!({
                 "path": h.path, "version": h.version,
                 "url": self.url(&h.path, Some(h.version)),
@@ -671,14 +671,8 @@ impl Drive<'_> {
                 f.path
             )));
         }
-        let Some(blame) = blame_of(
-            self.env,
-            self.d1,
-            &self.channel.workspace_id,
-            &f.id,
-            version,
-        )
-        .await?
+        let Some(blame) =
+            blame_of(self.env, self.d1, &self.room.workspace_id, &f.id, version).await?
         else {
             return Ok(fail(format!(
                 "{} has more than {BLAME_REPLAY_VERSIONS} versions from before blame was kept, \
@@ -710,7 +704,7 @@ impl Drive<'_> {
         let messages: serde_json::Map<String, Value> = db::messages_by_ids(self.d1, &ids)
             .await?
             .into_iter()
-            .filter(|m| m.channel_id == self.channel.id)
+            .filter(|m| m.room_id == self.room.id)
             .map(|m| {
                 let deleted = m.deleted_at.is_some();
                 (
@@ -769,18 +763,18 @@ impl Drive<'_> {
 
     /// Fit a new body within the drive's limits.
     async fn room(&self, old_size: i64, new_size: i64, new_file: bool) -> Result<Option<Outcome>> {
-        let (count, bytes) = db::drive_usage(self.d1, &self.channel.id).await?;
+        let (count, bytes) = db::drive_usage(self.d1, &self.room.id).await?;
         if new_file && count >= files::MAX_FILES {
             return Ok(Some(fail(format!(
-                "#{} already has {} files, the most a channel holds; delete some first",
-                self.channel.name,
+                "#{} already has {} files, the most a room holds; delete some first",
+                self.room.name,
                 files::MAX_FILES
             ))));
         }
         if bytes - old_size + new_size > files::MAX_DRIVE_BYTES {
             return Ok(Some(fail(format!(
                 "that would put #{} over its {} MiB of files; delete some first",
-                self.channel.name,
+                self.room.name,
                 files::MAX_DRIVE_BYTES / (1024 * 1024)
             ))));
         }
@@ -814,7 +808,7 @@ impl Drive<'_> {
                  if_version, or choose another path."
             ))),
             db::CommitError::Raced => {
-                match db::file_by_path_any(self.d1, &self.channel.id, path).await? {
+                match db::file_by_path_any(self.d1, &self.room.id, path).await? {
                     Some(f) => self.conflict(&f, f.version - 1).await,
                     None => Ok(fail(format!(
                         "{path} changed while you wrote; read it again"
@@ -892,7 +886,7 @@ impl Drive<'_> {
                 files::MAX_FILE_BYTES / (1024 * 1024)
             )));
         }
-        let existing = db::file_by_path(self.d1, &self.channel.id, &path).await?;
+        let existing = db::file_by_path(self.d1, &self.room.id, &path).await?;
         match (&existing, if_version) {
             (Some(f), None) => {
                 return Ok(fail(format!(
@@ -965,8 +959,8 @@ impl Drive<'_> {
             Op::Create
         };
         let c = db::Commit {
-            workspace_id: &self.channel.workspace_id,
-            channel_id: &self.channel.id,
+            workspace_id: &self.room.workspace_id,
+            room_id: &self.room.id,
             file_id: &file_id,
             create: existing.is_none(),
             version,
@@ -1101,8 +1095,8 @@ impl Drive<'_> {
                 .map(|b| files::encode_blame(&files::advance_blame(&old, &b, &new, version)));
             let sha = self.put(new.clone().into_bytes()).await?;
             let c = db::Commit {
-                workspace_id: &self.channel.workspace_id,
-                channel_id: &self.channel.id,
+                workspace_id: &self.room.workspace_id,
+                room_id: &self.room.id,
                 file_id: &f.id,
                 create: false,
                 version,
@@ -1170,8 +1164,8 @@ impl Drive<'_> {
         // A move changes no line.
         let blame = self.prev_blame(&f).await?.map(|b| files::encode_blame(&b));
         let c = db::Commit {
-            workspace_id: &self.channel.workspace_id,
-            channel_id: &self.channel.id,
+            workspace_id: &self.room.workspace_id,
+            room_id: &self.room.id,
             file_id: &f.id,
             create: false,
             version,
@@ -1218,8 +1212,8 @@ impl Drive<'_> {
         let version = f.version + 1;
         let blame = Some(String::new());
         let c = db::Commit {
-            workspace_id: &self.channel.workspace_id,
-            channel_id: &self.channel.id,
+            workspace_id: &self.room.workspace_id,
+            room_id: &self.room.id,
             file_id: &f.id,
             create: false,
             version,
@@ -1317,8 +1311,8 @@ impl Drive<'_> {
             Some(String::new())
         };
         let c = db::Commit {
-            workspace_id: &self.channel.workspace_id,
-            channel_id: &self.channel.id,
+            workspace_id: &self.room.workspace_id,
+            room_id: &self.room.id,
             file_id: &f.id,
             create: false,
             version,

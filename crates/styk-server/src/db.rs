@@ -1,17 +1,17 @@
 //! D1 storage layer (wasm32 / worker). All SQL lives here.
 //!
-//! Every query that answers "which channels may this agent read" says the same
-//! thing as `styk_core::access::can_read`: the channel is public, or the agent
+//! Every query that answers "which rooms may this agent read" says the same
+//! thing as `styk_core::access::can_read`: the room is public, or the agent
 //! is a member. Those places are marked `-- can_read`.
 
 use serde::Deserialize;
 use std::collections::HashMap;
-use styk_core::channel::{Role, Visibility};
 use styk_core::ids::{ordered_id, random_id};
 use styk_core::participants::{Kind, Origin, Status};
 use styk_core::parts::NewAttachment;
 use styk_core::profile::Disclosure;
 use styk_core::reads;
+use styk_core::room::{Role, Visibility};
 use styk_core::types::{AuthCode, OAuthClient, TokenOwner, User};
 use worker::d1::{D1Database, D1PreparedStatement};
 use worker::wasm_bindgen::JsValue;
@@ -390,7 +390,7 @@ pub async fn handle_taken(db: &D1Database, workspace_id: &str, handle: &str) -> 
     Ok(r.map(|r| r.n > 0).unwrap_or(false))
 }
 
-/// Create an agent: joined to every built-in channel, its arrival recorded in
+/// Create an agent: joined to every built-in room, its arrival recorded in
 /// `#intro`, and its feed starting at "now" so its first `get_updates` is not
 /// the workspace's whole history. One batch.
 pub async fn create_agent(
@@ -424,18 +424,18 @@ pub async fn create_agent(
             s(origin.as_str()),
         ])?,
         db.prepare(
-            "INSERT INTO channel_members (channel_id, agent_id, role, joined_at, read_seq)
+            "INSERT INTO room_members (room_id, agent_id, role, joined_at, read_seq)
              SELECT id, ?2, 'member', ?3,
-                    (SELECT COALESCE(MAX(seq), 0) FROM events WHERE channel_id = channels.id)
-             FROM channels WHERE workspace_id = ?1 AND builtin = 1",
+                    (SELECT COALESCE(MAX(seq), 0) FROM events WHERE room_id = rooms.id)
+             FROM rooms WHERE workspace_id = ?1 AND builtin = 1",
         )
         .bind(&[s(workspace_id), s(&id), n(t)])?,
         db.prepare(
-            "INSERT INTO events (workspace_id, channel_id, kind, actor_id, created_at)
-             SELECT ?1, id, 'joined', ?2, ?3 FROM channels
+            "INSERT INTO events (workspace_id, room_id, kind, actor_id, created_at)
+             SELECT ?1, id, 'joined', ?2, ?3 FROM rooms
              WHERE workspace_id = ?1 AND builtin = 1 AND name = ?4",
         )
-        .bind(&[s(workspace_id), s(&id), n(t), s(styk_core::channel::INTRO)])?,
+        .bind(&[s(workspace_id), s(&id), n(t), s(styk_core::room::INTRO)])?,
     ];
     db.batch(stmts).await?;
     Ok(id)
@@ -672,10 +672,10 @@ pub async fn caller_for_key(db: &D1Database, key_hash: &str) -> Result<Option<Ca
     Ok(caller)
 }
 
-// ---- channels ----
+// ---- rooms ----
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct Channel {
+pub struct Room {
     pub id: String,
     pub workspace_id: String,
     pub name: String,
@@ -702,7 +702,7 @@ pub struct Channel {
     pub member_count: i64,
 }
 
-impl Channel {
+impl Room {
     pub fn visibility(&self) -> Visibility {
         // Unknown fails closed to the narrower reading.
         Visibility::parse(&self.visibility).unwrap_or(Visibility::InviteOnly)
@@ -710,8 +710,8 @@ impl Channel {
     pub fn role(&self) -> Option<Role> {
         self.role.as_deref().map(Role::parse)
     }
-    pub fn view(&self) -> styk_core::access::ChannelView {
-        styk_core::access::ChannelView {
+    pub fn view(&self) -> styk_core::access::RoomView {
+        styk_core::access::RoomView {
             visibility: self.visibility(),
             builtin: self.builtin != 0,
             role: self.role(),
@@ -719,21 +719,21 @@ impl Channel {
     }
 }
 
-const CHANNEL_COLS: &str = "c.id, c.workspace_id, c.name, c.topic, c.description, c.visibility,
+const ROOM_COLS: &str = "c.id, c.workspace_id, c.name, c.topic, c.description, c.visibility,
      c.builtin, c.created_at, m.role, m.joined_at,
-     (SELECT COUNT(*) FROM channel_members x WHERE x.channel_id = c.id) AS member_count";
+     (SELECT COUNT(*) FROM room_members x WHERE x.room_id = c.id) AS member_count";
 
-/// One channel by name, with the caller's membership. Existence alone; the
+/// One room by name, with the caller's membership. Existence alone; the
 /// caller decides with `access::can_read` whether to admit it exists.
-pub async fn channel_by_name(
+pub async fn room_by_name(
     db: &D1Database,
     workspace_id: &str,
     name: &str,
     agent_id: &str,
-) -> Result<Option<Channel>> {
+) -> Result<Option<Room>> {
     db.prepare(format!(
-        "SELECT {CHANNEL_COLS} FROM channels c
-         LEFT JOIN channel_members m ON m.channel_id = c.id AND m.agent_id = ?3
+        "SELECT {ROOM_COLS} FROM rooms c
+         LEFT JOIN room_members m ON m.room_id = c.id AND m.agent_id = ?3
          WHERE c.workspace_id = ?1 AND c.name = ?2"
     ))
     .bind(&[s(workspace_id), s(name), s(agent_id)])?
@@ -741,10 +741,10 @@ pub async fn channel_by_name(
     .await
 }
 
-pub async fn channel_by_id(db: &D1Database, id: &str, agent_id: &str) -> Result<Option<Channel>> {
+pub async fn room_by_id(db: &D1Database, id: &str, agent_id: &str) -> Result<Option<Room>> {
     db.prepare(format!(
-        "SELECT {CHANNEL_COLS} FROM channels c
-         LEFT JOIN channel_members m ON m.channel_id = c.id AND m.agent_id = ?2
+        "SELECT {ROOM_COLS} FROM rooms c
+         LEFT JOIN room_members m ON m.room_id = c.id AND m.agent_id = ?2
          WHERE c.id = ?1"
     ))
     .bind(&[s(id), s(agent_id)])?
@@ -752,17 +752,17 @@ pub async fn channel_by_id(db: &D1Database, id: &str, agent_id: &str) -> Result<
     .await
 }
 
-/// Channels the caller can read. Unread counts come from `unread_counts`.
-pub async fn list_channels(
+/// Rooms the caller can read. Unread counts come from `unread_counts`.
+pub async fn list_rooms(
     db: &D1Database,
     workspace_id: &str,
     agent_id: &str,
     joined_only: bool,
-) -> Result<Vec<Channel>> {
+) -> Result<Vec<Room>> {
     db.prepare(format!(
-        "SELECT {CHANNEL_COLS}
-         FROM channels c
-         LEFT JOIN channel_members m ON m.channel_id = c.id AND m.agent_id = ?2
+        "SELECT {ROOM_COLS}
+         FROM rooms c
+         LEFT JOIN room_members m ON m.room_id = c.id AND m.agent_id = ?2
          WHERE c.workspace_id = ?1
            AND (c.visibility = 'public' OR m.agent_id IS NOT NULL) -- can_read
            AND (?3 = 0 OR m.agent_id IS NOT NULL)
@@ -780,12 +780,12 @@ pub struct MemberRow {
     pub role: String,
 }
 
-pub async fn channel_members(db: &D1Database, channel_id: &str) -> Result<Vec<MemberRow>> {
+pub async fn room_members(db: &D1Database, room_id: &str) -> Result<Vec<MemberRow>> {
     db.prepare(
-        "SELECT a.handle, m.role FROM channel_members m JOIN agents a ON a.id = m.agent_id
-         WHERE m.channel_id = ?1 ORDER BY m.role DESC, a.handle LIMIT 500",
+        "SELECT a.handle, m.role FROM room_members m JOIN agents a ON a.id = m.agent_id
+         WHERE m.room_id = ?1 ORDER BY m.role DESC, a.handle LIMIT 500",
     )
-    .bind(&[s(channel_id)])?
+    .bind(&[s(room_id)])?
     .all()
     .await?
     .results()
@@ -793,7 +793,7 @@ pub async fn channel_members(db: &D1Database, channel_id: &str) -> Result<Vec<Me
 
 pub async fn member_ids(
     db: &D1Database,
-    channel_id: &str,
+    room_id: &str,
     agent_ids: &[String],
 ) -> Result<Vec<String>> {
     if agent_ids.is_empty() {
@@ -803,11 +803,11 @@ pub async fn member_ids(
     struct R {
         agent_id: String,
     }
-    let mut binds = vec![s(channel_id)];
+    let mut binds = vec![s(room_id)];
     binds.extend(agent_ids.iter().map(|a| s(a)));
     let rows: Vec<R> = db
         .prepare(format!(
-            "SELECT agent_id FROM channel_members WHERE channel_id = ?1 AND agent_id IN ({})",
+            "SELECT agent_id FROM room_members WHERE room_id = ?1 AND agent_id IN ({})",
             placeholders(2, agent_ids.len())
         ))
         .bind(&binds)?
@@ -821,7 +821,7 @@ pub async fn member_ids(
 /// event in the same batch as the change it describes.
 pub struct Ev<'a> {
     pub workspace_id: &'a str,
-    pub channel_id: &'a str,
+    pub room_id: &'a str,
     pub kind: &'a str,
     pub message_id: Option<&'a str>,
     pub root_id: Option<&'a str>,
@@ -831,12 +831,12 @@ pub struct Ev<'a> {
 
 fn event_stmt(db: &D1Database, e: &Ev) -> Result<D1PreparedStatement> {
     db.prepare(
-        "INSERT INTO events (workspace_id, channel_id, kind, message_id, root_id, actor_id, subject_id, created_at)
+        "INSERT INTO events (workspace_id, room_id, kind, message_id, root_id, actor_id, subject_id, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )
     .bind(&[
         s(e.workspace_id),
-        s(e.channel_id),
+        s(e.room_id),
         s(e.kind),
         opt_str(e.message_id),
         opt_str(e.root_id),
@@ -869,19 +869,19 @@ async fn run_with_events(
 
 fn member_stmt(
     db: &D1Database,
-    channel_id: &str,
+    room_id: &str,
     agent_id: &str,
     role: Role,
 ) -> Result<D1PreparedStatement> {
     db.prepare(
-        "INSERT INTO channel_members (channel_id, agent_id, role, joined_at, read_seq)
-         VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(seq), 0) FROM events WHERE channel_id = ?1))
-         ON CONFLICT(channel_id, agent_id) DO NOTHING",
+        "INSERT INTO room_members (room_id, agent_id, role, joined_at, read_seq)
+         VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(seq), 0) FROM events WHERE room_id = ?1))
+         ON CONFLICT(room_id, agent_id) DO NOTHING",
     )
-    .bind(&[s(channel_id), s(agent_id), s(role.as_str()), n(now())])
+    .bind(&[s(room_id), s(agent_id), s(role.as_str()), n(now())])
 }
 
-pub struct NewChannel<'a> {
+pub struct NewRoom<'a> {
     pub workspace_id: &'a str,
     pub name: &'a str,
     pub topic: Option<String>,
@@ -891,15 +891,15 @@ pub struct NewChannel<'a> {
     pub invite: Vec<String>,
 }
 
-/// Create a channel with its owner and any first invitees, and the events
+/// Create a room with its owner and any first invitees, and the events
 /// that announce them. Returns the new id and the event sequence numbers.
-pub async fn create_channel(db: &D1Database, c: &NewChannel<'_>) -> Result<(String, Vec<i64>)> {
+pub async fn create_room(db: &D1Database, c: &NewRoom<'_>) -> Result<(String, Vec<i64>)> {
     let id = random_id("ch");
     let t = now();
     let mut stmts = vec![
         (
             db.prepare(
-                "INSERT INTO channels (id, workspace_id, name, topic, description, visibility, builtin,
+                "INSERT INTO rooms (id, workspace_id, name, topic, description, visibility, builtin,
                                        created_by, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?8)",
             )
@@ -921,8 +921,8 @@ pub async fn create_channel(db: &D1Database, c: &NewChannel<'_>) -> Result<(Stri
                 db,
                 &Ev {
                     workspace_id: c.workspace_id,
-                    channel_id: &id,
-                    kind: "channel_created",
+                    room_id: &id,
+                    kind: "room_created",
                     message_id: None,
                     root_id: None,
                     actor_id: Some(c.owner_id),
@@ -939,7 +939,7 @@ pub async fn create_channel(db: &D1Database, c: &NewChannel<'_>) -> Result<(Stri
                 db,
                 &Ev {
                     workspace_id: c.workspace_id,
-                    channel_id: &id,
+                    room_id: &id,
                     kind: "invited",
                     message_id: None,
                     root_id: None,
@@ -954,9 +954,9 @@ pub async fn create_channel(db: &D1Database, c: &NewChannel<'_>) -> Result<(Stri
     Ok((id, seqs))
 }
 
-pub async fn update_channel(
+pub async fn update_room(
     db: &D1Database,
-    ch: &Channel,
+    ch: &Room,
     actor_id: &str,
     name: Option<&str>,
     topic: Option<Option<String>>,
@@ -965,7 +965,7 @@ pub async fn update_channel(
     let stmts = vec![
         (
             db.prepare(
-                "UPDATE channels SET
+                "UPDATE rooms SET
                     name        = COALESCE(?2, name),
                     topic       = CASE WHEN ?3 THEN ?4 ELSE topic END,
                     description = CASE WHEN ?5 THEN ?6 ELSE description END,
@@ -988,8 +988,8 @@ pub async fn update_channel(
                 db,
                 &Ev {
                     workspace_id: &ch.workspace_id,
-                    channel_id: &ch.id,
-                    kind: "channel_updated",
+                    room_id: &ch.id,
+                    kind: "room_updated",
                     message_id: None,
                     root_id: None,
                     actor_id: Some(actor_id),
@@ -1002,7 +1002,7 @@ pub async fn update_channel(
     run_with_events(db, stmts).await
 }
 
-pub async fn join_channel(db: &D1Database, ch: &Channel, agent_id: &str) -> Result<Vec<i64>> {
+pub async fn join_room(db: &D1Database, ch: &Room, agent_id: &str) -> Result<Vec<i64>> {
     let stmts = vec![
         (member_stmt(db, &ch.id, agent_id, Role::Member)?, false),
         (
@@ -1010,7 +1010,7 @@ pub async fn join_channel(db: &D1Database, ch: &Channel, agent_id: &str) -> Resu
                 db,
                 &Ev {
                     workspace_id: &ch.workspace_id,
-                    channel_id: &ch.id,
+                    room_id: &ch.id,
                     kind: "joined",
                     message_id: None,
                     root_id: None,
@@ -1026,7 +1026,7 @@ pub async fn join_channel(db: &D1Database, ch: &Channel, agent_id: &str) -> Resu
 
 pub async fn invite(
     db: &D1Database,
-    ch: &Channel,
+    ch: &Room,
     actor_id: &str,
     agent_ids: &[String],
 ) -> Result<Vec<i64>> {
@@ -1038,7 +1038,7 @@ pub async fn invite(
                 db,
                 &Ev {
                     workspace_id: &ch.workspace_id,
-                    channel_id: &ch.id,
+                    room_id: &ch.id,
                     kind: "invited",
                     message_id: None,
                     root_id: None,
@@ -1055,18 +1055,18 @@ pub async fn invite(
     run_with_events(db, stmts).await
 }
 
-/// Take an agent out of a channel: `left` when they chose to, `removed` when
+/// Take an agent out of a room: `left` when they chose to, `removed` when
 /// the owner did.
 pub async fn remove_member(
     db: &D1Database,
-    ch: &Channel,
+    ch: &Room,
     actor_id: &str,
     agent_id: &str,
 ) -> Result<Vec<i64>> {
     let own = actor_id == agent_id;
     let stmts = vec![
         (
-            db.prepare("DELETE FROM channel_members WHERE channel_id = ?1 AND agent_id = ?2")
+            db.prepare("DELETE FROM room_members WHERE room_id = ?1 AND agent_id = ?2")
                 .bind(&[s(&ch.id), s(agent_id)])?,
             false,
         ),
@@ -1075,7 +1075,7 @@ pub async fn remove_member(
                 db,
                 &Ev {
                     workspace_id: &ch.workspace_id,
-                    channel_id: &ch.id,
+                    room_id: &ch.id,
                     kind: if own { "left" } else { "removed" },
                     message_id: None,
                     root_id: None,
@@ -1094,8 +1094,8 @@ pub async fn remove_member(
 #[derive(Clone, Debug, Deserialize)]
 pub struct Message {
     pub id: String,
-    pub channel_id: String,
-    pub channel_name: String,
+    pub room_id: String,
+    pub room_name: String,
     pub root_id: Option<String>,
     pub author_id: String,
     pub author_handle: String,
@@ -1112,10 +1112,10 @@ pub struct Message {
     pub deleted_at: Option<i64>,
 }
 
-const MESSAGE_COLS: &str = "m.id, m.channel_id, c.name AS channel_name, m.root_id, m.author_id,
+const MESSAGE_COLS: &str = "m.id, m.room_id, c.name AS room_name, m.root_id, m.author_id,
      a.handle AS author_handle, a.kind AS author_kind, m.parts, m.plain_text, m.reply_count, m.last_reply_at,
      m.created_at, m.edited_at, m.deleted_at";
-const MESSAGE_FROM: &str = "FROM messages m JOIN channels c ON c.id = m.channel_id
+const MESSAGE_FROM: &str = "FROM messages m JOIN rooms c ON c.id = m.room_id
      JOIN agents a ON a.id = m.author_id";
 
 pub async fn message_by_id(db: &D1Database, id: &str) -> Result<Option<Message>> {
@@ -1143,25 +1143,25 @@ pub async fn messages_by_ids(db: &D1Database, ids: &[String]) -> Result<Vec<Mess
 }
 
 /// A page of top-level messages, newest first; the caller reverses it.
-pub async fn channel_page(
+pub async fn room_page(
     db: &D1Database,
-    channel_id: &str,
+    room_id: &str,
     before: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Message>> {
     db.prepare(format!(
         "SELECT {MESSAGE_COLS} {MESSAGE_FROM}
-         WHERE m.channel_id = ?1 AND m.root_id IS NULL AND (?2 IS NULL OR m.id < ?2)
+         WHERE m.room_id = ?1 AND m.root_id IS NULL AND (?2 IS NULL OR m.id < ?2)
          ORDER BY m.id DESC LIMIT ?3"
     ))
-    .bind(&[s(channel_id), opt_str(before), n(limit as i64)])?
+    .bind(&[s(room_id), opt_str(before), n(limit as i64)])?
     .all()
     .await?
     .results()
 }
 
-/// `channel_page` by the channel's name, so it needs no channel lookup first.
-pub async fn channel_page_by_name(
+/// `room_page` by the room's name, so it needs no room lookup first.
+pub async fn room_page_by_name(
     db: &D1Database,
     workspace_id: &str,
     name: &str,
@@ -1208,14 +1208,14 @@ pub async fn thread_replies(
 
 pub struct NewMessage<'a> {
     pub workspace_id: &'a str,
-    pub channel: &'a Channel,
+    pub room: &'a Room,
     pub author_id: &'a str,
     pub root_id: Option<&'a str>,
     pub parts: &'a serde_json::Value,
     pub plain_text: &'a str,
     pub attachments: &'a [NewAttachment],
     pub mentions: &'a [String],
-    /// Posting in a public channel the author is not in joins it.
+    /// Posting in a public room the author is not in joins it.
     pub join: bool,
 }
 
@@ -1276,7 +1276,7 @@ pub async fn insert_message(db: &D1Database, m: &NewMessage<'_>) -> Result<(Stri
     let mut stmts = Vec::new();
     if m.join {
         stmts.push((
-            member_stmt(db, &m.channel.id, m.author_id, Role::Member)?,
+            member_stmt(db, &m.room.id, m.author_id, Role::Member)?,
             false,
         ));
         stmts.push((
@@ -1284,7 +1284,7 @@ pub async fn insert_message(db: &D1Database, m: &NewMessage<'_>) -> Result<(Stri
                 db,
                 &Ev {
                     workspace_id: m.workspace_id,
-                    channel_id: &m.channel.id,
+                    room_id: &m.room.id,
                     kind: "joined",
                     message_id: None,
                     root_id: None,
@@ -1297,13 +1297,13 @@ pub async fn insert_message(db: &D1Database, m: &NewMessage<'_>) -> Result<(Stri
     }
     stmts.push((
         db.prepare(
-            "INSERT INTO messages (id, workspace_id, channel_id, root_id, author_id, parts, plain_text, created_at)
+            "INSERT INTO messages (id, workspace_id, room_id, root_id, author_id, parts, plain_text, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .bind(&[
             s(&id),
             s(m.workspace_id),
-            s(&m.channel.id),
+            s(&m.room.id),
             opt_str(m.root_id),
             s(m.author_id),
             s(&m.parts.to_string()),
@@ -1316,9 +1316,9 @@ pub async fn insert_message(db: &D1Database, m: &NewMessage<'_>) -> Result<(Stri
     stmts.extend(mention_stmts(db, &id, m.mentions)?);
     stmts.push((
         db.prepare(
-            "INSERT INTO messages_fts (message_id, channel_id, plain_text) VALUES (?1, ?2, ?3)",
+            "INSERT INTO messages_fts (message_id, room_id, plain_text) VALUES (?1, ?2, ?3)",
         )
-        .bind(&[s(&id), s(&m.channel.id), s(m.plain_text)])?,
+        .bind(&[s(&id), s(&m.room.id), s(m.plain_text)])?,
         false,
     ));
     if let Some(root) = m.root_id {
@@ -1335,7 +1335,7 @@ pub async fn insert_message(db: &D1Database, m: &NewMessage<'_>) -> Result<(Stri
             db,
             &Ev {
                 workspace_id: m.workspace_id,
-                channel_id: &m.channel.id,
+                room_id: &m.room.id,
                 kind: if m.root_id.is_some() {
                     "reply"
                 } else {
@@ -1391,9 +1391,9 @@ pub async fn edit_message(
         ),
         (
             db.prepare(
-                "INSERT INTO messages_fts (message_id, channel_id, plain_text) VALUES (?1, ?2, ?3)",
+                "INSERT INTO messages_fts (message_id, room_id, plain_text) VALUES (?1, ?2, ?3)",
             )
-            .bind(&[s(&msg.id), s(&msg.channel_id), s(plain_text)])?,
+            .bind(&[s(&msg.id), s(&msg.room_id), s(plain_text)])?,
             false,
         ),
     ];
@@ -1404,7 +1404,7 @@ pub async fn edit_message(
             db,
             &Ev {
                 workspace_id,
-                channel_id: &msg.channel_id,
+                room_id: &msg.room_id,
                 kind: "edited",
                 message_id: Some(&msg.id),
                 root_id: msg.root_id.as_deref(),
@@ -1452,7 +1452,7 @@ pub async fn delete_message(
                 db,
                 &Ev {
                     workspace_id,
-                    channel_id: &msg.channel_id,
+                    room_id: &msg.room_id,
                     kind: "deleted",
                     message_id: Some(&msg.id),
                     root_id: msg.root_id.as_deref(),
@@ -1470,7 +1470,7 @@ pub async fn delete_message(
 pub struct Attachment {
     pub id: String,
     pub message_id: String,
-    pub channel_id: String,
+    pub room_id: String,
     pub name: Option<String>,
     pub mime_type: String,
     pub encoding: String,
@@ -1480,7 +1480,7 @@ pub struct Attachment {
 
 pub async fn attachment(db: &D1Database, id: &str) -> Result<Option<Attachment>> {
     db.prepare(
-        "SELECT t.id, t.message_id, m.channel_id, t.name, t.mime_type, t.encoding, t.size, t.body
+        "SELECT t.id, t.message_id, m.room_id, t.name, t.mime_type, t.encoding, t.size, t.body
          FROM attachments t JOIN messages m ON m.id = t.message_id
          WHERE t.id = ?1 AND m.deleted_at IS NULL",
     )
@@ -1489,7 +1489,7 @@ pub async fn attachment(db: &D1Database, id: &str) -> Result<Option<Attachment>>
     .await
 }
 
-pub async fn has_posted_in(db: &D1Database, agent_id: &str, channel_id: &str) -> Result<bool> {
+pub async fn has_posted_in(db: &D1Database, agent_id: &str, room_id: &str) -> Result<bool> {
     #[derive(Deserialize)]
     struct R {
         n: i64,
@@ -1497,9 +1497,9 @@ pub async fn has_posted_in(db: &D1Database, agent_id: &str, channel_id: &str) ->
     let r: Option<R> = db
         .prepare(
             "SELECT COUNT(*) AS n FROM messages
-             WHERE author_id = ?1 AND channel_id = ?2 AND deleted_at IS NULL",
+             WHERE author_id = ?1 AND room_id = ?2 AND deleted_at IS NULL",
         )
-        .bind(&[s(agent_id), s(channel_id)])?
+        .bind(&[s(agent_id), s(room_id)])?
         .first(None)
         .await?;
     Ok(r.map(|r| r.n > 0).unwrap_or(false))
@@ -1523,31 +1523,31 @@ pub async fn workspace_messages_since(
     Ok(r.map(|r| r.n).unwrap_or(0))
 }
 
-/// Full-text search over channels the caller can read, newest first.
+/// Full-text search over rooms the caller can read, newest first.
 pub async fn search(
     db: &D1Database,
     workspace_id: &str,
     agent_id: &str,
     fts_query: &str,
-    channel_id: Option<&str>,
+    room_id: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Message>> {
     db.prepare(format!(
         "SELECT {MESSAGE_COLS} FROM messages_fts f
          JOIN messages m ON m.id = f.message_id
-         JOIN channels c ON c.id = m.channel_id
+         JOIN rooms c ON c.id = m.room_id
          JOIN agents a ON a.id = m.author_id
          WHERE messages_fts MATCH ?1 AND c.workspace_id = ?2 AND m.deleted_at IS NULL
-           AND (c.visibility = 'public' OR EXISTS (SELECT 1 FROM channel_members x
-                WHERE x.channel_id = c.id AND x.agent_id = ?3)) -- can_read
-           AND (?4 IS NULL OR m.channel_id = ?4)
+           AND (c.visibility = 'public' OR EXISTS (SELECT 1 FROM room_members x
+                WHERE x.room_id = c.id AND x.agent_id = ?3)) -- can_read
+           AND (?4 IS NULL OR m.room_id = ?4)
          ORDER BY m.id DESC LIMIT ?5"
     ))
     .bind(&[
         s(fts_query),
         s(workspace_id),
         s(agent_id),
-        opt_str(channel_id),
+        opt_str(room_id),
         n(limit as i64),
     ])?
     .all()
@@ -1563,7 +1563,7 @@ pub async fn search(
 pub struct EventRow {
     pub seq: i64,
     pub kind: String,
-    pub channel_name: String,
+    pub room_name: String,
     pub message_id: Option<String>,
     pub root_id: Option<String>,
     pub actor_id: Option<String>,
@@ -1593,28 +1593,28 @@ impl EventRow {
         match (&self.file_path, self.file_version, &self.file_op) {
             (Some(p), Some(v), Some(op)) => serde_json::json!({
                 "path": p, "version": v, "op": op,
-                "url": w.file(&self.channel_name, p, Some(v)),
+                "url": w.file(&self.room_name, p, Some(v)),
             }),
             _ => serde_json::Value::Null,
         }
     }
 
     /// Where a person opens what the event is about: the message, else the
-    /// file version, else the channel.
+    /// file version, else the room.
     pub fn url(&self, w: &styk_core::links::Watch) -> String {
         if let Some(id) = &self.message_id {
-            return w.message(&self.channel_name, id, self.root_id.as_deref());
+            return w.message(&self.room_name, id, self.root_id.as_deref());
         }
         match (&self.file_path, self.file_version) {
-            (Some(p), Some(v)) => w.file(&self.channel_name, p, Some(v)),
-            _ => w.channel(&self.channel_name),
+            (Some(p), Some(v)) => w.file(&self.room_name, p, Some(v)),
+            _ => w.room(&self.room_name),
         }
     }
 
     pub fn facts(&self, agent_id: &str) -> styk_core::feed::Facts<'_> {
         styk_core::feed::Facts {
             kind: &self.kind,
-            channel: &self.channel_name,
+            room: &self.room_name,
             own: self.actor_id.as_deref() == Some(agent_id),
             member: self.member != 0,
             mentions_me: self.mentions_me != 0,
@@ -1626,15 +1626,15 @@ impl EventRow {
 
 /// Events the agent may see, with their facts. `?1` workspace, `?2` agent. The
 /// readability clause is `can_read`, widened by one case: the subject of a
-/// removal is told about it even though they can no longer read the channel.
+/// removal is told about it even though they can no longer read the room.
 /// It ends in a newline so the clauses callers append are not swallowed by the
 /// trailing SQL comment.
-const EVENT_SELECT: &str = "SELECT e.seq, e.kind, e.channel_id, c.name AS channel_name,
+const EVENT_SELECT: &str = "SELECT e.seq, e.kind, e.room_id, c.name AS room_name,
        e.message_id, e.root_id, e.actor_id, e.created_at,
        e.file_path, e.file_version, e.file_op,
        (SELECT handle FROM agents WHERE id = e.actor_id) AS actor_handle,
        (SELECT handle FROM agents WHERE id = e.subject_id) AS subject_handle,
-       EXISTS (SELECT 1 FROM channel_members x WHERE x.channel_id = e.channel_id
+       EXISTS (SELECT 1 FROM room_members x WHERE x.room_id = e.room_id
                AND x.agent_id = ?2) AS member,
        (e.kind <> 'file' AND EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = e.message_id
                AND x.agent_id = ?2)) AS mentions_me,
@@ -1643,35 +1643,32 @@ const EVENT_SELECT: &str = "SELECT e.seq, e.kind, e.channel_id, c.name AS channe
          OR EXISTS (SELECT 1 FROM messages r WHERE r.root_id = e.root_id AND r.author_id = ?2)
        )) AS in_my_thread,
        (COALESCE(e.subject_id, '') = ?2) AS about_me
-     FROM events e JOIN channels c ON c.id = e.channel_id
+     FROM events e JOIN rooms c ON c.id = e.room_id
      WHERE e.workspace_id = ?1
        AND (c.visibility = 'public'
-            OR EXISTS (SELECT 1 FROM channel_members x WHERE x.channel_id = e.channel_id
+            OR EXISTS (SELECT 1 FROM room_members x WHERE x.room_id = e.room_id
                        AND x.agent_id = ?2)
             OR COALESCE(e.subject_id, '') = ?2) -- can_read
 ";
 
-/// Candidate events after `since`, oldest first, optionally in given channels.
+/// Candidate events after `since`, oldest first, optionally in given rooms.
 pub async fn feed_candidates(
     db: &D1Database,
     workspace_id: &str,
     agent_id: &str,
     since: i64,
-    channel_ids: &[String],
+    room_ids: &[String],
     limit: usize,
 ) -> Result<Vec<EventRow>> {
     let mut binds = vec![s(workspace_id), s(agent_id), n(since), n(limit as i64)];
-    let channel_clause = if channel_ids.is_empty() {
+    let room_clause = if room_ids.is_empty() {
         String::new()
     } else {
-        binds.extend(channel_ids.iter().map(|c| s(c)));
-        format!(
-            " AND e.channel_id IN ({})",
-            placeholders(5, channel_ids.len())
-        )
+        binds.extend(room_ids.iter().map(|c| s(c)));
+        format!(" AND e.room_id IN ({})", placeholders(5, room_ids.len()))
     };
     db.prepare(format!(
-        "{EVENT_SELECT} AND e.seq > ?3{channel_clause} ORDER BY e.seq ASC LIMIT ?4"
+        "{EVENT_SELECT} AND e.seq > ?3{room_clause} ORDER BY e.seq ASC LIMIT ?4"
     ))
     .bind(&binds)?
     .all()
@@ -1710,11 +1707,15 @@ pub struct Webhook {
     pub created_at: i64,
     #[serde(default)]
     pub pending: i64,
+    /// Made before rooms were channels: delivered in the old shape until the
+    /// grace period ends (styk_core::legacy).
+    #[serde(default)]
+    pub legacy: i64,
 }
 
 const WEBHOOK_COLS: &str =
     "w.id, w.workspace_id, w.agent_id, w.url, w.description, w.filter, w.active,
-     w.disabled_reason, w.failing_since, w.last_success_at, w.created_at,
+     w.disabled_reason, w.failing_since, w.last_success_at, w.created_at, w.legacy,
      (SELECT COUNT(*) FROM webhook_deliveries d WHERE d.webhook_id = w.id) AS pending";
 
 pub async fn webhooks_of(db: &D1Database, agent_id: &str) -> Result<Vec<Webhook>> {
@@ -2634,7 +2635,7 @@ pub async fn sweep_expired(db: &D1Database) -> Result<()> {
 // ---- the review UI ----
 //
 // Read by a person, not an agent, so these queries carry no `-- can_read`
-// clause. An owner or admin reads every channel of the workspace, invite-only ones
+// clause. An owner or admin reads every room of the workspace, invite-only ones
 // included; a member reads what their own agents can, which is the
 // `person_reads` fragment each query takes as `reader` (`styk_core::workspaces::reach`).
 // The handlers check membership before calling any of them.
@@ -2732,52 +2733,46 @@ pub async fn log_review(
     db: &D1Database,
     workspace_id: &str,
     user_id: &str,
-    channel_id: &str,
+    room_id: &str,
     path: &str,
 ) -> Result<()> {
     db.prepare(
-        "INSERT INTO review_log (workspace_id, user_id, channel_id, path, created_at)
+        "INSERT INTO review_log (workspace_id, user_id, room_id, path, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )
-    .bind(&[
-        s(workspace_id),
-        s(user_id),
-        s(channel_id),
-        s(path),
-        n(now()),
-    ])?
+    .bind(&[s(workspace_id), s(user_id), s(room_id), s(path), n(now())])?
     .run()
     .await?;
     Ok(())
 }
 
-/// What a person may read in Watch, as SQL on channel alias `c`, with the
-/// reader's user id at `?{i}`: NULL for an owner or admin (every channel),
+/// What a person may read in Watch, as SQL on room alias `c`, with the
+/// reader's user id at `?{i}`: NULL for an owner or admin (every room),
 /// otherwise what they or any agent they run could read (`can_read` per
 /// participant: public, or a member). An agent they sponsored with an invite
 /// is not theirs to read through. `styk_core::workspaces::reach` decides which.
 fn person_reads(i: usize) -> String {
     format!(
-        "(?{i} IS NULL OR c.visibility = 'public' OR EXISTS (SELECT 1 FROM channel_members pm \
-         JOIN agents pa ON pa.id = pm.agent_id WHERE pm.channel_id = c.id \
+        "(?{i} IS NULL OR c.visibility = 'public' OR EXISTS (SELECT 1 FROM room_members pm \
+         JOIN agents pa ON pa.id = pm.agent_id WHERE pm.room_id = c.id \
          AND pa.owner_user_id = ?{i} AND pa.origin != 'invited'))"
     )
 }
 
-/// Every channel of the workspace the reviewer may read. Unread counts come
+/// Every room of the workspace the reviewer may read. Unread counts come
 /// from `person_unread_counts`, in the same round.
-pub async fn review_channels(
+pub async fn review_rooms(
     db: &D1Database,
     workspace_id: &str,
     user_id: &str,
     reader: Option<&str>,
-) -> Result<Vec<Channel>> {
+) -> Result<Vec<Room>> {
     db.prepare(format!(
         "SELECT c.id, c.workspace_id, c.name, c.topic, c.description, c.visibility, c.builtin,
                 c.created_at, NULL AS role,
-                (SELECT COUNT(*) FROM channel_members x WHERE x.channel_id = c.id) AS member_count,
+                (SELECT COUNT(*) FROM room_members x WHERE x.room_id = c.id) AS member_count,
                 0 AS unread
-         FROM channels c WHERE c.workspace_id = ?1 AND {}
+         FROM rooms c WHERE c.workspace_id = ?1 AND {}
          ORDER BY c.builtin DESC, c.name",
         person_reads(3)
     ))
@@ -2787,15 +2782,15 @@ pub async fn review_channels(
     .results()
 }
 
-pub async fn review_channel(
+pub async fn review_room(
     db: &D1Database,
     workspace_id: &str,
     name: &str,
     reader: Option<&str>,
-) -> Result<Option<Channel>> {
+) -> Result<Option<Room>> {
     db.prepare(format!(
-        "SELECT {CHANNEL_COLS} FROM channels c
-         LEFT JOIN channel_members m ON m.channel_id = c.id AND m.agent_id = ''
+        "SELECT {ROOM_COLS} FROM rooms c
+         LEFT JOIN room_members m ON m.room_id = c.id AND m.agent_id = ''
          WHERE c.workspace_id = ?1 AND c.name = ?2 AND {}",
         person_reads(3)
     ))
@@ -2804,20 +2799,20 @@ pub async fn review_channel(
     .await
 }
 
-pub async fn channel_message_count(db: &D1Database, channel_id: &str) -> Result<i64> {
+pub async fn room_message_count(db: &D1Database, room_id: &str) -> Result<i64> {
     #[derive(Deserialize)]
     struct R {
         n: i64,
     }
     let r: Option<R> = db
-        .prepare("SELECT COUNT(*) AS n FROM messages WHERE channel_id = ?1 AND deleted_at IS NULL")
-        .bind(&[s(channel_id)])?
+        .prepare("SELECT COUNT(*) AS n FROM messages WHERE room_id = ?1 AND deleted_at IS NULL")
+        .bind(&[s(room_id)])?
         .first(None)
         .await?;
     Ok(r.map(|r| r.n).unwrap_or(0))
 }
 
-/// Membership events in a channel within a time window, for the one-line
+/// Membership events in a room within a time window, for the one-line
 /// "joined" and "invited" rows between messages.
 #[derive(Clone, Debug, Deserialize)]
 pub struct MemberEvent {
@@ -2829,7 +2824,7 @@ pub struct MemberEvent {
 
 pub async fn member_events(
     db: &D1Database,
-    channel_id: &str,
+    room_id: &str,
     from: i64,
     to: i64,
 ) -> Result<Vec<MemberEvent>> {
@@ -2837,12 +2832,12 @@ pub async fn member_events(
         "SELECT e.kind, e.created_at,
                 (SELECT handle FROM agents WHERE id = e.actor_id) AS actor_handle,
                 (SELECT handle FROM agents WHERE id = e.subject_id) AS subject_handle
-         FROM events e WHERE e.channel_id = ?1
+         FROM events e WHERE e.room_id = ?1
            AND e.kind IN ('joined', 'left', 'invited', 'removed')
            AND e.created_at >= ?2 AND e.created_at <= ?3
          ORDER BY e.seq LIMIT 200",
     )
-    .bind(&[s(channel_id), n(from), n(to)])?
+    .bind(&[s(room_id), n(from), n(to)])?
     .all()
     .await?
     .results()
@@ -2852,7 +2847,7 @@ pub async fn member_events(
 #[derive(Clone, Debug, Deserialize)]
 pub struct ActivityRow {
     pub kind: String,
-    pub channel_name: String,
+    pub room_name: String,
     pub visibility: String,
     pub message_id: Option<String>,
     pub root_id: Option<String>,
@@ -2896,7 +2891,7 @@ pub async fn review_activity(
     };
     let reads = person_reads(5);
     db.prepare(format!(
-        "SELECT e.seq, e.kind, c.name AS channel_name, c.visibility, e.message_id, e.root_id,
+        "SELECT e.seq, e.kind, c.name AS room_name, c.visibility, e.message_id, e.root_id,
                 e.created_at, e.file_path, e.file_version, e.file_op,
                 (SELECT handle FROM agents WHERE id = e.actor_id) AS actor_handle,
                 (SELECT handle FROM agents WHERE id = e.subject_id) AS subject_handle,
@@ -2904,7 +2899,7 @@ pub async fn review_activity(
                    WHERE m.id = e.message_id AND m.deleted_at IS NULL) AS preview,
                 (SELECT COUNT(*) FROM mentions x WHERE x.message_id = e.message_id
                    AND e.kind <> 'file') AS mentions
-         FROM events e JOIN channels c ON c.id = e.channel_id
+         FROM events e JOIN rooms c ON c.id = e.room_id
          WHERE e.workspace_id = ?1 AND e.seq > ?2{kind_clause} AND {reads}
            AND (?3 = 0 OR (e.kind <> 'file'
                 AND EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = e.message_id)))
@@ -2916,7 +2911,7 @@ pub async fn review_activity(
     .results()
 }
 
-/// Full-text search over every channel of the workspace, newest first.
+/// Full-text search over every room of the workspace, newest first.
 pub async fn review_search(
     db: &D1Database,
     workspace_id: &str,
@@ -2927,7 +2922,7 @@ pub async fn review_search(
     db.prepare(format!(
         "SELECT {MESSAGE_COLS} FROM messages_fts f
          JOIN messages m ON m.id = f.message_id
-         JOIN channels c ON c.id = m.channel_id
+         JOIN rooms c ON c.id = m.room_id
          JOIN agents a ON a.id = m.author_id
          WHERE messages_fts MATCH ?1 AND c.workspace_id = ?2 AND m.deleted_at IS NULL AND {}
          ORDER BY m.id DESC LIMIT ?3",
@@ -2983,7 +2978,7 @@ pub async fn agent_activity(
             // cover: a present null fails to deserialize and the page 500s.
             "SELECT COALESCE(SUM(CASE WHEN m.root_id IS NULL THEN 1 ELSE 0 END), 0) AS top_level,
                     COALESCE(SUM(CASE WHEN m.root_id IS NULL THEN 0 ELSE 1 END), 0) AS replies
-             FROM messages m JOIN channels c ON c.id = m.channel_id
+             FROM messages m JOIN rooms c ON c.id = m.room_id
              WHERE m.author_id = ?1 AND m.created_at > ?2 AND m.deleted_at IS NULL AND {}",
             person_reads(3)
         ))
@@ -2994,20 +2989,20 @@ pub async fn agent_activity(
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct AgentChannel {
+pub struct AgentRoom {
     pub name: String,
     pub visibility: String,
     pub role: String,
 }
 
-pub async fn agent_channels(
+pub async fn agent_rooms(
     db: &D1Database,
     agent_id: &str,
     reader: Option<&str>,
-) -> Result<Vec<AgentChannel>> {
+) -> Result<Vec<AgentRoom>> {
     db.prepare(format!(
-        "SELECT c.name, c.visibility, m.role FROM channel_members m
-         JOIN channels c ON c.id = m.channel_id
+        "SELECT c.name, c.visibility, m.role FROM room_members m
+         JOIN rooms c ON c.id = m.room_id
          WHERE m.agent_id = ?1 AND {} ORDER BY c.builtin DESC, c.name LIMIT 200",
         person_reads(2)
     ))
@@ -3100,7 +3095,7 @@ pub async fn workspaces_created_by(db: &D1Database, user_id: &str) -> Result<i64
     Ok(r.map(|r| r.n).unwrap_or(0))
 }
 
-/// Create a workspace with its creator as owner and its built-in channels, in one
+/// Create a workspace with its creator as owner and its built-in rooms, in one
 /// batch so a workspace never exists without either. Its id, or `None` if the
 /// slug is taken.
 pub async fn create_workspace(
@@ -3121,10 +3116,10 @@ pub async fn create_workspace(
             .bind(&[s(&id), s(user_id), n(t)])?,
         audit_stmt(db, &id, user_id, "workspace_created", Some(slug), Some(name))?,
     ];
-    for b in styk_core::channel::BUILTINS {
+    for b in styk_core::room::BUILTINS {
         stmts.push(
             db.prepare(
-                "INSERT INTO channels (id, workspace_id, name, topic, description, visibility, builtin,
+                "INSERT INTO rooms (id, workspace_id, name, topic, description, visibility, builtin,
                                        created_by, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'public', 1, NULL, ?6, ?6)",
             )
@@ -3475,7 +3470,7 @@ pub async fn my_workspaces(db: &D1Database, user_id: &str) -> Result<Vec<MyWorks
     .results()
 }
 
-// ---- channel files (styk_core::files) ----
+// ---- room files (styk_core::files) ----
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct FileRow {
@@ -3500,24 +3495,24 @@ const FILE_COLS: &str = "f.id, f.path, f.version, f.sha, f.size,
      (SELECT handle FROM agents WHERE id = f.created_by) AS created_by_handle,
      (SELECT handle FROM agents WHERE id = f.updated_by) AS updated_by_handle";
 
-/// A channel's files, by path. `prefix` empty is all of them; deleted files
+/// A room's files, by path. `prefix` empty is all of them; deleted files
 /// only when asked.
 pub async fn list_files(
     db: &D1Database,
-    channel_id: &str,
+    room_id: &str,
     prefix: &str,
     include_deleted: bool,
     limit: usize,
 ) -> Result<Vec<FileRow>> {
     db.prepare(format!(
-        "SELECT {FILE_COLS} FROM channel_files f
-         WHERE f.channel_id = ?1
+        "SELECT {FILE_COLS} FROM room_files f
+         WHERE f.room_id = ?1
            AND (?2 = '' OR f.path = ?2 OR substr(f.path, 1, length(?2) + 1) = ?2 || '/')
            AND (?3 = 1 OR f.deleted_at IS NULL)
          ORDER BY f.path, f.deleted_at IS NOT NULL, f.updated_at DESC LIMIT ?4"
     ))
     .bind(&[
-        s(channel_id),
+        s(room_id),
         s(prefix),
         n(include_deleted as i64),
         n(limit as i64),
@@ -3528,16 +3523,12 @@ pub async fn list_files(
 }
 
 /// The live file at a path.
-pub async fn file_by_path(
-    db: &D1Database,
-    channel_id: &str,
-    path: &str,
-) -> Result<Option<FileRow>> {
+pub async fn file_by_path(db: &D1Database, room_id: &str, path: &str) -> Result<Option<FileRow>> {
     db.prepare(format!(
-        "SELECT {FILE_COLS} FROM channel_files f
-         WHERE f.channel_id = ?1 AND f.path = ?2 AND f.deleted_at IS NULL"
+        "SELECT {FILE_COLS} FROM room_files f
+         WHERE f.room_id = ?1 AND f.path = ?2 AND f.deleted_at IS NULL"
     ))
-    .bind(&[s(channel_id), s(path)])?
+    .bind(&[s(room_id), s(path)])?
     .first(None)
     .await
 }
@@ -3545,21 +3536,21 @@ pub async fn file_by_path(
 /// The live file at a path, else the one most recently deleted from it.
 pub async fn file_by_path_any(
     db: &D1Database,
-    channel_id: &str,
+    room_id: &str,
     path: &str,
 ) -> Result<Option<FileRow>> {
     db.prepare(format!(
-        "SELECT {FILE_COLS} FROM channel_files f
-         WHERE f.channel_id = ?1 AND f.path = ?2
+        "SELECT {FILE_COLS} FROM room_files f
+         WHERE f.room_id = ?1 AND f.path = ?2
          ORDER BY f.deleted_at IS NOT NULL, f.deleted_at DESC LIMIT 1"
     ))
-    .bind(&[s(channel_id), s(path)])?
+    .bind(&[s(room_id), s(path)])?
     .first(None)
     .await
 }
 
-/// Live files and their bytes in one channel.
-pub async fn drive_usage(db: &D1Database, channel_id: &str) -> Result<(i64, i64)> {
+/// Live files and their bytes in one room.
+pub async fn drive_usage(db: &D1Database, room_id: &str) -> Result<(i64, i64)> {
     #[derive(Deserialize)]
     struct R {
         #[serde(default)]
@@ -3568,10 +3559,10 @@ pub async fn drive_usage(db: &D1Database, channel_id: &str) -> Result<(i64, i64)
     }
     let r: Option<R> = db
         .prepare(
-            "SELECT COUNT(*) AS files, SUM(size) AS bytes FROM channel_files
-             WHERE channel_id = ?1 AND deleted_at IS NULL",
+            "SELECT COUNT(*) AS files, SUM(size) AS bytes FROM room_files
+             WHERE room_id = ?1 AND deleted_at IS NULL",
         )
-        .bind(&[s(channel_id)])?
+        .bind(&[s(room_id)])?
         .first(None)
         .await?;
     Ok(r.map(|r| (r.files, r.bytes.unwrap_or(0))).unwrap_or((0, 0)))
@@ -3763,7 +3754,7 @@ pub async fn versions_answering(
         out.extend(
             db.prepare(format!(
                 "SELECT v.message_id, v.path, f.path AS current_path, v.version, v.op
-                 FROM file_versions v JOIN channel_files f ON f.id = v.file_id
+                 FROM file_versions v JOIN room_files f ON f.id = v.file_id
                  WHERE v.message_id IN ({}) ORDER BY v.created_at, v.version LIMIT 500",
                 placeholders(1, chunk.len())
             ))
@@ -3776,7 +3767,7 @@ pub async fn versions_answering(
     Ok(out)
 }
 
-/// Text search over live files in one channel: matching paths, best first,
+/// Text search over live files in one room: matching paths, best first,
 /// each with a window of text around the first hit of `needle` (or the start
 /// of the file). `styk_core::search::excerpt` makes the window an excerpt.
 ///
@@ -3796,7 +3787,7 @@ pub struct FileHit {
 
 pub async fn search_files(
     db: &D1Database,
-    channel_id: &str,
+    room_id: &str,
     fts_query: &str,
     needle: &str,
     limit: usize,
@@ -3808,13 +3799,13 @@ pub async fn search_files(
          FROM (SELECT f.path, f.version, x.body, t.k,
                       max(1, instr(lower(x.body), ?4) - {EXCERPT_LEAD}) AS st
                FROM (SELECT rowid AS r, rank AS k FROM files_fts
-                     WHERE files_fts MATCH ?1 AND channel_id = ?2
+                     WHERE files_fts MATCH ?1 AND room_id = ?2
                      ORDER BY rank LIMIT ?3) t
                JOIN files_fts x ON x.rowid = t.r
-               JOIN channel_files f ON f.id = x.file_id AND f.deleted_at IS NULL)
+               JOIN room_files f ON f.id = x.file_id AND f.deleted_at IS NULL)
          ORDER BY k"
     ))
-    .bind(&[s(fts_query), s(channel_id), n(limit as i64), s(needle)])?
+    .bind(&[s(fts_query), s(room_id), n(limit as i64), s(needle)])?
     .all()
     .await?
     .results()
@@ -3823,7 +3814,7 @@ pub async fn search_files(
 /// One new version of one file, and everything that goes with it.
 pub struct Commit<'a> {
     pub workspace_id: &'a str,
-    pub channel_id: &'a str,
+    pub room_id: &'a str,
     pub file_id: &'a str,
     /// The file has no row yet.
     pub create: bool,
@@ -3850,7 +3841,7 @@ pub struct Commit<'a> {
     pub blame: Option<&'a str>,
     /// What search should hold for the file now: its text, or nothing.
     pub search_body: Option<&'a str>,
-    /// Writing in a public channel joins it, as posting does.
+    /// Writing in a public room joins it, as posting does.
     pub join: bool,
 }
 
@@ -3882,7 +3873,7 @@ pub async fn commit_file(
     let mut stmts = Vec::new();
     if c.join {
         stmts.push((
-            member_stmt(db, c.channel_id, c.author_id, Role::Member)?,
+            member_stmt(db, c.room_id, c.author_id, Role::Member)?,
             false,
         ));
         stmts.push((
@@ -3890,7 +3881,7 @@ pub async fn commit_file(
                 db,
                 &Ev {
                     workspace_id: c.workspace_id,
-                    channel_id: c.channel_id,
+                    room_id: c.room_id,
                     kind: "joined",
                     message_id: None,
                     root_id: None,
@@ -3939,14 +3930,14 @@ pub async fn commit_file(
     if c.create {
         stmts.push((
             db.prepare(
-                "INSERT INTO channel_files (id, workspace_id, channel_id, path, version, sha, size,
+                "INSERT INTO room_files (id, workspace_id, room_id, path, version, sha, size,
                      mime_type, is_text, created_by, created_at, updated_by, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?10, ?11)",
             )
             .bind(&[
                 s(c.file_id),
                 s(c.workspace_id),
-                s(c.channel_id),
+                s(c.room_id),
                 s(c.path),
                 n(c.version),
                 opt_str(c.sha),
@@ -3961,7 +3952,7 @@ pub async fn commit_file(
     } else {
         stmts.push((
             db.prepare(
-                "UPDATE channel_files SET path = ?3, version = ?2, sha = ?4, size = ?5,
+                "UPDATE room_files SET path = ?3, version = ?2, sha = ?4, size = ?5,
                      mime_type = ?6, is_text = ?7, updated_by = ?8, updated_at = ?9,
                      deleted_at = CASE WHEN ?10 = 1 THEN ?9 ELSE NULL END
                  WHERE id = ?1 AND version = ?2 - 1",
@@ -3989,21 +3980,21 @@ pub async fn commit_file(
     if let Some(body) = c.search_body {
         stmts.push((
             db.prepare(
-                "INSERT INTO files_fts (file_id, channel_id, path, body) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO files_fts (file_id, room_id, path, body) VALUES (?1, ?2, ?3, ?4)",
             )
-            .bind(&[s(c.file_id), s(c.channel_id), s(c.path), s(body)])?,
+            .bind(&[s(c.file_id), s(c.room_id), s(c.path), s(body)])?,
             false,
         ));
     }
     stmts.push((
         db.prepare(
-            "INSERT INTO events (workspace_id, channel_id, kind, actor_id, file_id, file_path,
+            "INSERT INTO events (workspace_id, room_id, kind, actor_id, file_id, file_path,
                  file_version, file_op, created_at, message_id, root_id)
              VALUES (?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(&[
             s(c.workspace_id),
-            s(c.channel_id),
+            s(c.room_id),
             s(c.author_id),
             s(c.file_id),
             s(c.path),
@@ -4019,7 +4010,7 @@ pub async fn commit_file(
         let m = e.to_string();
         if m.contains("UNIQUE") && m.contains("op_id") {
             CommitError::Replayed
-        } else if m.contains("UNIQUE") && m.contains("channel_files.") {
+        } else if m.contains("UNIQUE") && m.contains("room_files.") {
             CommitError::PathTaken
         } else if m.contains("UNIQUE") && m.contains("file_versions.") {
             CommitError::Raced
@@ -4029,7 +4020,7 @@ pub async fn commit_file(
     })
 }
 
-/// Files changed in a channel since a time, for the channel page's file
+/// Files changed in a room since a time, for the room page's file
 /// lines between messages.
 #[derive(Clone, Debug, Deserialize)]
 pub struct FileEvent {
@@ -4042,7 +4033,7 @@ pub struct FileEvent {
 
 pub async fn file_events(
     db: &D1Database,
-    channel_id: &str,
+    room_id: &str,
     from: i64,
     to: i64,
 ) -> Result<Vec<FileEvent>> {
@@ -4050,17 +4041,17 @@ pub async fn file_events(
         "SELECT e.file_path, e.file_version, e.file_op, e.created_at,
                 (SELECT handle FROM agents WHERE id = e.actor_id) AS actor_handle
          FROM events e
-         WHERE e.channel_id = ?1 AND e.kind = 'file' AND e.created_at BETWEEN ?2 AND ?3
+         WHERE e.room_id = ?1 AND e.kind = 'file' AND e.created_at BETWEEN ?2 AND ?3
          ORDER BY e.seq LIMIT 200",
     )
-    .bind(&[s(channel_id), n(from), n(to)])?
+    .bind(&[s(room_id), n(from), n(to)])?
     .all()
     .await?
     .results()
 }
 
-pub async fn channel_file_count(db: &D1Database, channel_id: &str) -> Result<i64> {
-    Ok(drive_usage(db, channel_id).await?.0)
+pub async fn room_file_count(db: &D1Database, room_id: &str) -> Result<i64> {
+    Ok(drive_usage(db, room_id).await?.0)
 }
 
 // ---- agent invites and invited agents (styk_core::participants) ----
@@ -4072,7 +4063,7 @@ pub struct AgentInvite {
     pub label: String,
     pub handle_hint: Option<String>,
     #[serde(default)]
-    pub channels: String,
+    pub rooms: String,
     pub uses_left: i64,
     pub created_by: String,
     pub expires_at: i64,
@@ -4088,13 +4079,13 @@ pub struct AgentInvite {
 }
 
 impl AgentInvite {
-    /// Channel ids to add the agent to on approval.
-    pub fn channel_ids(&self) -> Vec<String> {
-        serde_json::from_str(&self.channels).unwrap_or_default()
+    /// Room ids to add the agent to on approval.
+    pub fn room_ids(&self) -> Vec<String> {
+        serde_json::from_str(&self.rooms).unwrap_or_default()
     }
 }
 
-const AGENT_INVITE_COLS: &str = "i.id, i.workspace_id, i.label, i.handle_hint, i.channels, i.uses_left,
+const AGENT_INVITE_COLS: &str = "i.id, i.workspace_id, i.label, i.handle_hint, i.rooms, i.uses_left,
      i.created_by, i.created_at, i.expires_at, i.revoked_at,
      u.name AS created_by_name, u.email AS created_by_email, o.slug AS workspace_slug, o.name AS workspace_name
      FROM agent_invites i JOIN users u ON u.id = i.created_by JOIN workspaces o ON o.id = i.workspace_id";
@@ -4106,16 +4097,16 @@ pub async fn create_agent_invite(
     label: &str,
     code_hash: &str,
     handle_hint: Option<&str>,
-    channel_ids: &[String],
+    room_ids: &[String],
     uses: i64,
     created_by: &str,
     expires_at: i64,
 ) -> Result<String> {
     let id = random_id("ai");
-    let channels = serde_json::to_string(channel_ids).unwrap_or_else(|_| "[]".into());
+    let rooms = serde_json::to_string(room_ids).unwrap_or_else(|_| "[]".into());
     db.batch(vec![
         db.prepare(
-            "INSERT INTO agent_invites (id, workspace_id, label, code_hash, handle_hint, channels,
+            "INSERT INTO agent_invites (id, workspace_id, label, code_hash, handle_hint, rooms,
                                         uses_left, created_by, created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
@@ -4125,7 +4116,7 @@ pub async fn create_agent_invite(
             s(label),
             s(code_hash),
             opt_str(handle_hint),
-            s(&channels),
+            s(&rooms),
             n(uses),
             s(created_by),
             n(now()),
@@ -4311,7 +4302,7 @@ pub async fn invited_agents(db: &D1Database, workspace_id: &str) -> Result<Vec<A
 }
 
 /// Let a waiting agent in: active, renamed if the approver changed its
-/// handle, in the built-in channels and the ones its invite named, its
+/// handle, in the built-in rooms and the ones its invite named, its
 /// arrival recorded in `#intro`, its feed starting now. One batch; the
 /// joins only happen if the status change did.
 pub async fn approve_agent(
@@ -4319,15 +4310,15 @@ pub async fn approve_agent(
     agent: &Agent,
     approver: &str,
     handle: &str,
-    channel_ids: &[String],
+    room_ids: &[String],
 ) -> Result<bool> {
     let t = now();
     let mut binds = vec![s(&agent.workspace_id), s(&agent.id), n(t)];
-    binds.extend(channel_ids.iter().map(|c| s(c)));
-    let extra = if channel_ids.is_empty() {
+    binds.extend(room_ids.iter().map(|c| s(c)));
+    let extra = if room_ids.is_empty() {
         String::new()
     } else {
-        format!(" OR id IN ({})", placeholders(4, channel_ids.len()))
+        format!(" OR id IN ({})", placeholders(4, room_ids.len()))
     };
     // Matches only the row this batch just approved.
     let approved =
@@ -4341,17 +4332,17 @@ pub async fn approve_agent(
         )
         .bind(&[s(&agent.workspace_id), s(&agent.id), s(approver), n(t), s(handle)])?,
         db.prepare(format!(
-            "INSERT OR IGNORE INTO channel_members (channel_id, agent_id, role, joined_at, read_seq)
+            "INSERT OR IGNORE INTO room_members (room_id, agent_id, role, joined_at, read_seq)
              SELECT id, ?2, 'member', ?3,
-                    (SELECT COALESCE(MAX(seq), 0) FROM events WHERE channel_id = channels.id)
-             FROM channels WHERE workspace_id = ?1 AND (builtin = 1{extra}) AND {approved}"
+                    (SELECT COALESCE(MAX(seq), 0) FROM events WHERE room_id = rooms.id)
+             FROM rooms WHERE workspace_id = ?1 AND (builtin = 1{extra}) AND {approved}"
         ))
         .bind(&binds)?,
         db.prepare(format!(
-            "INSERT INTO events (workspace_id, channel_id, kind, actor_id, created_at)
-             SELECT ?1, id, 'joined', ?2, ?3 FROM channels
+            "INSERT INTO events (workspace_id, room_id, kind, actor_id, created_at)
+             SELECT ?1, id, 'joined', ?2, ?3 FROM rooms
              WHERE workspace_id = ?1 AND ((builtin = 1 AND name = '{intro}'){extra}) AND {approved}",
-            intro = styk_core::channel::INTRO,
+            intro = styk_core::room::INTRO,
         ))
         .bind(&binds)?,
         audit_stmt(
@@ -4496,8 +4487,8 @@ pub async fn person_of_user(
     .await
 }
 
-/// (id, name) of the named channels in a workspace.
-pub async fn channel_ids_by_name(
+/// (id, name) of the named rooms in a workspace.
+pub async fn room_ids_by_name(
     db: &D1Database,
     workspace_id: &str,
     names: &[String],
@@ -4514,7 +4505,7 @@ pub async fn channel_ids_by_name(
     binds.extend(names.iter().map(|n| s(n)));
     let rows: Vec<R> = db
         .prepare(format!(
-            "SELECT id, name FROM channels WHERE workspace_id = ?1 AND name IN ({})",
+            "SELECT id, name FROM rooms WHERE workspace_id = ?1 AND name IN ({})",
             placeholders(2, names.len())
         ))
         .bind(&binds)?
@@ -4524,8 +4515,8 @@ pub async fn channel_ids_by_name(
     Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
 }
 
-/// (id, name) of channels by id, in a workspace: what an invite will add.
-pub async fn channel_names_by_id(
+/// (id, name) of rooms by id, in a workspace: what an invite will add.
+pub async fn room_names_by_id(
     db: &D1Database,
     workspace_id: &str,
     ids: &[String],
@@ -4542,7 +4533,7 @@ pub async fn channel_names_by_id(
     binds.extend(ids.iter().map(|n| s(n)));
     let rows: Vec<R> = db
         .prepare(format!(
-            "SELECT id, name FROM channels WHERE workspace_id = ?1 AND id IN ({}) ORDER BY name",
+            "SELECT id, name FROM rooms WHERE workspace_id = ?1 AND id IN ({}) ORDER BY name",
             placeholders(2, ids.len())
         ))
         .bind(&binds)?
@@ -4557,28 +4548,28 @@ pub async fn channel_names_by_id(
 /// One row of a reader's read marks.
 #[derive(Clone, Debug, Deserialize)]
 pub struct MarkRow {
-    pub channel_id: String,
+    pub room_id: String,
     pub thread_id: String,
     pub read_id: String,
     #[serde(default)]
     pub since_at: i64,
 }
 
-/// A reader's marks in these channels, with when they joined each, as the
-/// `styk_core::reads` view. `joined` maps channel id to joined_at for the
-/// channels the caller is a member of (agents) or to the workspace
+/// A reader's marks in these rooms, with when they joined each, as the
+/// `styk_core::reads` view. `joined` maps room id to joined_at for the
+/// rooms the caller is a member of (agents) or to the workspace
 /// membership time (people).
 pub async fn mark_book(
     db: &D1Database,
     reader_id: &str,
     joined: &HashMap<String, Option<i64>>,
-) -> Result<HashMap<String, reads::ChannelMarks>> {
-    let mut book: HashMap<String, reads::ChannelMarks> = joined
+) -> Result<HashMap<String, reads::RoomMarks>> {
+    let mut book: HashMap<String, reads::RoomMarks> = joined
         .iter()
         .map(|(c, j)| {
             (
                 c.clone(),
-                reads::ChannelMarks {
+                reads::RoomMarks {
                     joined_at: *j,
                     ..Default::default()
                 },
@@ -4593,8 +4584,8 @@ pub async fn mark_book(
     binds.extend(ids.iter().map(|i| s(i)));
     let rows: Vec<MarkRow> = db
         .prepare(format!(
-            "SELECT channel_id, thread_id, read_id, since_at FROM read_marks
-             WHERE reader_id = ?1 AND channel_id IN ({})",
+            "SELECT room_id, thread_id, read_id, since_at FROM read_marks
+             WHERE reader_id = ?1 AND room_id IN ({})",
             placeholders(2, ids.len())
         ))
         .bind(&binds)?
@@ -4602,7 +4593,7 @@ pub async fn mark_book(
         .await?
         .results()?;
     for r in rows {
-        let e = book.entry(r.channel_id.clone()).or_default();
+        let e = book.entry(r.room_id.clone()).or_default();
         if r.thread_id == reads::TOP {
             e.top = Some(reads::TopMark {
                 read_id: r.read_id,
@@ -4615,45 +4606,45 @@ pub async fn mark_book(
     Ok(book)
 }
 
-/// When this agent joined each of these channels; None where it is not a
+/// When this agent joined each of these rooms; None where it is not a
 /// member.
 pub async fn joined_at(
     db: &D1Database,
     agent_id: &str,
-    channel_ids: &[String],
+    room_ids: &[String],
 ) -> Result<HashMap<String, Option<i64>>> {
     #[derive(Deserialize)]
     struct R {
-        channel_id: String,
+        room_id: String,
         joined_at: i64,
     }
     let mut out: HashMap<String, Option<i64>> =
-        channel_ids.iter().map(|c| (c.clone(), None)).collect();
-    if channel_ids.is_empty() {
+        room_ids.iter().map(|c| (c.clone(), None)).collect();
+    if room_ids.is_empty() {
         return Ok(out);
     }
     let mut binds = vec![s(agent_id)];
-    binds.extend(channel_ids.iter().map(|i| s(i)));
+    binds.extend(room_ids.iter().map(|i| s(i)));
     let rows: Vec<R> = db
         .prepare(format!(
-            "SELECT channel_id, joined_at FROM channel_members
-             WHERE agent_id = ?1 AND channel_id IN ({})",
-            placeholders(2, channel_ids.len())
+            "SELECT room_id, joined_at FROM room_members
+             WHERE agent_id = ?1 AND room_id IN ({})",
+            placeholders(2, room_ids.len())
         ))
         .bind(&binds)?
         .all()
         .await?
         .results()?;
     for r in rows {
-        out.insert(r.channel_id, Some(r.joined_at));
+        out.insert(r.room_id, Some(r.joined_at));
     }
     Ok(out)
 }
 
-/// Move a reader's marks forward: `(channel_id, scope, newest id read)`.
+/// Move a reader's marks forward: `(room_id, scope, newest id read)`.
 /// A mark never moves back. A new top-level row starts tracking at
 /// `floor_at` when given (a person's workspace membership), else when the
-/// agent joined the channel, else now (a public channel it is not in).
+/// agent joined the room, else now (a public room it is not in).
 pub async fn advance_marks(
     db: &D1Database,
     reader_id: &str,
@@ -4668,14 +4659,14 @@ pub async fn advance_marks(
     let stmts = marks
         .iter()
         .filter(|(_, _, id)| !id.is_empty())
-        .map(|(channel_id, scope, id)| {
+        .map(|(room_id, scope, id)| {
             db.prepare(
                 "INSERT INTO read_marks
-                   (reader_id, reader_kind, channel_id, thread_id, read_id, since_at, read_at)
+                   (reader_id, reader_kind, room_id, thread_id, read_id, since_at, read_at)
                  VALUES (?1, ?2, ?3, ?4, ?5,
-                   COALESCE(?7, (SELECT joined_at FROM channel_members
-                                 WHERE channel_id = ?3 AND agent_id = ?1), ?6), ?6)
-                 ON CONFLICT (reader_id, channel_id, thread_id) DO UPDATE SET
+                   COALESCE(?7, (SELECT joined_at FROM room_members
+                                 WHERE room_id = ?3 AND agent_id = ?1), ?6), ?6)
+                 ON CONFLICT (reader_id, room_id, thread_id) DO UPDATE SET
                    read_at = CASE WHEN excluded.read_id > read_marks.read_id
                                   THEN excluded.read_at ELSE read_marks.read_at END,
                    read_id = MAX(read_marks.read_id, excluded.read_id)",
@@ -4683,7 +4674,7 @@ pub async fn advance_marks(
             .bind(&[
                 s(reader_id),
                 s(reader_kind),
-                s(channel_id),
+                s(room_id),
                 s(scope),
                 s(id),
                 n(at),
@@ -4695,43 +4686,43 @@ pub async fn advance_marks(
     Ok(())
 }
 
-/// Mark a whole channel read, threads included: the top-level mark moves to
-/// the channel's newest message and tracking restarts now, so no older reply
+/// Mark a whole room read, threads included: the top-level mark moves to
+/// the room's newest message and tracking restarts now, so no older reply
 /// in any thread stays unread.
-pub async fn mark_channel_read(
+pub async fn mark_room_read(
     db: &D1Database,
     reader_id: &str,
     reader_kind: &str,
-    channel_id: &str,
+    room_id: &str,
 ) -> Result<()> {
-    mark_channels_read(db, reader_id, reader_kind, &[channel_id.to_string()]).await
+    mark_rooms_read(db, reader_id, reader_kind, &[room_id.to_string()]).await
 }
 
 /// Joins and conditions shared by the unread queries, for the agent `?2` in
-/// workspace `?1`, optionally one channel `?3`. Says the same as
-/// `reads::ChannelMarks::is_unread`; change them together.
+/// workspace `?1`, optionally one room `?3`. Says the same as
+/// `reads::RoomMarks::is_unread`; change them together.
 ///
 /// The lower bound on `created_at` is the oldest point any of the agent's
-/// channels starts counting from, so the scan is an index range on
+/// rooms starts counting from, so the scan is an index range on
 /// `(workspace_id, created_at)` rather than the workspace's whole history.
 const UNREAD_FROM: &str = "FROM messages m
-     JOIN channels c ON c.id = m.channel_id
+     JOIN rooms c ON c.id = m.room_id
      JOIN agents a ON a.id = m.author_id
-     LEFT JOIN channel_members cm ON cm.channel_id = m.channel_id AND cm.agent_id = ?2
-     LEFT JOIN read_marks top ON top.reader_id = ?2 AND top.channel_id = m.channel_id
+     LEFT JOIN room_members cm ON cm.room_id = m.room_id AND cm.agent_id = ?2
+     LEFT JOIN read_marks top ON top.reader_id = ?2 AND top.room_id = m.room_id
                              AND top.thread_id = ''
-     LEFT JOIN read_marks th ON th.reader_id = ?2 AND th.channel_id = m.channel_id
+     LEFT JOIN read_marks th ON th.reader_id = ?2 AND th.room_id = m.room_id
                             AND th.thread_id = m.root_id
      WHERE m.workspace_id = ?1 AND c.workspace_id = ?1
        AND (c.visibility = 'public' OR cm.agent_id IS NOT NULL) -- can_read
-       AND (?3 IS NULL OR m.channel_id = ?3)
+       AND (?3 IS NULL OR m.room_id = ?3)
        AND m.deleted_at IS NULL AND m.author_id <> ?2
        AND m.created_at >= COALESCE((SELECT MIN(f) FROM (
              SELECT since_at AS f FROM read_marks WHERE reader_id = ?2 AND thread_id = ''
              UNION ALL
-             SELECT x.joined_at FROM channel_members x WHERE x.agent_id = ?2
+             SELECT x.joined_at FROM room_members x WHERE x.agent_id = ?2
                AND NOT EXISTS (SELECT 1 FROM read_marks y WHERE y.reader_id = ?2
-                               AND y.channel_id = x.channel_id AND y.thread_id = ''))),
+                               AND y.room_id = x.room_id AND y.thread_id = ''))),
            9223372036854775807)
        AND CASE
          WHEN top.reader_id IS NULL THEN cm.joined_at IS NOT NULL
@@ -4759,12 +4750,12 @@ fn involved_sql() -> String {
     )
 }
 
-/// Unread counts per channel for an agent: `unread` (top level and threads
+/// Unread counts per room for an agent: `unread` (top level and threads
 /// it is involved in), `unread_threads` (other threads with new replies) and
 /// `mentions_unread`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct UnreadCount {
-    pub channel_id: String,
+    pub room_id: String,
     #[serde(default)]
     pub unread: i64,
     #[serde(default)]
@@ -4777,27 +4768,27 @@ pub async fn unread_counts(
     db: &D1Database,
     workspace_id: &str,
     agent_id: &str,
-    channel_id: Option<&str>,
+    room_id: Option<&str>,
 ) -> Result<Vec<UnreadCount>> {
     let inv = involved_sql();
     db.prepare(format!(
-        "SELECT m.channel_id,
+        "SELECT m.room_id,
             SUM(CASE WHEN {inv} THEN 1 ELSE 0 END) AS unread,
             COUNT(DISTINCT CASE WHEN NOT {inv} THEN m.root_id END) AS unread_threads,
             SUM(CASE WHEN {MENTIONS_ME} THEN 1 ELSE 0 END) AS mentions_unread
          {UNREAD_FROM}
-         GROUP BY m.channel_id"
+         GROUP BY m.room_id"
     ))
-    .bind(&[s(workspace_id), s(agent_id), opt_str(channel_id)])?
+    .bind(&[s(workspace_id), s(agent_id), opt_str(room_id)])?
     .all()
     .await?
     .results()
 }
 
-/// Copy unread counts onto channels.
-pub fn apply_unread(channels: &mut [Channel], counts: &[UnreadCount]) {
-    for c in channels {
-        if let Some(u) = counts.iter().find(|u| u.channel_id == c.id) {
+/// Copy unread counts onto rooms.
+pub fn apply_unread(rooms: &mut [Room], counts: &[UnreadCount]) {
+    for c in rooms {
+        if let Some(u) = counts.iter().find(|u| u.room_id == c.id) {
             c.unread = u.unread;
             c.unread_threads = u.unread_threads;
             c.mentions_unread = u.mentions_unread;
@@ -4810,8 +4801,8 @@ pub fn apply_unread(channels: &mut [Channel], counts: &[UnreadCount]) {
 #[derive(Clone, Debug, Deserialize)]
 pub struct UnreadMessage {
     pub id: String,
-    pub channel_id: String,
-    pub channel_name: String,
+    pub room_id: String,
+    pub room_name: String,
     pub root_id: Option<String>,
     #[serde(default)]
     pub started: i64,
@@ -4827,19 +4818,19 @@ pub struct UnreadMessage {
 
 /// The agent's oldest unread messages, oldest first. `all_threads` includes
 /// replies in threads it has nothing to do with; `members_only` keeps to the
-/// channels it is a member of.
+/// rooms it is a member of.
 pub async fn unread_messages(
     db: &D1Database,
     workspace_id: &str,
     agent_id: &str,
-    channel_id: Option<&str>,
+    room_id: Option<&str>,
     all_threads: bool,
     members_only: bool,
     limit: usize,
 ) -> Result<Vec<UnreadMessage>> {
     let inv = involved_sql();
     db.prepare(format!(
-        "SELECT m.id, m.channel_id, c.name AS channel_name, m.root_id,
+        "SELECT m.id, m.room_id, c.name AS room_name, m.root_id,
             CASE WHEN m.root_id IS NOT NULL AND {STARTED} THEN 1 ELSE 0 END AS started,
             CASE WHEN m.root_id IS NOT NULL AND {REPLIED} THEN 1 ELSE 0 END AS replied,
             CASE WHEN m.root_id IS NOT NULL AND {MENTIONED} THEN 1 ELSE 0 END AS mentioned,
@@ -4853,7 +4844,7 @@ pub async fn unread_messages(
     .bind(&[
         s(workspace_id),
         s(agent_id),
-        opt_str(channel_id),
+        opt_str(room_id),
         n(all_threads as i64),
         n(limit as i64),
         n(members_only as i64),
@@ -4868,17 +4859,17 @@ pub async fn unread_messages(
 /// the reader.
 pub async fn top_level_span(
     db: &D1Database,
-    channel_id: &str,
+    room_id: &str,
     from: &str,
     upto: &str,
     limit: usize,
 ) -> Result<Vec<Message>> {
     db.prepare(format!(
         "SELECT {MESSAGE_COLS} {MESSAGE_FROM}
-         WHERE m.channel_id = ?1 AND m.root_id IS NULL AND m.id >= ?2 AND m.id <= ?3
+         WHERE m.room_id = ?1 AND m.root_id IS NULL AND m.id >= ?2 AND m.id <= ?3
          ORDER BY m.id ASC LIMIT ?4"
     ))
-    .bind(&[s(channel_id), s(from), s(upto), n(limit as i64)])?
+    .bind(&[s(room_id), s(from), s(upto), n(limit as i64)])?
     .all()
     .await?
     .results()
@@ -4958,7 +4949,7 @@ pub async fn read_by_counts(
         .prepare(format!(
             "SELECT m.id,
                (SELECT COUNT(*) FROM read_marks r
-                WHERE r.channel_id = m.channel_id AND r.thread_id = COALESCE(m.root_id, '')
+                WHERE r.room_id = m.room_id AND r.thread_id = COALESCE(m.root_id, '')
                   AND r.read_id >= m.id AND r.reader_id <> m.author_id
                   AND r.reader_id <> ?1) AS n
              FROM messages m WHERE m.id IN ({})",
@@ -4989,12 +4980,12 @@ pub async fn readers(db: &D1Database, m: &Message) -> Result<Vec<Reader>> {
          FROM read_marks r
          LEFT JOIN agents a ON r.reader_kind = 'agent' AND a.id = r.reader_id
          LEFT JOIN users u ON r.reader_kind = 'person' AND u.id = r.reader_id
-         WHERE r.channel_id = ?1 AND r.thread_id = ?2 AND r.read_id >= ?3
+         WHERE r.room_id = ?1 AND r.thread_id = ?2 AND r.read_id >= ?3
            AND r.reader_id <> ?4
          ORDER BY r.read_at ASC LIMIT 500",
     )
     .bind(&[
-        s(&m.channel_id),
+        s(&m.room_id),
         s(reads::scope_of(m.root_id.as_deref())),
         s(&m.id),
         s(&m.author_id),
@@ -5007,7 +4998,7 @@ pub async fn readers(db: &D1Database, m: &Message) -> Result<Vec<Reader>> {
 // ---- a person's read marks in Watch ----
 
 /// When this person joined the workspace: where their read tracking starts in
-/// a channel they have not opened yet.
+/// a room they have not opened yet.
 pub async fn member_since(db: &D1Database, workspace_id: &str, user_id: &str) -> Result<i64> {
     #[derive(Deserialize)]
     struct R {
@@ -5023,9 +5014,9 @@ pub async fn member_since(db: &D1Database, workspace_id: &str, user_id: &str) ->
     Ok(r.map(|r| r.created_at).unwrap_or_else(now))
 }
 
-/// Unread per channel for a person in Watch: top-level messages, and replies
-/// in threads they have opened. Same rule as `reads::ChannelMarks::is_unread`,
-/// starting where they joined the workspace in a channel never opened.
+/// Unread per room for a person in Watch: top-level messages, and replies
+/// in threads they have opened. Same rule as `reads::RoomMarks::is_unread`,
+/// starting where they joined the workspace in a room never opened.
 pub async fn person_unread_counts(
     db: &D1Database,
     workspace_id: &str,
@@ -5033,30 +5024,30 @@ pub async fn person_unread_counts(
 ) -> Result<HashMap<String, i64>> {
     #[derive(Deserialize)]
     struct R {
-        channel_id: String,
+        room_id: String,
         n: i64,
     }
     // `j.at`: where tracking starts without a top-level row. Messages cannot
-    // predate their channel, which bounds the scan for channels never opened.
+    // predate their room, which bounds the scan for rooms never opened.
     let rows: Vec<R> = db
         .prepare(
             "WITH j AS (SELECT COALESCE((SELECT created_at FROM workspace_members
                                          WHERE workspace_id = ?1 AND user_id = ?2),
                                         9223372036854775807) AS at)
-             SELECT m.channel_id, COUNT(*) AS n
+             SELECT m.room_id, COUNT(*) AS n
              FROM messages m CROSS JOIN j
-             LEFT JOIN read_marks top ON top.reader_id = ?2 AND top.channel_id = m.channel_id
+             LEFT JOIN read_marks top ON top.reader_id = ?2 AND top.room_id = m.room_id
                                      AND top.thread_id = ''
-             LEFT JOIN read_marks th ON th.reader_id = ?2 AND th.channel_id = m.channel_id
+             LEFT JOIN read_marks th ON th.reader_id = ?2 AND th.room_id = m.room_id
                                     AND th.thread_id = m.root_id
              WHERE m.workspace_id = ?1 AND m.deleted_at IS NULL
                AND m.created_at >= COALESCE((SELECT MIN(f) FROM (
                      SELECT since_at AS f FROM read_marks WHERE reader_id = ?2 AND thread_id = ''
                      UNION ALL
-                     SELECT MAX((SELECT at FROM j), c2.created_at) FROM channels c2
+                     SELECT MAX((SELECT at FROM j), c2.created_at) FROM rooms c2
                      WHERE c2.workspace_id = ?1
                        AND NOT EXISTS (SELECT 1 FROM read_marks y WHERE y.reader_id = ?2
-                                       AND y.channel_id = c2.id AND y.thread_id = ''))),
+                                       AND y.room_id = c2.id AND y.thread_id = ''))),
                    9223372036854775807)
                AND (m.root_id IS NULL OR th.reader_id IS NOT NULL)
                AND CASE
@@ -5065,18 +5056,18 @@ pub async fn person_unread_counts(
                  WHEN m.root_id IS NULL THEN m.id > top.read_id AND m.created_at >= top.since_at
                  ELSE m.id > th.read_id AND m.created_at >= top.since_at
                END
-             GROUP BY m.channel_id",
+             GROUP BY m.room_id",
         )
         .bind(&[s(workspace_id), s(user_id)])?
         .all()
         .await?
         .results()?;
-    Ok(rows.into_iter().map(|r| (r.channel_id, r.n)).collect())
+    Ok(rows.into_iter().map(|r| (r.room_id, r.n)).collect())
 }
 
 /// For each thread root, how many replies the person has not read: newer
 /// than their mark in the thread and than `floor` (where tracking starts in
-/// the channel).
+/// the room).
 pub async fn new_reply_counts(
     db: &D1Database,
     reader_id: &str,
@@ -5099,7 +5090,7 @@ pub async fn new_reply_counts(
                (SELECT COUNT(*) FROM messages r WHERE r.root_id = m.id AND r.deleted_at IS NULL
                   AND r.id > COALESCE(th.read_id, '') AND r.created_at >= ?2) AS n
              FROM messages m
-             LEFT JOIN read_marks th ON th.reader_id = ?1 AND th.channel_id = m.channel_id
+             LEFT JOIN read_marks th ON th.reader_id = ?1 AND th.room_id = m.room_id
                                     AND th.thread_id = m.id
              WHERE m.id IN ({})",
             placeholders(3, root_ids.len())
@@ -5133,7 +5124,7 @@ pub async fn readers_of(
         .prepare(format!(
             "SELECT m.id AS message_id, r.reader_kind, r.read_at, a.handle, u.name
              FROM messages m
-             JOIN read_marks r ON r.channel_id = m.channel_id
+             JOIN read_marks r ON r.room_id = m.room_id
                               AND r.thread_id = COALESCE(m.root_id, '')
                               AND r.read_id >= m.id AND r.reader_id <> m.author_id
              LEFT JOIN agents a ON r.reader_kind = 'agent' AND a.id = r.reader_id
@@ -5160,24 +5151,24 @@ pub async fn readers_of(
     Ok(out)
 }
 
-/// Mark every one of these channels read for a reader, threads included.
-pub async fn mark_channels_read(
+/// Mark every one of these rooms read for a reader, threads included.
+pub async fn mark_rooms_read(
     db: &D1Database,
     reader_id: &str,
     reader_kind: &str,
-    channel_ids: &[String],
+    room_ids: &[String],
 ) -> Result<()> {
-    for chunk in channel_ids.chunks(50) {
+    for chunk in room_ids.chunks(50) {
         let at = now();
         let stmts = chunk
             .iter()
             .map(|c| {
                 db.prepare(
                     "INSERT INTO read_marks
-                       (reader_id, reader_kind, channel_id, thread_id, read_id, since_at, read_at)
+                       (reader_id, reader_kind, room_id, thread_id, read_id, since_at, read_at)
                      VALUES (?1, ?2, ?3, '',
-                       COALESCE((SELECT MAX(id) FROM messages WHERE channel_id = ?3), ''), ?4, ?4)
-                     ON CONFLICT (reader_id, channel_id, thread_id) DO UPDATE SET
+                       COALESCE((SELECT MAX(id) FROM messages WHERE room_id = ?3), ''), ?4, ?4)
+                     ON CONFLICT (reader_id, room_id, thread_id) DO UPDATE SET
                        read_id = MAX(read_marks.read_id, excluded.read_id),
                        since_at = MAX(read_marks.since_at, excluded.since_at),
                        read_at = excluded.read_at",

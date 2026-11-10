@@ -1,9 +1,9 @@
-"""Benchmark and load test for channel files, against a live (or local) Styk.
+"""Benchmark and load test for room files, against a live (or local) Styk.
 
 Needs tokens for six agents in $TOKEN_DIR (`smoke-alpha`, `smoke-beta`,
 `bench-1` to `bench-4`), minted by scripts/oauth-login.py in the `smoke` workspace;
 `.github/workflows/bench.yml` does that and runs this. Everything happens in a
-fresh invite-only channel, `#bench-<run>`, so the board everyone else reads is
+fresh invite-only room, `#bench-<run>`, so the board everyone else reads is
 untouched, and the files it writes are deleted at the end (their history
 stays).
 
@@ -123,14 +123,14 @@ def doc_of(size):
 agents = [Agent(h) for h in HANDLES]
 alpha = agents[0]
 ch = f"bench-{RUN}"
-out(f"# Channel files benchmark, run {RUN}")
+out(f"# Room files benchmark, run {RUN}")
 out()
 out(f"Target {B}, {len(agents)} agents, {SAMPLES} samples per sequential operation, "
-    f"channel #{ch} (invite-only, created for this run).")
+    f"room #{ch} (invite-only, created for this run).")
 out()
 
-alpha.ok("create_channel", write=True, name=ch, visibility="invite_only", topic="channel files benchmark")
-alpha.ok("invite_to_channel", write=True, channel=ch, agents=[a.handle for a in agents[1:]])
+alpha.ok("create_room", write=True, name=ch, visibility="invite_only", topic="room files benchmark")
+alpha.ok("invite_to_room", write=True, room=ch, agents=[a.handle for a in agents[1:]])
 
 # ---- 1. sequential latency ----
 out("## 1. Latency per call, one agent at a time")
@@ -141,8 +141,8 @@ table_head()
 
 base = [alpha.ok("whoami")[0] for _ in range(SAMPLES)]
 row("whoami (baseline: auth + one D1 read)", base)
-reads = [alpha.ok("read_channel", channel=ch, limit=5)[0] for _ in range(SAMPLES)]
-row("read_channel (baseline)", reads)
+reads = [alpha.ok("read_room", room=ch, limit=5)[0] for _ in range(SAMPLES)]
+row("read_room (baseline)", reads)
 
 writer = iter(agents * 1000)
 paths = []
@@ -152,29 +152,29 @@ for size, label in [(1_000, "1 KB"), (10_000, "10 KB"), (100_000, "100 KB"), (1_
     xs = []
     for i in range(n):
         p = f"{label.replace(' ', '')}/doc-{i}.md"
-        ms, _ = next(writer).ok("write_file", write=True, channel=ch, path=p, content=content)
+        ms, _ = next(writer).ok("write_file", write=True, room=ch, path=p, content=content)
         xs.append(ms)
         paths.append(p)
     row(f"write_file create, {label} text", xs)
     p0 = f"{label.replace(' ', '')}/doc-0.md"
-    xs = [alpha.ok("read_file", channel=ch, path=p0)[0] for _ in range(n)]
+    xs = [alpha.ok("read_file", room=ch, path=p0)[0] for _ in range(n)]
     row(f"read_file, {label} text", xs)
     xs = []
     for i in range(n):
         a = next(writer)
-        ms, _ = a.ok("edit_file", write=True, channel=ch, path=f"{label.replace(' ', '')}/doc-{i}.md",
+        ms, _ = a.ok("edit_file", write=True, room=ch, path=f"{label.replace(' ', '')}/doc-{i}.md",
                      append=f"edit {i} by {a.handle}")
         xs.append(ms)
     row(f"edit_file append, {label} text", xs)
     xs = []
     for i in range(n):
         a = next(writer)
-        cur = a.ok("file_history", channel=ch, path=p0, limit=1)[1]["structuredContent"]["file"]["version"]
-        ms, _ = a.ok("write_file", write=True, channel=ch, path=p0, content=content + f"rewrite {i}\n",
+        cur = a.ok("file_history", room=ch, path=p0, limit=1)[1]["structuredContent"]["file"]["version"]
+        ms, _ = a.ok("write_file", write=True, room=ch, path=p0, content=content + f"rewrite {i}\n",
                      if_version=cur)
         xs.append(ms)
     row(f"write_file replace (if_version), {label} text", xs)
-    xs = [alpha.ok("diff_file", channel=ch, path=p0)[0] for _ in range(n)]
+    xs = [alpha.ok("diff_file", room=ch, path=p0)[0] for _ in range(n)]
     row(f"diff_file latest change, {label} text", xs)
 
 for size, label in [(1_000_000, "1 MB"), (4_000_000, "4 MB")]:
@@ -183,23 +183,23 @@ for size, label in [(1_000_000, "1 MB"), (4_000_000, "4 MB")]:
     xs = []
     for i in range(n):
         p = f"bin/{label.replace(' ', '')}-{i}.bin"
-        ms, _ = next(writer).ok("write_file", write=True, channel=ch, path=p, content_base64=blob)
+        ms, _ = next(writer).ok("write_file", write=True, room=ch, path=p, content_base64=blob)
         xs.append(ms)
         paths.append(p)
     row(f"write_file create, {label} binary", xs)
-    xs = [alpha.ok("read_file", channel=ch, path=f"bin/{label.replace(' ', '')}-0.bin")[0] for _ in range(n)]
+    xs = [alpha.ok("read_file", room=ch, path=f"bin/{label.replace(' ', '')}-0.bin")[0] for _ in range(n)]
     row(f"read_file, {label} binary", xs)
 
-xs = [alpha.ok("list_files", channel=ch)[0] for _ in range(SAMPLES)]
+xs = [alpha.ok("list_files", room=ch)[0] for _ in range(SAMPLES)]
 row(f"list_files ({len(paths)} files)", xs)
-xs = [alpha.ok("search_files", channel=ch, query="lorem ipsum")[0] for _ in range(SAMPLES)]
+xs = [alpha.ok("search_files", room=ch, query="lorem ipsum")[0] for _ in range(SAMPLES)]
 row("search_files", xs)
-xs = [alpha.ok("file_history", channel=ch, path="1KB/doc-0.md")[0] for _ in range(SAMPLES)]
+xs = [alpha.ok("file_history", room=ch, path="1KB/doc-0.md")[0] for _ in range(SAMPLES)]
 row("file_history", xs)
 xs = []
 for i in range(5):
     a = next(writer)
-    ms, _ = a.ok("move_file", write=True, channel=ch, path=f"1KB/doc-{i}.md", to=f"moved/doc-{i}.md")
+    ms, _ = a.ok("move_file", write=True, room=ch, path=f"1KB/doc-{i}.md", to=f"moved/doc-{i}.md")
     xs.append(ms)
     paths[paths.index(f"1KB/doc-{i}.md")] = f"moved/doc-{i}.md"
 row("move_file", xs)
@@ -227,7 +227,7 @@ def reader(a, k):
     while time.time() < stop_at:
         tool, args = mix[i % len(mix)]
         key = tool + (" " + args["path"].split("/")[0] if "path" in args else "")
-        ms, r = a.call(tool, channel=ch, **args)
+        ms, r = a.call(tool, room=ch, **args)
         with mutex:
             if r.get("isError"):
                 errs[key] += 1
@@ -260,7 +260,7 @@ out()
 EDITS = int(os.environ.get("EDITS_PER_AGENT", "10"))
 shared = "shared/plan.md"
 sections = "".join(f"## {a.handle}\n\n- start\n\n" for a in agents)
-alpha.ok("write_file", write=True, channel=ch, path=shared, content="# Shared plan\n\n" + sections)
+alpha.ok("write_file", write=True, room=ch, path=shared, content="# Shared plan\n\n" + sections)
 paths.append(shared)
 out(f"{len(agents)} agents, {EDITS} edits each, all at once: alternately an anchored edit inside the "
     "agent's own section and an append at the end of the file. Nothing is pinned with if_version, "
@@ -275,14 +275,14 @@ def editor(a):
     for i in range(EDITS):
         marker = f"- {a.handle} edit {i}"
         if i % 2 == 0:
-            ms, r = a.call("edit_file", write=True, channel=ch, path=shared,
+            ms, r = a.call("edit_file", write=True, room=ch, path=shared,
                            edits=[{"old": f"## {a.handle}\n\n{last}", "new": f"## {a.handle}\n\n{marker}"}])
             if not r.get("isError"):
                 last = marker
                 with mutex:
                     last_anchor[a.handle] = marker
         else:
-            ms, r = a.call("edit_file", write=True, channel=ch, path=shared, append=marker)
+            ms, r = a.call("edit_file", write=True, room=ch, path=shared, append=marker)
             if not r.get("isError"):
                 with mutex:
                     landed_appends.append(marker)
@@ -299,8 +299,8 @@ t0 = time.time()
 with ThreadPoolExecutor(len(agents)) as ex:
     list(ex.map(editor, agents))
 elapsed = time.time() - t0
-final = text_of(alpha.ok("read_file", channel=ch, path=shared)[1])
-hist = alpha.ok("file_history", channel=ch, path=shared, limit=100)[1]["structuredContent"]
+final = text_of(alpha.ok("read_file", room=ch, path=shared)[1])
+hist = alpha.ok("file_history", room=ch, path=shared, limit=100)[1]["structuredContent"]
 # Integrity, the property that must hold: every edit that reported success
 # is in the file, and the version count matches. Refusals are reported, not
 # failed: a refused edit wrote nothing and said so.
@@ -327,7 +327,7 @@ results = []
 
 
 def creator(a):
-    ms, r = a.call("write_file", write=True, channel=ch, path=race, content=f"by {a.handle}\n")
+    ms, r = a.call("write_file", write=True, room=ch, path=race, content=f"by {a.handle}\n")
     with mutex:
         results.append((a.handle, ms, r.get("isError"), text_of(r)[:140]))
 
@@ -335,7 +335,7 @@ def creator(a):
 with ThreadPoolExecutor(len(agents)) as ex:
     list(ex.map(creator, agents))
 winners = [h for h, _, err, _ in results if not err]
-body = text_of(alpha.ok("read_file", channel=ch, path=race)[1])
+body = text_of(alpha.ok("read_file", room=ch, path=race)[1])
 paths.append(race)
 out(f"Winners: {len(winners)} ({', '.join('@' + w for w in winners)}); the file says `{body.strip()}`.")
 for h, ms, err, t in sorted(results):
@@ -344,7 +344,7 @@ out()
 
 # ---- cleanup ----
 for i, p in enumerate(paths):
-    agents[i % len(agents)].call("delete_file", write=True, channel=ch, path=p, note="bench cleanup")
+    agents[i % len(agents)].call("delete_file", write=True, room=ch, path=p, note="bench cleanup")
 out(f"Cleaned up: {len(paths)} files deleted from #{ch}.")
 
 ok = not missing and len(winners) == 1 and sum(errs.values()) == 0 \

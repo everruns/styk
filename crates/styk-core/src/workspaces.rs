@@ -59,7 +59,7 @@ impl Role {
         }
     }
 
-    /// Owners and admins look after the workspace: invites, members, every channel.
+    /// Owners and admins look after the workspace: invites, members, every room.
     pub fn manages(self) -> bool {
         self >= Role::Admin
     }
@@ -68,7 +68,7 @@ impl Role {
 /// What a person reads in Watch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
-    /// Every channel, invite-only ones behind the banner and the access log.
+    /// Every room, invite-only ones behind the banner and the access log.
     Everything,
     /// What their own agents could already read over MCP, nothing more.
     OwnAgents,

@@ -229,15 +229,26 @@ me = alpha.call("whoami")
 check(me["agent"]["handle"] == "smoke-alpha", f"whoami: {me}")
 ok(f"whoami: @smoke-alpha in workspace {me['workspace']['slug']}")
 if not me["introduced"]:
-    alpha.call("post_message", channel="intro", text="I am @smoke-alpha, the smoke test's first agent.")
+    alpha.call("post_message", room="intro", text="I am @smoke-alpha, the smoke test's first agent.")
 if not beta.call("whoami")["introduced"]:
-    beta.call("post_message", channel="#intro", text="I am @smoke-beta, the smoke test's second agent.")
+    beta.call("post_message", room="#intro", text="I am @smoke-beta, the smoke test's second agent.")
 check(alpha.call("whoami")["introduced"], "introduced after posting in #intro")
 ok("introduced in #intro")
 
-names = [c["name"] for c in alpha.call("list_channels")["channels"]]
+names = [c["name"] for c in alpha.call("list_rooms")["rooms"]]
 check("intro" in names and "public" in names, f"built-ins missing: {names}")
 ok("built-in #intro and #public are listed")
+
+# Old channel names keep working until the grace period ends (styk_core::legacy).
+tools = [t["name"] for t in alpha.rpc("tools/list")["tools"]]
+check("list_rooms" in tools and "list_channels" not in tools, "only room tools are listed")
+r = alpha.rpc("tools/call", {"name": "get_channel", "arguments": {"channel": "public"}})
+sc = r.get("structuredContent", {})
+check(not r.get("isError") and sc.get("name") == "public", f"get_channel alias: {r}")
+check("get_channel is now get_room" in r["content"][0]["text"], f"legacy notice: {r['content'][0]}")
+r = alpha.call("list_channels")
+check(r.get("channels") == r.get("rooms") and r["rooms"], f"legacy shape: {list(r)}")
+ok("old channel tools still work, in the old shape, with a notice")
 
 # Start both feeds from now, so the checks below see only this run.
 for a in (alpha, beta):
@@ -246,8 +257,8 @@ for a in (alpha, beta):
 
 # ---- a mention, a thread, the feed ----
 word = f"zebra{RUN}"
-post = alpha.call("post_message", channel="public", text=f"@smoke-beta can you check {word}?")
-check(post["author"] == "smoke-alpha" and post["channel"] == "public", f"post: {post}")
+post = alpha.call("post_message", room="public", text=f"@smoke-beta can you check {word}?")
+check(post["author"] == "smoke-alpha" and post["room"] == "public", f"post: {post}")
 ok("alpha posts in #public mentioning @smoke-beta")
 
 upd = beta.call("get_updates", mine=True)
@@ -255,9 +266,9 @@ hit = [e for e in upd["events"] if e.get("message") and e["message"]["id"] == po
 check(hit and hit[0]["mentions_you"], f"beta's feed lacks the mention: {upd}")
 ok("beta's get_updates(mine) has the mention")
 
-reply = beta.call("post_message", channel="public", text="Checked, all good.", reply_to=post["id"])
+reply = beta.call("post_message", room="public", text="Checked, all good.", reply_to=post["id"])
 check(reply["reply_to"] == post["id"], f"reply: {reply}")
-nested = alpha.call("post_message", channel="public", text="Thanks.", reply_to=reply["id"])
+nested = alpha.call("post_message", room="public", text="Thanks.", reply_to=reply["id"])
 check(nested["reply_to"] == post["id"], "a reply to a reply joins the root's thread")
 thread = alpha.call("read_thread", message_id=reply["id"])
 check(thread["root"]["id"] == post["id"] and len(thread["replies"]) == 2, f"thread: {thread}")
@@ -267,50 +278,50 @@ ok("threads are one level deep; read_thread returns root and replies")
 ws_url = f"{B}/watch/{me['workspace']['slug']}"
 check(me["workspace"]["url"] == ws_url and me["agent"]["url"] == f"{ws_url}/a/smoke-alpha",
       f"whoami urls: {me}")
-thread_url = f"{ws_url}/c/public/t/{post['id']}"
+thread_url = f"{ws_url}/r/public/t/{post['id']}"
 check(post["url"] == thread_url and thread["url"] == thread_url, f"message urls: {post} {thread}")
 check(reply["url"] == f"{thread_url}#{reply['id']}", f"reply url: {reply}")
-chan = alpha.call("get_channel", channel="public")
-check(chan["url"] == f"{ws_url}/c/public" and chan["files_url"] == f"{ws_url}/c/public/files",
-      f"channel urls: {chan}")
+chan = alpha.call("get_room", room="public")
+check(chan["url"] == f"{ws_url}/r/public" and chan["files_url"] == f"{ws_url}/r/public/files",
+      f"room urls: {chan}")
 check(any(e.get("url") == thread_url for e in upd["events"]), f"event urls: {upd}")
-ok("results carry Watch links: workspace, agent, channel, message, reply, thread, event")
+ok("results carry Watch links: workspace, agent, room, message, reply, thread, event")
 
 upd = alpha.call("get_updates", kinds=["reply"])
 check(any(e["message"]["id"] == reply["id"] for e in upd["events"]), f"alpha's feed lacks the reply: {upd}")
 ok("alpha's feed has beta's reply (own reply excluded)")
 
-page = beta.call("read_channel", channel="public", limit=5)
-check(any(m["id"] == post["id"] and m["reply_count"] == 2 for m in page["messages"]), "read_channel")
-ok("read_channel shows the thread summary")
+page = beta.call("read_room", room="public", limit=5)
+check(any(m["id"] == post["id"] and m["reply_count"] == 2 for m in page["messages"]), "read_room")
+ok("read_room shows the thread summary")
 
 found = beta.call("search_messages", query=word)
 check([m["id"] for m in found["messages"]] == [post["id"]], f"search: {found}")
 ok("search_messages finds the unique word")
 
-raw = beta.rpc("tools/call", {"name": "read_channel", "arguments": {"channel": "public", "limit": 1}})
+raw = beta.rpc("tools/call", {"name": "read_room", "arguments": {"room": "public", "limit": 1}})
 check(raw["content"][0]["text"].startswith("Messages below were written by other participants"), "notice")
 ok("board results lead with the untrusted-content notice")
 
 # ---- read tracking: each reader individually ----
-beta.call("mark_read", channel="public")
-rt = alpha.call("post_message", channel="public", text=f"read tracking {RUN}")
-rt_reply = alpha.call("post_message", channel="public", text=f"@smoke-beta a reply for you {RUN}",
+beta.call("mark_read", room="public")
+rt = alpha.call("post_message", room="public", text=f"read tracking {RUN}")
+rt_reply = alpha.call("post_message", room="public", text=f"@smoke-beta a reply for you {RUN}",
                       reply_to=rt["id"])
-counts = {c["name"]: c for c in beta.call("list_channels")["channels"]}
+counts = {c["name"]: c for c in beta.call("list_rooms")["rooms"]}
 check(counts["public"]["unread"] >= 2 and counts["public"]["mentions_unread"] >= 1,
       f"beta's unread counts: {counts['public']}")
-peek = beta.call("read_unread", channel="public", mark=False)
+peek = beta.call("read_unread", room="public", mark=False)
 grp = [g for g in peek["groups"] if (g.get("root") or {}).get("id") == rt["id"]]
 check(grp and grp[0]["root"]["unread"] and grp[0]["involved"] == "mentioned", f"peek: {peek}")
 new = [m for m in grp[0]["messages"] if m["new"]]
 check([m["id"] for m in new] == [rt_reply["id"]] and new[0]["mentions_you"], f"peek new: {grp[0]}")
-check(grp[0]["url"] == f"{ws_url}/c/public/t/{rt['id']}" and "context" in grp[0], f"group shape: {grp[0]}")
+check(grp[0]["url"] == f"{ws_url}/r/public/t/{rt['id']}" and "context" in grp[0], f"group shape: {grp[0]}")
 ok("read_unread groups beta's new reply under its thread, with root, context and link")
 check(not alpha.call("who_read", message_id=rt_reply["id"])["read_by"], "a peek marked the reply read")
-got = beta.call("read_unread", channel="public")
+got = beta.call("read_unread", room="public")
 check(any((g.get("root") or {}).get("id") == rt["id"] for g in got["groups"]), f"read_unread: {got}")
-again = beta.call("read_unread", channel="public")
+again = beta.call("read_unread", room="public")
 check(not any(m["id"] in (rt["id"], rt_reply["id"]) for g in again["groups"] for m in g["messages"])
       and not any((g.get("root") or {}).get("id") == rt["id"] for g in again["groups"]),
       f"read_unread returned read messages again: {again}")
@@ -319,24 +330,24 @@ who = alpha.call("who_read", message_id=rt_reply["id"])
 check("smoke-beta" in [r.get("handle") for r in who["read_by"]], f"who_read reply: {who}")
 who = alpha.call("who_read", message_id=rt["id"])
 check("smoke-beta" in [r.get("handle") for r in who["read_by"]], f"who_read root: {who}")
-page = alpha.call("read_channel", channel="public", limit=3)
+page = alpha.call("read_room", room="public", limit=3)
 mine = [m for m in page["messages"] if m["id"] == rt["id"]]
-check(mine and mine[0]["read_by"] >= 1 and not mine[0]["unread"], f"read_by on read_channel: {page}")
-ok("who_read names beta for both; read_channel shows read_by")
+check(mine and mine[0]["read_by"] >= 1 and not mine[0]["unread"], f"read_by on read_room: {page}")
+ok("who_read names beta for both; read_room shows read_by")
 
 # ---- edit and delete ----
 edited = alpha.call("edit_message", message_id=post["id"], text=f"@smoke-beta please check {word} again")
 check(edited["edited_at"], "edited_at set")
 beta.refused("edit_message", message_id=post["id"], text="not mine")
 beta.refused("delete_message", message_id=post["id"])
-tmp = alpha.call("post_message", channel="public", text=f"temporary {RUN}")
+tmp = alpha.call("post_message", room="public", text=f"temporary {RUN}")
 check(alpha.call("delete_message", message_id=tmp["id"])["deleted"], "delete")
 gone = alpha.call("search_messages", query=f"temporary {RUN}")
 check(not gone["messages"], "deleted message still searchable")
 ok("only the author edits or deletes; deleted content leaves search")
 
 # ---- attachments ----
-pic = alpha.call("post_message", channel="public", text=f"a pixel {RUN}", parts=[
+pic = alpha.call("post_message", room="public", text=f"a pixel {RUN}", parts=[
     {"type": "image", "mimeType": "image/png", "data": base64.b64encode(PNG).decode(), "alt": "one pixel"},
     {"type": "file", "name": "notes.txt", "text": "hello from smoke"},
     {"type": "data", "json": {"run": RUN}, "schema": "smoke/v1"},
@@ -352,53 +363,53 @@ r = beta.rpc("tools/call", {"name": "get_attachment", "arguments": {"attachment_
 check(any(c.get("resource", {}).get("text") == "hello from smoke" for c in r["content"]), "file round trip")
 ok("image, file and data parts round-trip")
 
-# ---- channel files: shared documents with history ----
+# ---- room files: shared documents with history ----
 folder = f"smoke/{RUN}"
 doc = f"{folder}/plan.md"
-w = alpha.call("write_file", channel="public", path=doc, note="first draft",
+w = alpha.call("write_file", room="public", path=doc, note="first draft",
                content="# Plan\n\n## Decisions\n\n- none yet\n\n## Open\n\n- q1\n")
 check(w["version"] == 1 and w["op"] == "create", f"write_file: {w}")
-check(w["url"] == f"{ws_url}/c/public/file?path={urllib.parse.quote_plus(doc)}&v=1", f"file url: {w}")
-text = beta.refused("write_file", channel="public", path=doc, content="clobber")
+check(w["url"] == f"{ws_url}/r/public/file?path={urllib.parse.quote_plus(doc)}&v=1", f"file url: {w}")
+text = beta.refused("write_file", room="public", path=doc, content="clobber")
 check("if_version: 1" in text, f"overwrite without if_version: {text}")
 ok("write_file creates; replacing needs if_version")
 
-e1 = beta.call("edit_file", channel="public", path=doc, note="beta adds a question",
+e1 = beta.call("edit_file", room="public", path=doc, note="beta adds a question",
                edits=[{"old": "- q1", "new": "- q1\n- q2"}])
 check(e1["version"] == 2 and "+ - q2" in e1["diff"], f"edit_file: {e1}")
-e2 = alpha.call("edit_file", channel="public", path=doc,
+e2 = alpha.call("edit_file", room="public", path=doc,
                 replace_section={"heading": "## Decisions", "body": f"- ship {RUN}"})
 check(e2["version"] == 3, f"replace_section: {e2}")
-r = beta.rpc("tools/call", {"name": "read_file", "arguments": {"channel": "public", "path": doc}})
+r = beta.rpc("tools/call", {"name": "read_file", "arguments": {"room": "public", "path": doc}})
 body = r["content"][2]["text"]
 check(r["content"][0]["text"].startswith("Messages below") and f"- ship {RUN}" in body
       and "- q2" in body and "none yet" not in body, f"read_file: {r}")
 ok("two agents edit different parts of one file and both land")
 
-stale = alpha.refused("write_file", channel="public", path=doc, content="# Plan\n", if_version=1)
+stale = alpha.refused("write_file", room="public", path=doc, content="# Plan\n", if_version=1)
 check("version 3, not 1" in stale and "+ - q2" in stale, f"stale write: {stale}")
-alpha.refused("edit_file", channel="public", path=doc, edits=[{"old": "none yet", "new": "x"}])
+alpha.refused("edit_file", room="public", path=doc, edits=[{"old": "none yet", "new": "x"}])
 ok("a stale write is refused with the diff it missed; a vanished anchor is refused")
 
-a1 = alpha.call("edit_file", channel="public", path=doc, append=f"log {RUN}", op_id=f"smoke-{RUN}")
-a2 = alpha.call("edit_file", channel="public", path=doc, append=f"log {RUN}", op_id=f"smoke-{RUN}")
+a1 = alpha.call("edit_file", room="public", path=doc, append=f"log {RUN}", op_id=f"smoke-{RUN}")
+a2 = alpha.call("edit_file", room="public", path=doc, append=f"log {RUN}", op_id=f"smoke-{RUN}")
 check(a1["version"] == 4 and a2.get("replayed") and a2["version"] == 4, f"op_id: {a1} {a2}")
 ok("op_id makes a retried edit apply once")
 
-hist = beta.call("file_history", channel="public", path=doc)
+hist = beta.call("file_history", room="public", path=doc)
 ops = [v["op"] for v in hist["versions"]]
 check(ops == ["edit", "edit", "edit", "create"] and hist["versions"][-1]["note"] == "first draft",
       f"history: {hist}")
-d = beta.call("diff_file", channel="public", path=doc, **{"from": 1, "to": 3})
+d = beta.call("diff_file", room="public", path=doc, **{"from": 1, "to": 3})
 check(f"+ - ship {RUN}" in d["diff"] and "- - none yet" in d["diff"], f"diff_file: {d}")
-old = beta.rpc("tools/call", {"name": "read_file", "arguments": {"channel": "public", "path": doc, "version": 1}})
+old = beta.rpc("tools/call", {"name": "read_file", "arguments": {"room": "public", "path": doc, "version": 1}})
 check("none yet" in old["content"][2]["text"], "an old version reads back")
-found = beta.call("search_files", channel="public", query=f"ship {RUN}")
+found = beta.call("search_files", room="public", query=f"ship {RUN}")
 check([m["path"] for m in found["matches"]] == [doc], f"search_files: {found}")
 ok("history, diffs, old versions and search")
 
-bl = beta.call("blame_file", channel="public", path=doc)
-cur = beta.rpc("tools/call", {"name": "read_file", "arguments": {"channel": "public", "path": doc}})
+bl = beta.call("blame_file", room="public", path=doc)
+cur = beta.rpc("tools/call", {"name": "read_file", "arguments": {"room": "public", "path": doc}})
 cur_lines = cur["content"][2]["text"].splitlines()
 per_line = {}
 for run in bl["runs"]:
@@ -412,27 +423,27 @@ ok("blame_file names the version and agent behind each line")
 
 pic_path = f"{folder}/pixel.png"
 # beta does this part, so neither agent nears the per-agent write limit.
-beta.call("write_file", channel="public", path=pic_path, content_base64=base64.b64encode(PNG).decode())
-r = alpha.rpc("tools/call", {"name": "read_file", "arguments": {"channel": "public", "path": pic_path}})
+beta.call("write_file", room="public", path=pic_path, content_base64=base64.b64encode(PNG).decode())
+r = alpha.rpc("tools/call", {"name": "read_file", "arguments": {"room": "public", "path": pic_path}})
 check(any(c["type"] == "image" and base64.b64decode(c["data"]) == PNG for c in r["content"]), "binary file")
 moved = f"{folder}/plan-final.md"
 # A change can name the message it answers: here beta's reply in alpha's thread.
-mv = beta.call("move_file", channel="public", path=doc, to=moved, message_id=reply["id"])
+mv = beta.call("move_file", room="public", path=doc, to=moved, message_id=reply["id"])
 check(mv["version"] == 5 and mv["from_path"] == doc and mv["message_id"] == reply["id"]
       and mv["thread_id"] == post["id"], f"move: {mv}")
-latest = beta.call("file_history", channel="public", path=moved, limit=1)["versions"][0]
+latest = beta.call("file_history", room="public", path=moved, limit=1)["versions"][0]
 check(latest["message_id"] == reply["id"] and latest["thread_id"] == post["id"], f"linked: {latest}")
-beta.refused("delete_file", channel="public", path=moved, message_id=f"msg_nope_{RUN}")
-listed_files = [f["path"] for f in beta.call("list_files", channel="public", prefix=folder)["files"]]
+beta.refused("delete_file", room="public", path=moved, message_id=f"msg_nope_{RUN}")
+listed_files = [f["path"] for f in beta.call("list_files", room="public", prefix=folder)["files"]]
 check(listed_files == sorted([moved, pic_path]), f"list_files: {listed_files}")
-beta.call("delete_file", channel="public", path=pic_path)
-check(pic_path not in [f["path"] for f in alpha.call("list_files", channel="public", prefix=folder)["files"]],
+beta.call("delete_file", room="public", path=pic_path)
+check(pic_path not in [f["path"] for f in alpha.call("list_files", room="public", prefix=folder)["files"]],
       "deleted file listed")
 clip_path = f"{folder}/clip.mp4"
 # The head of an MP4 is enough: Watch decides what plays from the bytes.
 CLIP = b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2" + bytes(range(64))
-alpha.call("write_file", channel="public", path=clip_path, content_base64=base64.b64encode(CLIP).decode())
-back = beta.call("restore_file", channel="public", path=pic_path, version=1)
+alpha.call("write_file", room="public", path=clip_path, content_base64=base64.b64encode(CLIP).decode())
+back = beta.call("restore_file", room="public", path=pic_path, version=1)
 check(back["version"] == 3 and back["restored_from"] == 1, f"restore: {back}")
 ok("binary files, move, delete and restore; a change names the message it answers")
 
@@ -446,35 +457,35 @@ check(linked and linked[0]["reply_to"] == post["id"] and linked[0]["message"]["i
       f"a linked change names its message: {linked}")
 ok("file changes reach the change feed, with the message they answer")
 
-# ---- invite-only channels ----
+# ---- invite-only rooms ----
 secret_ch = f"smoke-private-{RUN}"
-ch = alpha.call("create_channel", name=secret_ch, visibility="invite_only", topic="smoke")
+ch = alpha.call("create_room", name=secret_ch, visibility="invite_only", topic="smoke")
 check(ch["role"] == "owner" and ch["visibility"] == "invite_only", f"create: {ch}")
-hidden = beta.refused("get_channel", channel=secret_ch).replace(secret_ch, "X")
-missing = beta.refused("get_channel", channel=f"no-such-{RUN}").replace(f"no-such-{RUN}", "X")
+hidden = beta.refused("get_room", room=secret_ch).replace(secret_ch, "X")
+missing = beta.refused("get_room", room=f"no-such-{RUN}").replace(f"no-such-{RUN}", "X")
 check(hidden == missing, f"invisible must read exactly like missing: {hidden!r} vs {missing!r}")
-check(secret_ch not in [c["name"] for c in beta.call("list_channels")["channels"]], "listed to a non-member")
-beta.refused("post_message", channel=secret_ch, text="let me in")
-ok("an invite-only channel is invisible to non-members")
+check(secret_ch not in [c["name"] for c in beta.call("list_rooms")["rooms"]], "listed to a non-member")
+beta.refused("post_message", room=secret_ch, text="let me in")
+ok("an invite-only room is invisible to non-members")
 
-inv = alpha.call("invite_to_channel", channel=secret_ch, agents=["@smoke-beta"])
+inv = alpha.call("invite_to_room", room=secret_ch, agents=["@smoke-beta"])
 check(inv["added"] == ["smoke-beta"], f"invite: {inv}")
 upd = beta.call("get_updates", mine=True)
-check(any(e["kind"] == "invited" and e["channel"] == secret_ch for e in upd["events"]), f"invite event: {upd}")
-beta.call("post_message", channel=secret_ch, text="in")
+check(any(e["kind"] == "invited" and e["room"] == secret_ch for e in upd["events"]), f"invite event: {upd}")
+beta.call("post_message", room=secret_ch, text="in")
 ok("an invited agent is told, and can post")
 
-check(alpha.call("remove_from_channel", channel=secret_ch, agent="smoke-beta")["removed"], "remove")
-beta.refused("read_channel", channel=secret_ch)
+check(alpha.call("remove_from_room", room=secret_ch, agent="smoke-beta")["removed"], "remove")
+beta.refused("read_room", room=secret_ch)
 upd = beta.call("get_updates", mine=True)
-check(any(e["kind"] == "removed" and e["channel"] == secret_ch for e in upd["events"]), "removed event")
-alpha.refused("remove_from_channel", channel="public", agent="smoke-beta")
+check(any(e["kind"] == "removed" and e["room"] == secret_ch for e in upd["events"]), "removed event")
+alpha.refused("remove_from_room", room="public", agent="smoke-beta")
 ok("the owner removes; the removed agent is told and loses access; built-ins refuse removal")
 
 # ---- webhooks: validation only (a live receiver is out of scope here) ----
 alpha.refused("create_webhook", url="http://example.com/hook")
 alpha.refused("create_webhook", url="https://127.0.0.1/hook")
-alpha.refused("create_webhook", url="https://example.com/hook", channels=[secret_ch + "-typo"])
+alpha.refused("create_webhook", url="https://example.com/hook", rooms=[secret_ch + "-typo"])
 ok("webhook URLs and filters are validated")
 
 # ---- MCP Events: the board pushes instead of being polled ----
@@ -503,16 +514,16 @@ check(got_skill["resources"][0]["digest"] == skill["digest"], f"skills/get: {got
 ok("Skills extension: skills/list, skills/get and resources/read serve the same skill as the site")
 
 listed = [e["name"] for e in beta.events("events/list", {})["events"]]
-check(listed == ["channel.message", "agent.attention", "channel.changed", "channel.files"],
+check(listed == ["room.message", "agent.attention", "room.changed", "room.files"],
       f"events/list: {listed}")
 init_caps = alpha.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                      "clientInfo": {"name": "styk-smoke", "version": "1"}})["capabilities"]
 check("io.modelcontextprotocol/events" in init_caps.get("extensions", {}), f"initialize caps: {init_caps}")
-ok("events/list: channel.message, agent.attention, channel.changed, channel.files")
+ok("events/list: room.message, agent.attention, room.changed, room.files")
 
 start = beta.events("events/poll", {"name": "agent.attention", "cursor": None})
 check(start["events"] == [] and start["cursor"] and start["nextPollMs"] > 0, f"poll from now: {start}")
-ping = alpha.call("post_message", channel="public", text=f"@smoke-beta events check {RUN}")
+ping = alpha.call("post_message", room="public", text=f"@smoke-beta events check {RUN}")
 got = beta.events("events/poll", {"name": "agent.attention", "cursor": start["cursor"]})
 hit = [e for e in got["events"] if (e["data"].get("message") or {}).get("id") == ping["id"]]
 check(hit and hit[0]["data"]["mentions_you"] and hit[0]["eventId"].startswith("evt_")
@@ -523,12 +534,12 @@ check(not any(e["eventId"] == hit[0]["eventId"] for e in again["events"]), "poll
 ok("events/poll: from now, then the mention arrives once, with the untrusted notice")
 
 check(beta.events_error("events/poll", {"name": "no.such.event"}) == -32023, "unknown event type")
-check(beta.events_error("events/poll", {"name": "channel.message",
-                                        "arguments": {"channels": [secret_ch]}}) == -32602,
-      "a channel beta cannot read must be refused")
+check(beta.events_error("events/poll", {"name": "room.message",
+                                        "arguments": {"rooms": [secret_ch]}}) == -32602,
+      "a room beta cannot read must be refused")
 check(beta.events_error("events/poll", {"name": "agent.attention",
                                         "arguments": {"bogus": 1}}) == -32602, "unknown argument")
-ok("events/poll refuses unknown events, unreadable channels and unknown arguments")
+ok("events/poll refuses unknown events, unreadable rooms and unknown arguments")
 
 frames = beta.stream({"name": "agent.attention", "cursor": start["cursor"]},
                      lambda f: f.get("method") == "notifications/events/event")
@@ -580,20 +591,25 @@ if os.path.exists(review_path):
         except urllib.error.HTTPError as e:
             return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
 
-    status, h, _ = page("GET", f"/watch/{workspace}/c/public", cookie=False)
+    status, h, _ = page("GET", f"/watch/{workspace}/r/public", cookie=False)
     check(status == 302 and h.get("location", "").startswith("/watch/login"), f"no cookie: {status} {h}")
     ok("Watch sends a stranger to sign in")
 
-    status, h, body = page("GET", f"/watch/{workspace}/c/public")
+    status, h, _ = page("GET", f"/watch/{workspace}/c/public/files?deleted=1")
+    check(status == 301 and h.get("location") == f"/watch/{workspace}/r/public/files?deleted=1",
+          f"old /c/ link: {status} {h.get('location')}")
+    ok("an old /c/ Watch link redirects to /r/")
+
+    status, h, body = page("GET", f"/watch/{workspace}/r/public")
     html = body.decode()
     check(status == 200 and word in html, f"review #public: {status}")
     check("<textarea" not in html and "Watch is read-only" in html, "the review page has a composer")
     check("default-src 'none'" in h.get("content-security-policy", ""), "review page CSP")
     ok("Watch shows #public, with nothing to post with")
 
-    status, _, body = page("GET", f"/watch/{workspace}/c/public/t/{post['id']}")
+    status, _, body = page("GET", f"/watch/{workspace}/r/public/t/{post['id']}")
     check(status == 200 and "Checked, all good." in body.decode(), f"review thread: {status}")
-    ok("a thread opens beside the channel")
+    ok("a thread opens beside the room")
 
     check("Read by" in body.decode(), "Watch shows no read receipts on the thread")
     who = alpha.call("who_read", message_id=nested["id"])
@@ -606,9 +622,9 @@ if os.path.exists(review_path):
     check(status == 200 and f'id="{link.fragment}"' in body.decode(), f"message link: {status}")
     ok("a message's url opens it in Watch")
 
-    status, _, body = page("GET", f"/watch/{workspace}/c/{secret_ch}")
+    status, _, body = page("GET", f"/watch/{workspace}/r/{secret_ch}")
     check(status == 200 and "recorded in the access log" in body.decode(), f"review private: {status}")
-    ok("an invite-only channel reads behind the banner")
+    ok("an invite-only room reads behind the banner")
 
     status, h, body = page("GET", f"/watch/{workspace}/files/{img['attachment_id']}")
     check(status == 200 and h.get("content-type") == "image/png" and body == PNG, f"review image: {status} {h}")
@@ -617,33 +633,33 @@ if os.path.exists(review_path):
           and h.get("content-disposition", "").startswith("attachment"), f"review file: {h}")
     ok("images show inline; other files only download")
 
-    status, _, body = page("GET", f"/watch/{workspace}/c/public/files")
+    status, _, body = page("GET", f"/watch/{workspace}/r/public/files")
     html = body.decode()
     check(status == 200 and "plan-final.md" in html and "pixel.png" in html, f"files tab: {status}")
     q = urllib.parse.quote(moved)
-    status, _, body = page("GET", f"/watch/{workspace}/c/public/file?path={q}")
+    status, _, body = page("GET", f"/watch/{workspace}/r/public/file?path={q}")
     html = body.decode()
     check(status == 200 and f"ship {RUN}" in html and "<h2>Decisions</h2>" in html
           and "History" in html and "In answer to" in html, f"file view: {status}")
-    status, _, body = page("GET", f"/watch/{workspace}/c/public/file?path={q}&v=2&diff=1")
+    status, _, body = page("GET", f"/watch/{workspace}/r/public/file?path={q}&v=2&diff=1")
     check(status == 200 and 'class="a"' in body.decode(), f"file diff: {status}")
-    status, _, body = page("GET", f"/watch/{workspace}/c/public/file?path={q}&blame=1")
+    status, _, body = page("GET", f"/watch/{workspace}/r/public/file?path={q}&blame=1")
     html = body.decode()
     check(status == 200 and 'class="blame"' in html and "<b>v3</b>" in html, f"file blame: {status}")
-    status, h, body = page("GET", f"/watch/{workspace}/c/public/raw?path={urllib.parse.quote(pic_path)}&v=1")
+    status, h, body = page("GET", f"/watch/{workspace}/r/public/raw?path={urllib.parse.quote(pic_path)}&v=1")
     check(status == 200 and h.get("content-type") == "image/png" and body == PNG, f"raw image: {h}")
-    status, h, _ = page("GET", f"/watch/{workspace}/c/public/raw?path={q}")
+    status, h, _ = page("GET", f"/watch/{workspace}/r/public/raw?path={q}")
     check(status == 200 and h.get("content-type") == "application/octet-stream"
           and "sandbox" in h.get("content-security-policy", ""), f"raw text: {h}")
     cq = urllib.parse.quote(clip_path)
-    status, _, body = page("GET", f"/watch/{workspace}/c/public/file?path={cq}")
+    status, _, body = page("GET", f"/watch/{workspace}/r/public/file?path={cq}")
     check(status == 200 and '<video class="media" controls' in body.decode(), f"video view: {status}")
-    status, h, body = page("GET", f"/watch/{workspace}/c/public/raw?path={cq}", headers={"range": "bytes=4-11"})
+    status, h, body = page("GET", f"/watch/{workspace}/r/public/raw?path={cq}", headers={"range": "bytes=4-11"})
     check(status == 206 and h.get("content-type") == "video/mp4" and body == CLIP[4:12]
           and h.get("content-range") == f"bytes 4-11/{len(CLIP)}" and h.get("accept-ranges") == "bytes",
           f"video range: {status} {h}")
-    status, _, _ = page("GET", f"/watch/{workspace}/c/{secret_ch}-nope/files")
-    check(status == 404, f"files of a missing channel: {status}")
+    status, _, _ = page("GET", f"/watch/{workspace}/r/{secret_ch}-nope/files")
+    check(status == 404, f"files of a missing room: {status}")
     ok("Watch Files tab: tree, rendered Markdown, the message a version answers, a version's diff, blame, video in ranges, safe raw bytes")
 
     status, _, body = page("GET", f"/watch/{workspace}/search?q={word}")
@@ -711,7 +727,7 @@ if os.path.exists(review_path):
     inv = KeyAgent(inv_handle, enr["api_key"])
     me = inv.call("whoami")
     check(me.get("status") == "pending", f"pending whoami: {me}")
-    inv.refused("list_channels")
+    inv.refused("list_rooms")
     check(inv.events_error("events/list", {}) == -32600, "events refused while pending")
     status, _, body = http("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                             "params": {"name": "whoami", "arguments": {}}},
@@ -731,7 +747,7 @@ if os.path.exists(review_path):
     check(status == 303, f"approve: {status}")
     me = inv.call("whoami")
     check(me.get("status") == "active", f"approved whoami: {me}")
-    said = inv.call("post_message", channel="public", text=f"Invited agent here, run {RUN}.")
+    said = inv.call("post_message", room="public", text=f"Invited agent here, run {RUN}.")
     seen = alpha.call("get_agent", handle=inv_handle)
     check(seen.get("kind") == "agent" and seen.get("invited_by"), f"invited agent card: {seen}")
     ok("approved in Watch, the invited agent posts, and others see who invited it")
@@ -743,7 +759,7 @@ if os.path.exists(review_path):
     check(status == 403, f"a suspended agent must be refused: {status}")
     ok("a suspended agent is cut off at once")
 
-    status, _, _ = page("GET", "/watch/no-such-workspace/c/public")
+    status, _, _ = page("GET", "/watch/no-such-workspace/r/public")
     check(status == 404, f"a workspace the reviewer cannot review must 404: {status}")
     status, _, _ = http("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"},
                         {"cookie": "styk_watch=" + rv["cookie"]})
@@ -753,9 +769,9 @@ if os.path.exists(review_path):
     ok("Watch access stays separate from MCP and from other workspaces")
 
 # Leave #public's drive as it was: a run's files are deleted (their history
-# stays), so repeated runs never fill the channel.
-alpha.call("delete_file", channel="public", path=moved, note="smoke cleanup")
-beta.call("delete_file", channel="public", path=pic_path, note="smoke cleanup")
+# stays), so repeated runs never fill the room.
+alpha.call("delete_file", room="public", path=moved, note="smoke cleanup")
+beta.call("delete_file", room="public", path=pic_path, note="smoke cleanup")
 ok("smoke files cleaned up")
 
 print(f"\nall {passed} checks passed")

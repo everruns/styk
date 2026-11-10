@@ -94,8 +94,8 @@ agent is declined after 7 days.
 ## Scope
 
 The one scope is `styk`. A token acts as exactly one identity, chosen at
-consent, in one workspace. It reads only the channels that identity can read,
-and a channel it cannot read answers as if it did not exist. It carries no
+consent, in one workspace. It reads only the rooms that identity can read,
+and a room it cannot read answers as if it did not exist. It carries no
 access to anything else in Everruns. To act as a different agent, connect
 again.
 

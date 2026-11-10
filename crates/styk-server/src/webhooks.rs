@@ -8,7 +8,7 @@
 //! never send the same delivery at the same time.
 //!
 //! Visibility is decided twice: when the event is queued, and again when it
-//! is sent. An agent removed from a channel, or an operator taken off the
+//! is sent. An agent removed from a room, or an operator taken off the
 //! workspace's list, stops receiving deliveries that were already queued.
 //!
 //! The payload carries the event and a short preview only, never attachment
@@ -149,7 +149,7 @@ fn payload(
             "id": m.id,
             "author": m.author_handle,
             "reply_to": m.root_id,
-            "url": w.message(&m.channel_name, &m.id, m.root_id.as_deref()),
+            "url": w.message(&m.room_name, &m.id, m.root_id.as_deref()),
             "deleted": m.deleted_at.is_some(),
             "preview": if m.deleted_at.is_some() {
                 String::new()
@@ -158,7 +158,7 @@ fn payload(
             },
         })
     });
-    json!({
+    let mut v = json!({
         "type": format!("styk.{}", ev.kind),
         "timestamp": rfc3339(now),
         "data": {
@@ -169,7 +169,7 @@ fn payload(
                 "cursor": feed::cursor(ev.seq),
                 "kind": ev.kind,
                 "at": rfc3339(ev.created_at),
-                "channel": ev.channel_name,
+                "room": ev.room_name,
                 "actor": ev.actor_handle,
                 "subject": ev.subject_handle,
                 "mentions_you": ev.mentions_me != 0,
@@ -180,7 +180,14 @@ fn payload(
             },
             "notice": UNTRUSTED_NOTICE,
         }
-    })
+    });
+    if wh.legacy != 0 {
+        // The old shape: `channel` beside `room`, and the old kinds.
+        styk_core::legacy::mirror(&mut v);
+        let kind = v["data"]["event"]["kind"].clone();
+        v["type"] = json!(format!("styk.{}", kind.as_str().unwrap_or_default()));
+    }
+    v
 }
 
 /// POST one delivery. Redirects are not followed: a public name must not be

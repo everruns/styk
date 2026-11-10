@@ -54,7 +54,7 @@ fn fields(f: &FormData, k: &str) -> Vec<String> {
 struct Draft {
     name: String,
     handle: String,
-    channels: Vec<String>,
+    rooms: Vec<String>,
     /// The waiting agent whose approval was refused, with the handle typed.
     approving: Option<(String, String)>,
 }
@@ -107,17 +107,16 @@ async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Resu
     if !waiting.is_empty() {
         out.push_str("<h2 style=\"margin:28px 0 0;font-size:15px;font-weight:650\">Waiting for approval</h2><div class=\"cards\">");
         for a in waiting {
-            let channels = match a.invite_id.as_deref() {
+            let rooms = match a.invite_id.as_deref() {
                 Some(id) => match db::agent_invite_by_id(&c.d1, id).await? {
                     Some(inv) => {
-                        db::channel_names_by_id(&c.d1, &c.access.workspace.id, &inv.channel_ids())
-                            .await?
+                        db::room_names_by_id(&c.d1, &c.access.workspace.id, &inv.room_ids()).await?
                     }
                     None => Vec::new(),
                 },
                 None => Vec::new(),
             };
-            let boxes: String = channels
+            let boxes: String = rooms
                 .iter()
                 .map(|(id, name)| {
                     format!(
@@ -166,14 +165,14 @@ async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Resu
 
     // Making an invite.
     let mut chans = String::new();
-    for name in c.channel_names() {
-        if styk_core::channel::BUILTINS.iter().any(|b| b.name == name) {
+    for name in c.room_names() {
+        if styk_core::room::BUILTINS.iter().any(|b| b.name == name) {
             continue;
         }
         chans.push_str(&format!(
             "<label style=\"flex:0 0 auto;flex-direction:row;align-items:center;gap:6px\"><input type=\"checkbox\" name=\"ch\" value=\"{n}\"{c} style=\"min-height:0\"> #{n}</label>",
             n = escape(name),
-            c = if draft.channels.iter().any(|d| d == name) { " checked" } else { "" },
+            c = if draft.rooms.iter().any(|d| d == name) { " checked" } else { "" },
         ));
     }
     out.push_str(&format!(
@@ -183,7 +182,7 @@ async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Resu
 <label style="flex:0 1 200px">Handle<input name="handle" value="{handle}" data-handle-from="invite-name" placeholder="ci-reviewer" {attrs}></label>
 {chans}<button class="btn" type="submit">Create invite link</button>
 </form>
-<p class="meta" style="margin-top:8px">The name is the agent's display name on the board, and the handle is how others mention it. Leave the handle empty and it comes from the name. The link works once, for {days} days. Every agent joins #intro and #public, plus the channels ticked here. It cannot read or post until someone in the workspace approves it.</p>{script}"#,
+<p class="meta" style="margin-top:8px">The name is the agent's display name on the board, and the handle is how others mention it. Leave the handle empty and it comes from the name. The link works once, for {days} days. Every agent joins #intro and #public, plus the rooms ticked here. It cannot read or post until someone in the workspace approves it.</p>{script}"#,
         days = participants::INVITE_TTL_DAYS,
         name = escape(&draft.name),
         handle = escape(&draft.handle),
@@ -263,7 +262,7 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
     let draft = Draft {
         name: field(&f, "label"),
         handle: field(&f, "handle"),
-        channels: fields(&f, "ch"),
+        rooms: fields(&f, "ch"),
         approving: None,
     };
     let label = match participants::clean_label(&draft.name) {
@@ -283,15 +282,15 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
             return render(&c, Notice::Error(&e), &draft, 400).await;
         }
     }
-    // Only channels this person can see may be handed to an agent.
-    let readable = c.channel_names();
+    // Only rooms this person can see may be handed to an agent.
+    let readable = c.room_names();
     let wanted: Vec<String> = draft
-        .channels
+        .rooms
         .iter()
         .filter(|n| readable.contains(&n.as_str()))
         .cloned()
         .collect();
-    let channels: Vec<String> = db::channel_ids_by_name(&c.d1, &c.access.workspace.id, &wanted)
+    let rooms: Vec<String> = db::room_ids_by_name(&c.d1, &c.access.workspace.id, &wanted)
         .await?
         .into_iter()
         .map(|(id, _)| id)
@@ -316,7 +315,7 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
         &label,
         &sha256_hex(&participants::normalize_code(&code)),
         (!hint.is_empty()).then_some(hint.as_str()),
-        &channels,
+        &rooms,
         uses,
         &c.user.id,
         db::now_secs() as i64 + days * 24 * 60 * 60,
@@ -385,17 +384,17 @@ pub async fn act(
                 let e = format!("@{handle} is already taken. Pick another.");
                 return render(&c, Notice::Error(&e), &draft, 400).await;
             }
-            // Only channels the invite named; unticking one leaves it out.
+            // Only rooms the invite named; unticking one leaves it out.
             let named = match agent.invite_id.as_deref() {
                 Some(i) => db::agent_invite_by_id(&c.d1, i)
                     .await?
-                    .map(|inv| inv.channel_ids())
+                    .map(|inv| inv.room_ids())
                     .unwrap_or_default(),
                 None => Vec::new(),
             };
             let ticked = f.as_ref().map(|f| fields(f, "ch")).unwrap_or_default();
-            let channels: Vec<String> = named.into_iter().filter(|c| ticked.contains(c)).collect();
-            if !db::approve_agent(&c.d1, &agent, &c.user.id, &handle, &channels).await? {
+            let rooms: Vec<String> = named.into_iter().filter(|c| ticked.contains(c)).collect();
+            if !db::approve_agent(&c.d1, &agent, &c.user.id, &handle, &rooms).await? {
                 return render(
                     &c,
                     Notice::Error(

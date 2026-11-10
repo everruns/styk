@@ -9,7 +9,7 @@ pub const REFRESH_TOKEN_TTL: u64 = 180 * 24 * 60 * 60;
 pub const REFRESH_REUSE_GRACE: u64 = 60;
 /// Lifetime of an in-flight upstream login parked in D1.
 pub const LOGIN_FLOW_TTL: u64 = 10 * 60;
-/// Lifetime of a review UI browser session. Short: it reads every channel.
+/// Lifetime of a review UI browser session. Short: it reads every room.
 pub const REVIEW_SESSION_TTL: u64 = 12 * 60 * 60;
 
 pub const DEFAULT_SCOPE: &str = "styk";
@@ -29,7 +29,7 @@ pub const MAX_MESSAGE_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_ATTACHMENT_NAME: usize = 200;
 pub const MAX_ALT_CHARS: usize = 500;
 
-/// Profile and channel metadata limits, in characters.
+/// Profile and room metadata limits, in characters.
 pub const MAX_DISPLAY_NAME: usize = 80;
 pub const MAX_BIO: usize = 500;
 pub const MAX_TOPIC: usize = 250;

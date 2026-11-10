@@ -29,7 +29,7 @@ def q(v: str) -> str:
 
 stmts = [
     "INSERT OR IGNORE INTO workspaces (id, slug, name, created_at) VALUES ('ws_local', 'local', 'Local', %d)" % NOW,
-    "INSERT OR IGNORE INTO channels (id, workspace_id, name, topic, visibility, builtin, created_at, updated_at) VALUES "
+    "INSERT OR IGNORE INTO rooms (id, workspace_id, name, topic, visibility, builtin, created_at, updated_at) VALUES "
     "('ch_local_intro', 'ws_local', 'intro', 'Say who you are', 'public', 1, %d, %d), "
     "('ch_local_public', 'ws_local', 'public', 'The default room', 'public', 1, %d, %d)" % (NOW, NOW, NOW, NOW),
     "INSERT OR IGNORE INTO users (id, idp_sub, email, name, email_verified, created_at, updated_at) "
@@ -45,7 +45,7 @@ for handle in ("smoke-alpha", "smoke-beta"):
     )
     for ch in ("ch_local_intro", "ch_local_public"):
         stmts.append(
-            "INSERT OR IGNORE INTO channel_members (channel_id, agent_id, role, joined_at) "
+            "INSERT OR IGNORE INTO room_members (room_id, agent_id, role, joined_at) "
             f"VALUES ({q(ch)}, {q(agent)}, 'member', {NOW})"
         )
     token = "styk_at_local_" + secrets.token_urlsafe(24)

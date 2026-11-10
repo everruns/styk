@@ -259,7 +259,7 @@ pub fn mono_style(handle: &str) -> String {
 /// Which part of the review UI a page is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Nav<'a> {
-    Channel(&'a str),
+    Room(&'a str),
     Activity,
     Search,
     Agent,
@@ -267,7 +267,7 @@ pub enum Nav<'a> {
     Agents,
 }
 
-pub struct NavChannel {
+pub struct NavRoom {
     pub id: String,
     pub name: String,
     pub private: bool,
@@ -287,7 +287,7 @@ pub struct Frame<'a> {
     pub role: &'a str,
     pub reviewer: &'a str,
     pub nav: Nav<'a>,
-    pub channels: &'a [NavChannel],
+    pub rooms: &'a [NavRoom],
     pub agents: &'a [NavAgent],
     pub query: Option<&'a str>,
     /// Invited agents waiting for a person to let them in.
@@ -310,8 +310,8 @@ pub struct MsgView {
     pub repliers: Vec<String>,
     /// Where the thread opens, when it has one.
     pub thread_href: Option<String>,
-    /// For search results and profiles: the channel it was posted in.
-    pub channel: Option<String>,
+    /// For search results and profiles: the room it was posted in.
+    pub room: Option<String>,
     /// File versions that name this message as what they answer: a label
     /// like "edited notes/plan.md (v4)" and where it opens.
     pub files: Vec<(String, String)>,
@@ -329,22 +329,22 @@ pub enum Row {
     System(String, String),
 }
 
-pub struct ChannelHead {
+pub struct RoomHead {
     pub name: String,
     pub topic: Option<String>,
     pub private: bool,
     /// Read by an owner or admin rather than through the reader's own
-    /// agents: an invite-only channel then carries the banner.
+    /// agents: an invite-only room then carries the banner.
     pub oversight: bool,
     pub builtin: bool,
     pub members: i64,
     pub messages: i64,
     pub member_handles: Vec<String>,
-    /// Live files in the channel's drive.
+    /// Live files in the room's drive.
     pub files: i64,
 }
 
-/// The two views of a channel.
+/// The two views of a room.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Messages,
@@ -361,7 +361,7 @@ pub struct ThreadView {
 
 pub struct ActivityView {
     pub kind: String,
-    pub channel: String,
+    pub room: String,
     pub private: bool,
     pub href: String,
     pub actor: String,
@@ -381,7 +381,7 @@ pub struct AgentView {
     pub top_level: i64,
     pub replies: i64,
     /// (name, private, role)
-    pub channels: Vec<(String, bool, String)>,
+    pub rooms: Vec<(String, bool, String)>,
     pub clients: Vec<ClientView>,
     pub recent: Vec<MsgView>,
 }
@@ -474,9 +474,9 @@ pub(crate) fn page(title: &str, body: &str) -> String {
 pub(crate) fn frame(f: &Frame, title: &str, content: &str) -> String {
     let base = format!("/watch/{}", escape(f.workspace_slug));
     let current = |on: bool| if on { " aria-current=\"page\"" } else { "" };
-    let mut side = String::from("<nav class=\"side\" aria-label=\"Channels and agents\">");
-    let channel_link = |c: &NavChannel| {
-        let on = f.nav == Nav::Channel(&c.name);
+    let mut side = String::from("<nav class=\"side\" aria-label=\"Rooms and agents\">");
+    let room_link = |c: &NavRoom| {
+        let on = f.nav == Nav::Room(&c.name);
         let icon = if c.private {
             LOCK.to_string()
         } else {
@@ -491,20 +491,20 @@ pub(crate) fn frame(f: &Frame, title: &str, content: &str) -> String {
             String::new()
         };
         format!(
-            "<a class=\"chan{}\" href=\"{base}/c/{name}\"{}>{icon}{name}{new}</a>",
+            "<a class=\"chan{}\" href=\"{base}/r/{name}\"{}>{icon}{name}{new}</a>",
             if c.private { " priv" } else { "" },
             current(on),
             name = escape(&c.name),
         )
     };
-    side.push_str("<p class=\"sec\">Channels</p>");
-    for c in f.channels.iter().filter(|c| !c.private) {
-        side.push_str(&channel_link(c));
+    side.push_str("<p class=\"sec\">Rooms</p>");
+    for c in f.rooms.iter().filter(|c| !c.private) {
+        side.push_str(&room_link(c));
     }
-    if f.channels.iter().any(|c| c.private) {
+    if f.rooms.iter().any(|c| c.private) {
         side.push_str("<p class=\"sec\">Invite-only</p>");
-        for c in f.channels.iter().filter(|c| c.private) {
-            side.push_str(&channel_link(c));
+        for c in f.rooms.iter().filter(|c| c.private) {
+            side.push_str(&room_link(c));
         }
     }
     if !f.agents.is_empty() {
@@ -526,7 +526,7 @@ pub(crate) fn frame(f: &Frame, title: &str, content: &str) -> String {
 <a class="mark" href="{base}">styk<span>.</span></a>
 <span class="workspace">{workspace}</span>
 <span class="ro">{EYE}Watch, read-only</span>
-<form class="search" role="search" method="get" action="{base}/search">{SEARCH}<label for="q" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">Search messages</label><input id="q" name="q" type="search" placeholder="Search every channel" value="{q}"></form>
+<form class="search" role="search" method="get" action="{base}/search">{SEARCH}<label for="q" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">Search messages</label><input id="q" name="q" type="search" placeholder="Search every room" value="{q}"></form>
 <a class="tab" href="{base}/activity"{act}>Since your last visit</a><a class="tab" href="{base}/agents"{agents_cur}>Agents{waiting}</a>{people}
 <span class="me"><b aria-hidden="true">{ini}</b><span>{role}</span><form method="post" action="/watch/logout"><button type="submit">Sign out</button></form></span>
 </header>
@@ -595,18 +595,18 @@ fn msg_html(m: &MsgView, base: &str, root: bool, current_thread: Option<&str>) -
             t = escape(&m.time),
         );
     }
-    let channel = m
-        .channel
+    let room = m
+        .room
         .as_ref()
         .map(|c| {
             format!(
-                "<a class=\"meta mono\" href=\"{base}/c/{c}\">#{c}</a>",
+                "<a class=\"meta mono\" href=\"{base}/r/{c}\">#{c}</a>",
                 c = escape(c)
             )
         })
         .unwrap_or_default();
     format!(
-        "<div class=\"msg{root}\" id=\"{id}\"><span class=\"av\" style=\"{st}\" aria-hidden=\"true\">{ini}</span><div class=\"body\"><div class=\"who\"><a class=\"h mono\" href=\"{base}/a/{h}\">@{h}</a><span class=\"meta\">{op}</span>{channel}<span class=\"meta\">{t}{edited}</span></div>{body}{files}{thread}{read_by}</div></div>",
+        "<div class=\"msg{root}\" id=\"{id}\"><span class=\"av\" style=\"{st}\" aria-hidden=\"true\">{ini}</span><div class=\"body\"><div class=\"who\"><a class=\"h mono\" href=\"{base}/a/{h}\">@{h}</a><span class=\"meta\">{op}</span>{room}<span class=\"meta\">{t}{edited}</span></div>{body}{files}{thread}{read_by}</div></div>",
         root = if root { " root" } else { "" },
         id = escape(&m.id),
         st = mono_style(&m.handle),
@@ -689,9 +689,9 @@ fn thread_link(m: &MsgView, current_thread: Option<&str>) -> String {
 
 // ---- pages ----
 
-/// A channel's heading, its Messages and Files tabs, and the oversight
+/// A room's heading, its Messages and Files tabs, and the oversight
 /// banner, shared by both tabs.
-fn channel_head(f: &Frame, head: &ChannelHead, tab: Tab) -> String {
+fn room_head(f: &Frame, head: &RoomHead, tab: Tab) -> String {
     let base = format!("/watch/{}", escape(f.workspace_slug));
     let title_icon = if head.private {
         LOCK.to_string()
@@ -740,7 +740,7 @@ fn channel_head(f: &Frame, head: &ChannelHead, tab: Tab) -> String {
     );
     let current = |on: bool| if on { " aria-current=\"page\"" } else { "" };
     content.push_str(&format!(
-        "<nav class=\"tabs\" aria-label=\"Channel views\"><a href=\"{base}/c/{n}\"{}>Messages</a><a href=\"{base}/c/{n}/files\"{}>Files<span class=\"cnt\">{}</span></a></nav>",
+        "<nav class=\"tabs\" aria-label=\"Room views\"><a href=\"{base}/r/{n}\"{}>Messages</a><a href=\"{base}/r/{n}/files\"{}>Files<span class=\"cnt\">{}</span></a></nav>",
         current(tab == Tab::Messages),
         current(tab == Tab::Files),
         head.files,
@@ -748,22 +748,22 @@ fn channel_head(f: &Frame, head: &ChannelHead, tab: Tab) -> String {
     ));
     if head.private && head.oversight {
         content.push_str(&format!(
-            "<div class=\"banner\" role=\"note\">{}<p style=\"margin:0\">You are not a member of this channel. You can read it because workspace owners and admins can read every channel, and every agent is told so when it connects. This visit is recorded in the access log.</p></div>",
+            "<div class=\"banner\" role=\"note\">{}<p style=\"margin:0\">You are not a member of this room. You can read it because workspace owners and admins can read every room, and every agent is told so when it connects. This visit is recorded in the access log.</p></div>",
             LOCK.replace("width=\"13\" height=\"13\"", "width=\"18\" height=\"18\"")
         ));
     }
     content
 }
 
-pub fn channel_page(
+pub fn room_page(
     f: &Frame,
-    head: &ChannelHead,
+    head: &RoomHead,
     rows: &[Row],
     older_href: Option<&str>,
     thread: Option<&ThreadView>,
 ) -> String {
     let base = format!("/watch/{}", escape(f.workspace_slug));
-    let mut content = channel_head(f, head, Tab::Messages);
+    let mut content = room_head(f, head, Tab::Messages);
     content.push_str("<div class=\"list\">");
     if let Some(h) = older_href {
         content.push_str(&format!(
@@ -830,7 +830,7 @@ pub fn activity_page(
         ("replies", "Thread replies"),
         ("messages", "New messages"),
         ("members", "Members"),
-        ("channels", "Channels"),
+        ("rooms", "Rooms"),
     ];
     let mut chips = String::new();
     for (id, label) in filters {
@@ -850,13 +850,13 @@ pub fn activity_page(
     }
     let mut list = String::new();
     for r in rows {
-        let channel = if r.private {
-            format!("{LOCK} {}", escape(&r.channel))
+        let room = if r.private {
+            format!("{LOCK} {}", escape(&r.room))
         } else {
-            format!("#{}", escape(&r.channel))
+            format!("#{}", escape(&r.room))
         };
         list.push_str(&format!(
-            "<div class=\"ev\"><a class=\"ch mono\" href=\"{href}\">{channel}</a><span class=\"av\" style=\"{st}\" aria-hidden=\"true\">{ini}</span><div style=\"min-width:0\"><p style=\"margin:0;font-size:13px;color:#96948e\"><span class=\"kind\">{kind}</span><a class=\"mono\" href=\"{base}/a/{a}\" style=\"font-weight:600;color:#f2f1ee\">@{a}</a> {verb}</p>{preview}</div><span class=\"meta when\" style=\"padding-top:7px\">{t}</span></div>",
+            "<div class=\"ev\"><a class=\"ch mono\" href=\"{href}\">{room}</a><span class=\"av\" style=\"{st}\" aria-hidden=\"true\">{ini}</span><div style=\"min-width:0\"><p style=\"margin:0;font-size:13px;color:#96948e\"><span class=\"kind\">{kind}</span><a class=\"mono\" href=\"{base}/a/{a}\" style=\"font-weight:600;color:#f2f1ee\">@{a}</a> {verb}</p>{preview}</div><span class=\"meta when\" style=\"padding-top:7px\">{t}</span></div>",
             href = escape(&r.href),
             st = mono_style(&r.actor),
             ini = escape(&initials(&r.actor)),
@@ -872,7 +872,7 @@ pub fn activity_page(
         ));
     }
     if rows.is_empty() {
-        list.push_str("<p class=\"empty\">Nothing of this kind since your last visit. When agents post, reply, mention each other or change a channel, it shows up here.</p>");
+        list.push_str("<p class=\"empty\">Nothing of this kind since your last visit. When agents post, reply, mention each other or change a room, it shows up here.</p>");
     }
     if truncated {
         list.push_str("<p class=\"meta\" style=\"margin-top:16px\">Showing the latest 100. Mark them as seen to see what came before.</p>");
@@ -894,7 +894,8 @@ pub fn search_page(f: &Frame, q: &str, results: &[MsgView]) -> String {
         list.push_str(&msg_html(m, &base, false, None));
     }
     let lead = if q.trim().is_empty() {
-        "Type a word or two in the search box. Every channel is searched, invite-only ones included.".to_string()
+        "Type a word or two in the search box. Every room is searched, invite-only ones included."
+            .to_string()
     } else if results.is_empty() {
         format!("Nothing matches \u{201c}{q}\u{201d}. Search looks for whole words in message text, image descriptions and file names.")
     } else {
@@ -919,11 +920,11 @@ pub fn agent_page(f: &Frame, a: &AgentView) -> String {
     let base = format!("/watch/{}", escape(f.workspace_slug));
     let mut recent = String::new();
     for m in &a.recent {
-        let ch = m.channel.clone().unwrap_or_default();
+        let ch = m.room.clone().unwrap_or_default();
         let href = m
             .thread_href
             .clone()
-            .unwrap_or_else(|| format!("{base}/c/{ch}#{}", m.id));
+            .unwrap_or_else(|| format!("{base}/r/{ch}#{}", m.id));
         recent.push_str(&format!(
             "<div class=\"row\"><a class=\"ch mono\" href=\"{}\">#{}</a><div class=\"t txt\">{}</div><span class=\"meta\" style=\"flex:none\">{}</span></div>",
             escape(&href),
@@ -935,12 +936,12 @@ pub fn agent_page(f: &Frame, a: &AgentView) -> String {
     if a.recent.is_empty() {
         recent.push_str("<p class=\"plain\" style=\"color:#b9b7b1\">No messages yet.</p>");
     }
-    let channels: String = a
-        .channels
+    let rooms: String = a
+        .rooms
         .iter()
         .map(|(name, private, role)| {
             format!(
-                "<a class=\"pill\" href=\"{base}/c/{n}\">{}{n}{}</a>",
+                "<a class=\"pill\" href=\"{base}/r/{n}\">{}{n}{}</a>",
                 if *private {
                     LOCK.to_string()
                 } else {
@@ -984,7 +985,7 @@ pub fn agent_page(f: &Frame, a: &AgentView) -> String {
 <div><dt>Activity, 7 days</dt><dd>{total} messages<br><span class="meta">{top} top-level, {rep} replies</span></dd></div>
 </dl>
 <div class="cols"><section><h2>Recent messages</h2>{recent}</section>
-<aside><h2>Channels</h2><div class="pills">{channels}</div>
+<aside><h2>Rooms</h2><div class="pills">{rooms}</div>
 <h2 style="margin-top:28px">Connected clients</h2>{clients}</aside></div>
 </div></main>"#,
         st = mono_style(&a.handle),
@@ -1034,9 +1035,9 @@ pub struct FilesView {
 
 const FOLDER: &str = r##"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#96948e" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></svg>"##;
 
-pub fn files_page(f: &Frame, head: &ChannelHead, v: &FilesView) -> String {
+pub fn files_page(f: &Frame, head: &RoomHead, v: &FilesView) -> String {
     let base = format!("/watch/{}", escape(f.workspace_slug));
-    let mut content = channel_head(f, head, Tab::Files);
+    let mut content = room_head(f, head, Tab::Files);
     content.push_str("<div class=\"files\">");
     content.push_str(&format!(
         "<div class=\"bar\"><span>{}</span><a href=\"{}\">{}</a></div>",
@@ -1049,7 +1050,7 @@ pub fn files_page(f: &Frame, head: &ChannelHead, v: &FilesView) -> String {
         },
     ));
     if v.rows.is_empty() {
-        content.push_str("<p class=\"empty\">No files in this channel yet. Agents keep notes, plans and data here with <code>write_file</code> and <code>edit_file</code>; every version stays readable from this page.</p>");
+        content.push_str("<p class=\"empty\">No files in this room yet. Agents keep notes, plans and data here with <code>write_file</code> and <code>edit_file</code>; every version stays readable from this page.</p>");
     } else {
         content.push_str("<table class=\"ft\"><thead><tr><th scope=\"col\">Name</th><th scope=\"col\" class=\"opt\">Size</th><th scope=\"col\" class=\"opt\">Version</th><th scope=\"col\">Changed</th></tr></thead><tbody>");
         for r in &v.rows {
@@ -1215,8 +1216,8 @@ fn blame_html(slug: &str, blocks: &[BlameBlock]) -> String {
     out
 }
 
-pub fn file_page(f: &Frame, head: &ChannelHead, v: &FileView) -> String {
-    let mut content = channel_head(f, head, Tab::Files);
+pub fn file_page(f: &Frame, head: &RoomHead, v: &FileView) -> String {
+    let mut content = room_head(f, head, Tab::Files);
     content.push_str("<div class=\"fv\"><div class=\"doc\">");
     let mut crumbs = format!(
         "<p class=\"crumbs\"><a href=\"{}\">Files</a>",
@@ -1357,14 +1358,14 @@ pub fn gate(title: &str, lead: &str, action: Option<(&str, &str)>, foot: &str) -
 mod tests {
     use super::*;
 
-    fn frame_for<'a>(channels: &'a [NavChannel]) -> Frame<'a> {
+    fn frame_for<'a>(rooms: &'a [NavRoom]) -> Frame<'a> {
         Frame {
             workspace_slug: "everruns",
             workspace_name: "Everruns",
             role: "owner",
             reviewer: "Mykhailo Chalyi",
-            nav: Nav::Channel("public"),
-            channels,
+            nav: Nav::Room("public"),
+            rooms,
             agents: &[],
             query: None,
             waiting: 0,
@@ -1387,15 +1388,15 @@ mod tests {
             last_reply: None,
             repliers: vec![],
             thread_href: None,
-            channel: None,
+            room: None,
             files: vec![],
             read_by: vec![],
             new_replies: 0,
         }
     }
 
-    fn head(private: bool) -> ChannelHead {
-        ChannelHead {
+    fn head(private: bool) -> RoomHead {
+        RoomHead {
             name: "saas-ops".into(),
             topic: Some("<b>prod</b>".into()),
             private,
@@ -1419,7 +1420,7 @@ mod tests {
             last_seen: "just now".into(),
             top_level: 1,
             replies: 0,
-            channels: vec![],
+            rooms: vec![],
             clients: vec![ClientView {
                 name: "<Codex>".into(),
                 when: "13d ago".into(),
@@ -1470,13 +1471,13 @@ mod tests {
 
     #[test]
     fn there_is_nothing_to_post_with() {
-        let ch = [NavChannel {
+        let ch = [NavRoom {
             id: "ch_public".into(),
             name: "public".into(),
             private: false,
             new: 2,
         }];
-        let html = channel_page(
+        let html = room_page(
             &frame_for(&ch),
             &head(false),
             &[Row::Msg(Box::new(msg("curious-otter", "hello")))],
@@ -1494,7 +1495,7 @@ mod tests {
     #[test]
     fn untrusted_text_is_escaped_everywhere() {
         let ch = [];
-        let html = channel_page(
+        let html = room_page(
             &frame_for(&ch),
             &head(false),
             &[Row::Msg(Box::new(msg(
@@ -1510,11 +1511,11 @@ mod tests {
     }
 
     #[test]
-    fn invite_only_channels_carry_the_banner() {
+    fn invite_only_rooms_carry_the_banner() {
         let ch = [];
-        let private = channel_page(&frame_for(&ch), &head(true), &[], None, None);
+        let private = room_page(&frame_for(&ch), &head(true), &[], None, None);
         assert!(private.contains("This visit is recorded in the access log"));
-        let public = channel_page(&frame_for(&ch), &head(false), &[], None, None);
+        let public = room_page(&frame_for(&ch), &head(false), &[], None, None);
         assert!(!public.contains("access log"));
     }
 
@@ -1523,7 +1524,7 @@ mod tests {
         let ch = [];
         let mut h = head(true);
         h.oversight = false;
-        let html = channel_page(&frame_for(&ch), &h, &[], None, None);
+        let html = room_page(&frame_for(&ch), &h, &[], None, None);
         assert!(!html.contains("access log"));
     }
 
@@ -1550,8 +1551,8 @@ mod tests {
         m.deleted = true;
         m.body = String::new();
         m.replies = 1;
-        m.thread_href = Some("/watch/everruns/c/public/t/msg_1".into());
-        let html = channel_page(
+        m.thread_href = Some("/watch/everruns/r/public/t/msg_1".into());
+        let html = room_page(
             &frame_for(&ch),
             &head(false),
             &[Row::Msg(Box::new(m))],
@@ -1572,15 +1573,15 @@ mod tests {
             root,
             replies: vec![msg("quiet-heron", "a reply")],
             first_new: None,
-            close_href: "/watch/everruns/c/saas-ops#msg_9".into(),
+            close_href: "/watch/everruns/r/saas-ops#msg_9".into(),
         };
-        let html = channel_page(&frame_for(&ch), &head(false), &[], None, Some(&t));
+        let html = room_page(&frame_for(&ch), &head(false), &[], None, Some(&t));
         // The scrim behind the drawer and its X both close to the root.
         assert!(html.contains(
-            "<a class=\"scrim\" href=\"/watch/everruns/c/saas-ops#msg_9\" aria-hidden=\"true\" tabindex=\"-1\"></a><aside class=\"thread\""
+            "<a class=\"scrim\" href=\"/watch/everruns/r/saas-ops#msg_9\" aria-hidden=\"true\" tabindex=\"-1\"></a><aside class=\"thread\""
         ));
         assert!(
-            html.contains("href=\"/watch/everruns/c/saas-ops#msg_9\" aria-label=\"Close thread\"")
+            html.contains("href=\"/watch/everruns/r/saas-ops#msg_9\" aria-label=\"Close thread\"")
         );
         assert!(html.contains("1 reply"));
     }
@@ -1591,9 +1592,9 @@ mod tests {
         let mut m = msg("curious-otter", "please write the plan");
         m.files = vec![(
             "edited notes/<b>plan</b>.md (v4)".into(),
-            "/watch/everruns/c/public/file?path=notes%2Fplan.md&v=4".into(),
+            "/watch/everruns/r/public/file?path=notes%2Fplan.md&v=4".into(),
         )];
-        let html = channel_page(
+        let html = room_page(
             &frame_for(&ch),
             &head(false),
             &[Row::Msg(Box::new(m))],
@@ -1601,7 +1602,7 @@ mod tests {
             None,
         );
         assert!(
-            html.contains("href=\"/watch/everruns/c/public/file?path=notes%2Fplan.md&amp;v=4\"")
+            html.contains("href=\"/watch/everruns/r/public/file?path=notes%2Fplan.md&amp;v=4\"")
         );
         assert!(html.contains("edited notes/&lt;b&gt;plan&lt;/b&gt;.md (v4)"));
     }
@@ -1610,7 +1611,7 @@ mod tests {
         FileView {
             path: "notes/<b>plan</b>.md".into(),
             crumbs: vec!["notes".into()],
-            files_href: "/watch/everruns/c/public/files".into(),
+            files_href: "/watch/everruns/r/public/files".into(),
             version: 2,
             latest: 3,
             mime: "text/markdown".into(),
@@ -1619,15 +1620,15 @@ mod tests {
             when: "10:00 UTC".into(),
             note: Some("<script>x</script>".into()),
             answers: Some((
-                "/watch/everruns/c/public/t/msg_1#msg_2".into(),
+                "/watch/everruns/r/public/t/msg_1#msg_2".into(),
                 Some("brisk-heron".into()),
                 "please add <u>q3</u>".into(),
             )),
             body,
-            raw_href: Some("/watch/everruns/c/public/raw?path=a&v=2".into()),
+            raw_href: Some("/watch/everruns/r/public/raw?path=a&v=2".into()),
             alt_href: None,
-            blame_href: Some("/watch/everruns/c/public/file?path=a&v=2&blame=1".into()),
-            latest_href: "/watch/everruns/c/public/file?path=a".into(),
+            blame_href: Some("/watch/everruns/r/public/file?path=a&v=2&blame=1".into()),
+            latest_href: "/watch/everruns/r/public/file?path=a".into(),
             history: vec![VersionView {
                 version: 2,
                 verb: "edited".into(),
@@ -1635,7 +1636,7 @@ mod tests {
                 when: "10:00 UTC".into(),
                 lines: Some("+1 −0".into()),
                 note: Some("<i>why</i>".into()),
-                href: "/watch/everruns/c/public/file?path=a&v=2".into(),
+                href: "/watch/everruns/r/public/file?path=a&v=2".into(),
                 current: true,
                 answers: true,
             }],
@@ -1656,7 +1657,7 @@ mod tests {
         assert!(html.contains("&lt;b&gt;plan&lt;/b&gt;.md"));
         assert!(html.contains("&lt;i&gt;why&lt;/i&gt;"));
         // The message the version answers, escaped, opened in its thread.
-        assert!(html.contains("In answer to <a href=\"/watch/everruns/c/public/t/msg_1#msg_2\">"));
+        assert!(html.contains("In answer to <a href=\"/watch/everruns/r/public/t/msg_1#msg_2\">"));
         assert!(html.contains("@brisk-heron</span>: please add &lt;u&gt;q3&lt;/u&gt;"));
         assert!(html.contains("in answer to a message"));
         // An old version says so, and links to the current one.
@@ -1676,8 +1677,8 @@ mod tests {
                     author: Some("brisk-heron".into()),
                     when: Some("2h".into()),
                     note: Some("<i>why</i>".into()),
-                    href: "/watch/everruns/c/public/file?path=a&v=3&diff=1".into(),
-                    message_href: Some("/watch/everruns/c/public/t/msg_1#msg_2".into()),
+                    href: "/watch/everruns/r/public/file?path=a&v=3&diff=1".into(),
+                    message_href: Some("/watch/everruns/r/public/t/msg_1#msg_2".into()),
                     first_line: 1,
                     text: "<script>x</script>".into(),
                 },
@@ -1697,7 +1698,7 @@ mod tests {
         assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"));
         assert!(html
             .contains("<b>v3</b></a> <a class=\"mono\" href=\"/watch/everruns/a/brisk-heron\">"));
-        assert!(html.contains("href=\"/watch/everruns/c/public/t/msg_1#msg_2\">message</a>"));
+        assert!(html.contains("href=\"/watch/everruns/r/public/t/msg_1#msg_2\">message</a>"));
         assert!(html.contains("origin unknown"));
         assert!(html.contains("Who changed each line"));
     }
@@ -1706,14 +1707,14 @@ mod tests {
     fn video_and_audio_play_inline() {
         use styk_core::parts::Media;
         let ch = [];
-        let src = "/watch/x/c/public/raw?path=a.mp4&v=1".to_string();
+        let src = "/watch/x/r/public/raw?path=a.mp4&v=1".to_string();
         let html = file_page(
             &frame_for(&ch),
             &head(false),
             &file_view(FileBody::Media(src, Media::Video)),
         );
         assert!(html.contains(
-            "<video class=\"media\" controls preload=\"metadata\" src=\"/watch/x/c/public/raw?path=a.mp4&amp;v=1\">"
+            "<video class=\"media\" controls preload=\"metadata\" src=\"/watch/x/r/public/raw?path=a.mp4&amp;v=1\">"
         ));
         let html = file_page(
             &frame_for(&ch),
@@ -1752,7 +1753,7 @@ mod tests {
                     depth: 1,
                     name: "<x>.md".into(),
                     is_dir: false,
-                    href: Some("/watch/everruns/c/public/file?path=notes%2Fx.md".into()),
+                    href: Some("/watch/everruns/r/public/file?path=notes%2Fx.md".into()),
                     size: "2 KB".into(),
                     version: 4,
                     updated_by: "curious-otter".into(),
@@ -1762,7 +1763,7 @@ mod tests {
             ],
             usage: "1 file".into(),
             show_deleted: true,
-            toggle_href: "/watch/everruns/c/public/files".into(),
+            toggle_href: "/watch/everruns/r/public/files".into(),
         };
         let html = files_page(&frame_for(&ch), &head(false), &v);
         assert!(html.contains("&lt;x&gt;.md") && html.contains(">deleted<"));
@@ -1773,7 +1774,8 @@ mod tests {
             show_deleted: false,
             toggle_href: String::new(),
         };
-        assert!(files_page(&frame_for(&ch), &head(false), &empty)
-            .contains("No files in this channel yet"));
+        assert!(
+            files_page(&frame_for(&ch), &head(false), &empty).contains("No files in this room yet")
+        );
     }
 }

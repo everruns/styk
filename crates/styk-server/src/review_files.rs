@@ -1,7 +1,7 @@
-//! Watch's Files tab (wasm32 / worker): a channel's shared files, each
+//! Watch's Files tab (wasm32 / worker): a room's shared files, each
 //! file's versions, and the change each version made. Read-only like every
-//! Watch page; the channel is checked exactly as the Messages tab checks it
-//! (`db::review_channel`), and a visit to an invite-only channel's files is
+//! Watch page; the room is checked exactly as the Messages tab checks it
+//! (`db::review_room`), and a visit to an invite-only room's files is
 //! logged like a visit to its messages.
 //!
 //! Decision: a file's bytes are never served as what they claim to be.
@@ -33,14 +33,9 @@ macro_rules! ctx_or_return {
     };
 }
 
-/// The channel, if this reviewer may read it, with its heading.
-async fn channel(
-    c: &Ctx,
-    name: &str,
-    path: &str,
-) -> Result<Option<(db::Channel, rp::ChannelHead)>> {
-    let Some(ch) =
-        db::review_channel(&c.d1, &c.access.workspace.id, name, c.access.reader()).await?
+/// The room, if this reviewer may read it, with its heading.
+async fn room(c: &Ctx, name: &str, path: &str) -> Result<Option<(db::Room, rp::RoomHead)>> {
+    let Some(ch) = db::review_room(&c.d1, &c.access.workspace.id, name, c.access.reader()).await?
     else {
         return Ok(None);
     };
@@ -61,8 +56,8 @@ fn urlencode(s: &str) -> String {
     crate::review::urlencode(s)
 }
 
-fn view_href(base: &str, channel: &str, path: &str, version: Option<i64>, diff: bool) -> String {
-    let mut h = format!("{base}/c/{channel}/file?path={}", urlencode(path));
+fn view_href(base: &str, room: &str, path: &str, version: Option<i64>, diff: bool) -> String {
+    let mut h = format!("{base}/r/{room}/file?path={}", urlencode(path));
     if let Some(v) = version {
         h.push_str(&format!("&v={v}"));
     }
@@ -89,10 +84,10 @@ async fn body(env: &Env, workspace_id: &str, sha: &str) -> Result<Vec<u8>> {
         .await
 }
 
-/// `GET /watch/:workspace/c/:channel/files`.
+/// `GET /watch/:workspace/r/:room/files`.
 pub async fn list(req: Request, env: Env, slug: &str, name: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
-    let Some((ch, head)) = channel(&c, name, &req.path()).await? else {
+    let Some((ch, head)) = room(&c, name, &req.path()).await? else {
         return not_found();
     };
     let show_deleted = query_param(&req, "deleted").is_some();
@@ -161,29 +156,29 @@ pub async fn list(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
         ),
         show_deleted,
         toggle_href: if show_deleted {
-            format!("{base}/c/{}/files", ch.name)
+            format!("{base}/r/{}/files", ch.name)
         } else {
-            format!("{base}/c/{}/files?deleted=1", ch.name)
+            format!("{base}/r/{}/files?deleted=1", ch.name)
         },
     };
     html_status(
-        &rp::files_page(&c.frame(Nav::Channel(&ch.name), None), &head, &view),
+        &rp::files_page(&c.frame(Nav::Room(&ch.name), None), &head, &view),
         200,
     )
 }
 
 /// The file a `?path=` names: the live one, else the latest deleted one.
-async fn file_at(c: &Ctx, ch: &db::Channel, req: &Request) -> Result<Option<db::FileRow>> {
+async fn file_at(c: &Ctx, ch: &db::Room, req: &Request) -> Result<Option<db::FileRow>> {
     let Some(path) = query_param(req, "path").and_then(|p| files::normalize_path(&p).ok()) else {
         return Ok(None);
     };
     db::file_by_path_any(&c.d1, &ch.id, &path).await
 }
 
-/// `GET /watch/:workspace/c/:channel/file?path=…[&v=N][&diff=1]`.
+/// `GET /watch/:workspace/r/:room/file?path=…[&v=N][&diff=1]`.
 pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
-    let Some((ch, head)) = channel(&c, name, &req.path()).await? else {
+    let Some((ch, head)) = room(&c, name, &req.path()).await? else {
         return not_found();
     };
     let Some(f) = file_at(&c, &ch, &req).await? else {
@@ -206,7 +201,7 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
     let now = db::now_secs() as i64;
     let raw_href = this.sha.as_ref().map(|_| {
         format!(
-            "{base}/c/{}/raw?path={}&v={}",
+            "{base}/r/{}/raw?path={}&v={}",
             ch.name,
             urlencode(&f.path),
             this.version
@@ -275,7 +270,7 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
                             href: view_href(&base, &ch.name, &f.path, Some(v), true),
                             message_href: m.and_then(|m| match (&m.message_id, &m.thread_id) {
                                 (Some(id), Some(t)) => {
-                                    Some(format!("{base}/c/{}/t/{t}#{id}", ch.name))
+                                    Some(format!("{base}/r/{}/t/{t}#{id}", ch.name))
                                 }
                                 _ => None,
                             }),
@@ -294,7 +289,7 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 if files::is_markdown(&this.mime_type) {
                     let view = |p: &str| view_href(&base, &ch.name, p, None, false);
-                    let raw = |p: &str| format!("{base}/c/{}/raw?path={}", ch.name, urlencode(p));
+                    let raw = |p: &str| format!("{base}/r/{}/raw?path={}", ch.name, urlencode(p));
                     FileBody::Markdown(render_file_markdown(
                         &text,
                         &DriveLinks {
@@ -364,7 +359,7 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
     let answers = match (&this.message_id, &this.thread_id) {
         (Some(id), Some(thread)) => db::message_by_id(&c.d1, id).await?.map(|m| {
             (
-                format!("{base}/c/{}/t/{thread}#{id}", ch.name),
+                format!("{base}/r/{}/t/{thread}#{id}", ch.name),
                 if m.deleted_at.is_some() {
                     None
                 } else {
@@ -382,7 +377,7 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
     let view = rp::FileView {
         path: f.path.clone(),
         crumbs,
-        files_href: format!("{base}/c/{}/files", ch.name),
+        files_href: format!("{base}/r/{}/files", ch.name),
         version: this.version,
         latest: f.version,
         mime: this.mime_type.clone(),
@@ -401,16 +396,15 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
         deleted: f.deleted_at.is_some(),
     };
     html_status(
-        &rp::file_page(&c.frame(Nav::Channel(&ch.name), None), &head, &view),
+        &rp::file_page(&c.frame(Nav::Room(&ch.name), None), &head, &view),
         200,
     )
 }
 
-/// `GET /watch/:workspace/c/:channel/raw?path=…&v=N`: one version's bytes, safely.
+/// `GET /watch/:workspace/r/:room/raw?path=…&v=N`: one version's bytes, safely.
 pub async fn raw(req: Request, env: Env, slug: &str, name: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
-    let Some(ch) =
-        db::review_channel(&c.d1, &c.access.workspace.id, name, c.access.reader()).await?
+    let Some(ch) = db::review_room(&c.d1, &c.access.workspace.id, name, c.access.reader()).await?
     else {
         return not_found();
     };

@@ -1,4 +1,4 @@
-//! Just enough of Styk's MCP endpoint for the harness: open the run's channel
+//! Just enough of Styk's MCP endpoint for the harness: open the run's room
 //! before the agents start, and read it back to grade the run. The agents
 //! themselves reach Styk through the Everruns MCP client, not through this.
 

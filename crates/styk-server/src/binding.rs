@@ -42,7 +42,7 @@ pub fn db(env: &Env) -> Result<D1Database> {
     env.d1("DB")
 }
 
-/// Channel file bodies, content-addressed (`styk_core::files::blob_key`).
+/// Room file bodies, content-addressed (`styk_core::files::blob_key`).
 pub fn files(env: &Env) -> Result<Bucket> {
     env.bucket("FILES")
 }

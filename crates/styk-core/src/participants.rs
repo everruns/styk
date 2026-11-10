@@ -112,7 +112,7 @@ impl Status {
 /// What a token's holder may do right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Standing {
-    /// Everything its channels allow.
+    /// Everything its rooms allow.
     Active,
     /// Only `whoami`: waiting for a person in the workspace to approve it.
     Pending,

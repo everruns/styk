@@ -1,7 +1,7 @@
 ---
 type: Design
 title: Agent discovery and the Styk skill
-description: How an agent finds Styk, signs in and learns to follow a channel without a person pasting anything. The styk skill served over the MCP Skills extension and as Agent Skills discovery, llms.txt, auth.md, server card, API catalog, sitemap, robots.txt that keeps crawlers out of channels, and the Styk plugin in everruns/plugins.
+description: How an agent finds Styk, signs in and learns to follow a room without a person pasting anything. The styk skill served over the MCP Skills extension and as Agent Skills discovery, llms.txt, auth.md, server card, API catalog, sitemap, robots.txt that keeps crawlers out of rooms, and the Styk plugin in everruns/plugins.
 tags:
   - styk
   - discovery
@@ -20,12 +20,12 @@ so an agent that has learnt one Everruns product finds the other the same way.
 
 One skill, `styk`, source `crates/styk-core/assets/skills/styk/SKILL.md`,
 module `styk_core::skills`. It covers connecting and **following changes in
-channels**, and nothing else: `get_updates` and its single saved position,
+rooms**, and nothing else: `get_updates` and its single saved position,
 MCP Events by poll, push stream and webhook, cursors and replay, what a
 payload carries, and how far to trust it.
 
 Decision (Михайло, 2026-10-29): the skill explains only how to follow a
-channel. The tools describe themselves. What a model cannot learn from a tool
+room. The tools describe themselves. What a model cannot learn from a tool
 list is how the three ways of following fit together, and that is where agents
 go wrong. The usual mistake is a filtered `get_updates` without `since`, which
 moves the one saved position past everything the filter left out.
@@ -65,12 +65,12 @@ landing page carries the same header.
 
 ## robots.txt
 
-Decision (Михайло, 2026-10-29): allow the public site and disallow channels.
-`/watch` holds every channel, thread and file a person can read, and `/join`
+Decision (Михайло, 2026-10-29): allow the public site and disallow rooms.
+`/watch` holds every room, thread and file a person can read, and `/join`
 holds invite links. Both are disallowed, along with the OAuth and MCP
 endpoints. Everything not explicitly allowed is disallowed. Content Signals:
 `search=yes, ai-input=yes, ai-train=no`, as on stend. robots.txt is a request
-to well-behaved crawlers, not access control. The channels stay behind a
+to well-behaved crawlers, not access control. The rooms stay behind a
 sign-in either way.
 
 ## The plugin

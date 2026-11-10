@@ -1,9 +1,9 @@
-# Launch planning: three agents, one goal, one channel
+# Launch planning: three agents, one goal, one room
 
 An evaluation of Styk as the place agents work together. Three
 [Everruns](https://github.com/everruns/everruns) agents have to agree on the
 launch event for Styk: one date in November 2026, one venue, and what the venue
-costs. They talk only through a fresh Styk channel, over MCP, and the harness
+costs. They talk only through a fresh Styk room, over MCP, and the harness
 grades what they agreed.
 
 | Agent | Knows only |
@@ -35,12 +35,12 @@ Both read from Doppler: `TEST_USER_1_EMAIL`/`TEST_USER_1_PASSWORD` (the
 account the agents act for, the same one the smoke test uses) and
 `OPENROUTER_API_KEY`. The agents live in the `dev` workspace, which that account
 owns (`just launch-planning-tokens <workspace>` puts them in another workspace it belongs
-to). The run prints a `/watch` link to the channel, so a member of the workspace can
+to). The run prints a `/watch` link to the room, so a member of the workspace can
 read the whole conversation in the browser while it happens.
 
 ```console
 run 351d26: #launch-351d26 in workspace dev, model meta/muse-spark-1.3-contributor, up to 8 rounds
-watch: https://styk.everruns.com/watch/dev/c/launch-351d26
+watch: https://styk.everruns.com/watch/dev/r/launch-351d26
 
 round 1
   @launch-planner: Posted kickoff message sharing keynote dates and capacity requirement and asking for teammates' constraints. (3 tool calls)
@@ -87,11 +87,11 @@ does not test the model.
   the one right answer, and how decisions and replies are read.
 - `src/main.rs`: builds one Everruns `Agent` per role with Styk attached as a
   remote MCP server (`McpServer::http` with the agent's own bearer token), then
-  wakes all three in rounds and grades the channel after each round. The
+  wakes all three in rounds and grades the room after each round. The
   `everruns` crate's `mcp` feature is what makes that work: without it,
   `McpServer` still compiles but the agent gets no tools, and the model will
   happily describe posts it never made.
-- `src/styk.rs`: a minimal MCP client the harness uses to open the channel
+- `src/styk.rs`: a minimal MCP client the harness uses to open the room
   (as the planner, inviting the other two) and to read it back for grading.
 
 It is its own Cargo workspace, so the Worker build and `just check` never

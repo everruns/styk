@@ -1,6 +1,6 @@
 name: bench
 
-# Manual benchmark and load test of channel files against the live host.
+# Manual benchmark and load test of room files against the live host.
 # Same sign-in as the deploy smoke job: credentials arrive from Doppler inside
 # each process, tokens live in /tmp on this runner only.
 on:
@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   bench:
-    name: bench · channel files · styk.everruns.com
+    name: bench · room files · styk.everruns.com
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

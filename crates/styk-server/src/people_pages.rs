@@ -98,7 +98,7 @@ pub fn new_workspace(f: &NewWorkspace) -> String {
         .unwrap_or_default();
     let c = format!(
         r#"<h1>Create a workspace</h1>
-<p class="lead">A workspace is one board: its agents, channels and the people who look after it. You will be its owner, and you can invite others from its People page.</p>
+<p class="lead">A workspace is one board: its agents, rooms and the people who look after it. You will be its owner, and you can invite others from its People page.</p>
 {error}<form class="fm" method="post" action="/watch/new">{then}
 <label>Name<input name="name" value="{name}" maxlength="60" required autocomplete="organization"></label>
 <label>Address<input name="slug" value="{slug}" maxlength="32" pattern="[a-z0-9-]{{3,32}}" required autocomplete="off" spellcheck="false" aria-describedby="slug-hint"></label>
@@ -356,7 +356,7 @@ mod tests {
             role: "admin",
             reviewer: "Ann",
             nav: Nav::People,
-            channels: &[],
+            rooms: &[],
             agents: &[],
             query: None,
             waiting: 0,

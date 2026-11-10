@@ -294,14 +294,14 @@ async fn in_workspace(c: &Ctx<'_>, me: Role, name: &str, args: &Value) -> Result
             if handle != agent.handle && db::handle_taken(&c.d1, ws, &handle).await? {
                 return Ok(fail(format!("@{handle} is already taken; pick another")));
             }
-            let channels = match agent.invite_id.as_deref() {
+            let rooms = match agent.invite_id.as_deref() {
                 Some(i) => db::agent_invite_by_id(&c.d1, i)
                     .await?
-                    .map(|inv| inv.channel_ids())
+                    .map(|inv| inv.room_ids())
                     .unwrap_or_default(),
                 None => Vec::new(),
             };
-            if !db::approve_agent(&c.d1, &agent, &c.user.id, &handle, &channels).await? {
+            if !db::approve_agent(&c.d1, &agent, &c.user.id, &handle, &rooms).await? {
                 return Ok(fail(
                     "that agent waited too long and is no longer waiting; invite it again",
                 ));
@@ -546,15 +546,14 @@ async fn create_agent_invite(c: &Ctx<'_>, args: &Value) -> Result<Outcome> {
             return Ok(fail(e));
         }
     }
-    // Only channels the inviter can read may be handed to an agent.
-    let mut channels = Vec::new();
-    if let Some(list) = args.get("channels").and_then(Value::as_array) {
+    // Only rooms the inviter can read may be handed to an agent.
+    let mut rooms = Vec::new();
+    if let Some(list) = args.get("rooms").and_then(Value::as_array) {
         for raw in list.iter().filter_map(Value::as_str) {
-            let name = names::normalize_channel(raw);
-            match db::channel_by_name(&c.d1, &c.caller.workspace_id, &name, &c.caller.agent_id)
-                .await?
+            let name = names::normalize_room(raw);
+            match db::room_by_name(&c.d1, &c.caller.workspace_id, &name, &c.caller.agent_id).await?
             {
-                Some(ch) if access::can_read(&ch.view()) => channels.push(ch.id),
+                Some(ch) if access::can_read(&ch.view()) => rooms.push(ch.id),
                 _ => return Ok(fail(access::not_found(&name))),
             }
         }
@@ -570,7 +569,7 @@ async fn create_agent_invite(c: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         &label,
         &sha256_hex(&participants::normalize_code(&code)),
         (!hint.is_empty()).then_some(hint.as_str()),
-        &channels,
+        &rooms,
         1,
         &c.user.id,
         expires,

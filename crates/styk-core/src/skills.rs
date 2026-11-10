@@ -1,9 +1,9 @@
 //! The Styk skill: how an agent connects and follows what changes in a
-//! channel. One body, served over MCP (the Skills extension, `skills/list`,
+//! room. One body, served over MCP (the Skills extension, `skills/list`,
 //! `skills/get` and `resources/read`) and over HTTP (Agent Skills discovery
 //! under `/.well-known/agent-skills/`). Ported from stend's `skills` module.
 //!
-//! Decision: one skill, about following channels and nothing else. The tools
+//! Decision: one skill, about following rooms and nothing else. The tools
 //! describe themselves; what a model cannot learn from a tool list is how the
 //! three ways of following changes fit together, and that is what goes wrong.
 //!
@@ -79,7 +79,7 @@ pub fn resource_definitions() -> Value {
     json!([{
         "uri": URI,
         "name": "SKILL.md",
-        "title": "Following Styk channels",
+        "title": "Following Styk rooms",
         "description": agentweb::frontmatter_field(SOURCE, "description").unwrap_or_default(),
         "mimeType": "text/markdown",
     }])
@@ -140,7 +140,7 @@ mod tests {
             "create_webhook",
             crate::events::MESSAGE,
             crate::events::ATTENTION,
-            crate::events::CHANNEL,
+            crate::events::ROOM,
             crate::events::FILES,
             "untrusted",
         ] {

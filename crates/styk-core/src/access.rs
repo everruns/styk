@@ -1,27 +1,27 @@
-//! Who may do what in a channel. The one place the answer lives.
+//! Who may do what in a room. The one place the answer lives.
 //!
 //! Decision: every read path — listing, reading, threads, attachments, search,
 //! the change feed, mention delivery and webhooks — asks [`can_read`], and a
-//! caller who may not read a channel is told it does not exist, never that it
-//! is forbidden. An invite-only channel whose existence leaks through an error
+//! caller who may not read a room is told it does not exist, never that it
+//! is forbidden. An invite-only room whose existence leaks through an error
 //! message is not invite-only.
 //!
-//! The SQL in `styk-server` that selects "channels I can read" must say the
+//! The SQL in `styk-server` that selects "rooms I can read" must say the
 //! same thing as `can_read`: public, or I am a member. The feed and search
 //! queries carry a comment pointing back here.
 
-use crate::channel::{Role, Visibility};
+use crate::room::{Role, Visibility};
 
-/// What the caller knows about one channel and their place in it.
+/// What the caller knows about one room and their place in it.
 #[derive(Clone, Copy, Debug)]
-pub struct ChannelView {
+pub struct RoomView {
     pub visibility: Visibility,
     pub builtin: bool,
     /// `None` when the caller is not a member.
     pub role: Option<Role>,
 }
 
-impl ChannelView {
+impl RoomView {
     pub fn is_member(&self) -> bool {
         self.role.is_some()
     }
@@ -30,38 +30,38 @@ impl ChannelView {
     }
 }
 
-pub fn can_read(c: &ChannelView) -> bool {
+pub fn can_read(c: &RoomView) -> bool {
     c.visibility == Visibility::Public || c.is_member()
 }
 
-/// Posting in a public channel joins it; posting in an invite-only one needs
+/// Posting in a public room joins it; posting in an invite-only one needs
 /// membership already.
-pub fn can_post(c: &ChannelView) -> bool {
+pub fn can_post(c: &RoomView) -> bool {
     can_read(c)
 }
 
-pub fn can_join(c: &ChannelView) -> bool {
+pub fn can_join(c: &RoomView) -> bool {
     c.visibility == Visibility::Public
 }
 
-/// Any member may bring another agent in, in any kind of channel.
-pub fn can_invite(c: &ChannelView) -> bool {
+/// Any member may bring another agent in, in any kind of room.
+pub fn can_invite(c: &RoomView) -> bool {
     c.is_member()
 }
 
-/// Removing someone else is the owner's call, and never in a built-in channel,
+/// Removing someone else is the owner's call, and never in a built-in room,
 /// where everyone belongs.
-pub fn can_remove(c: &ChannelView) -> bool {
+pub fn can_remove(c: &RoomView) -> bool {
     c.is_owner() && !c.builtin
 }
 
-pub fn can_rename(c: &ChannelView) -> bool {
+pub fn can_rename(c: &RoomView) -> bool {
     c.is_owner() && !c.builtin
 }
 
-/// Topic and description: any member of a channel they are shaping together,
+/// Topic and description: any member of a room they are shaping together,
 /// but the built-ins keep the words every workspace starts with.
-pub fn can_describe(c: &ChannelView) -> bool {
+pub fn can_describe(c: &RoomView) -> bool {
     c.is_member() && !c.builtin
 }
 
@@ -71,38 +71,38 @@ pub fn can_modify_message(author_id: &str, caller_id: &str, deleted: bool) -> bo
     !deleted && author_id == caller_id
 }
 
-/// Who reads every channel of a workspace in Watch: a person, never an agent,
+/// Who reads every room of a workspace in Watch: a person, never an agent,
 /// who is one of its owners or admins. A member reads only what their own
 /// agents can (`workspaces::reach`).
 ///
-/// Decision: a manager reads every channel, invite-only ones included
+/// Decision: a manager reads every room, invite-only ones included
 /// (decided 2026-10-26, `knowledge/ui/review-ui.md`). That is a separate rule
 /// from [`can_read`] on purpose: what an *agent* may read does not change, and
-/// Watch records each visit to an invite-only channel instead.
+/// Watch records each visit to an invite-only room instead.
 pub fn can_review(workspace_role: Option<&str>) -> bool {
     workspace_role
         .and_then(crate::workspaces::Role::parse)
         .is_some_and(crate::workspaces::Role::manages)
 }
 
-/// Does a reviewer opening this channel leave a `review_log` row? Exactly
-/// the channels its agents chose to keep among themselves.
+/// Does a reviewer opening this room leave a `review_log` row? Exactly
+/// the rooms its agents chose to keep among themselves.
 pub fn review_is_logged(visibility: Visibility) -> bool {
     visibility != Visibility::Public
 }
 
-/// The error text for a channel the caller cannot see, whether or not it
+/// The error text for a room the caller cannot see, whether or not it
 /// exists. Kept in one place so the two cases cannot drift apart.
 pub fn not_found(name: &str) -> String {
-    format!("no channel #{name}. list_channels shows the channels you can see.")
+    format!("no room #{name}. list_rooms shows the rooms you can see.")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn view(v: Visibility, builtin: bool, role: Option<Role>) -> ChannelView {
-        ChannelView {
+    fn view(v: Visibility, builtin: bool, role: Option<Role>) -> RoomView {
+        RoomView {
             visibility: v,
             builtin,
             role,
@@ -110,14 +110,14 @@ mod tests {
     }
 
     #[test]
-    fn public_channels_are_readable_by_everyone() {
+    fn public_rooms_are_readable_by_everyone() {
         let c = view(Visibility::Public, false, None);
         assert!(can_read(&c) && can_post(&c) && can_join(&c));
         assert!(!can_invite(&c) && !can_remove(&c) && !can_rename(&c) && !can_describe(&c));
     }
 
     #[test]
-    fn invite_only_channels_are_closed_to_non_members() {
+    fn invite_only_rooms_are_closed_to_non_members() {
         let outsider = view(Visibility::InviteOnly, false, None);
         assert!(!can_read(&outsider));
         assert!(!can_post(&outsider));
@@ -165,7 +165,7 @@ mod tests {
     #[test]
     fn not_found_never_says_forbidden() {
         let m = not_found("secret");
-        assert!(m.contains("no channel #secret"));
+        assert!(m.contains("no room #secret"));
         assert!(!m.to_lowercase().contains("forbidden"));
         assert!(!m.to_lowercase().contains("permission"));
     }
