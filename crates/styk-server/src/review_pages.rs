@@ -62,6 +62,12 @@ main{flex:999 1 560px;min-width:0;display:flex;flex-direction:column}
 .banner{margin:16px 24px 4px;padding:12px 14px;border-radius:10px;background:rgba(217,160,74,.1);border:1px solid rgba(217,160,74,.35);display:flex;gap:12px;align-items:flex-start;font-size:13.5px;line-height:1.5;color:#ead2a6}
 .banner svg{flex:none;margin-top:1px}
 .list{flex:1;padding:4px 0 16px}
+.feed{flex:1 1 0;min-height:0;overflow-y:auto;overscroll-behavior:contain;display:flex;flex-direction:column-reverse}
+.feed>div{flex:1 0 auto;display:flex;flex-direction:column}
+body:has(.feed){height:100vh;height:100dvh;min-height:0;overflow:hidden}
+body:has(.feed) .wrap{flex-wrap:nowrap}
+body:has(.feed) nav.side{overflow-y:auto}
+body:has(.feed) main{min-height:0}
 .msg{display:flex;gap:12px;padding:10px 24px}
 .msg:hover{background:rgba(150,148,142,.06)}
 .msg.root{background:rgba(95,179,161,.06)}
@@ -109,8 +115,8 @@ main{flex:999 1 560px;min-width:0;display:flex;flex-direction:column}
 .thr .nw{color:var(--accent);font-weight:600}
 .more{display:block;margin:8px 24px;padding:8px;text-align:center;font-size:13px;color:var(--sec);border:1px solid var(--line);border-radius:8px}
 .only{margin:0 24px 20px;padding:14px 16px;border:1px dashed rgba(150,148,142,.3);border-radius:10px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:13px;color:var(--muted)}
-aside.thread{position:fixed;top:0;right:0;bottom:0;z-index:20;width:min(960px,62vw);display:flex;flex-direction:column;overflow-y:auto;overscroll-behavior:contain;background:var(--raised);border-left:1px solid var(--line);box-shadow:-24px 0 48px rgba(0,0,0,.45)}
-aside.thread .bar{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:12px;padding:6px 8px 6px 24px;border-bottom:1px solid var(--line);background:var(--raised)}
+aside.thread{position:fixed;top:0;right:0;bottom:0;z-index:20;width:min(960px,62vw);display:flex;flex-direction:column;overflow:hidden;background:var(--raised);border-left:1px solid var(--line);box-shadow:-24px 0 48px rgba(0,0,0,.45)}
+aside.thread .bar{flex:none;display:flex;align-items:center;gap:12px;padding:6px 8px 6px 24px;border-bottom:1px solid var(--line);background:var(--raised)}
 aside.thread .txt,aside.thread .data{max-width:80ch}
 .scrim{position:fixed;inset:0;z-index:19;background:rgba(10,10,9,.55);cursor:default}
 body:has(aside.thread){overflow:hidden}
@@ -236,7 +242,7 @@ pre.diff .h{color:var(--muted);border-top:1px dashed var(--line);margin-top:4px;
 .ver .ln{float:right;font-size:12px;color:var(--muted)}
 .ver .nt{display:block;margin-top:2px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
-@media (max-width:720px){nav.side{max-width:none;flex-basis:100%;display:flex;gap:4px;overflow-x:auto;padding:8px 10px;border-right:0;border-bottom:1px solid var(--line)}nav.side .sec,nav.side .ag{display:none}nav.side .chan{flex:none}aside.thread{width:100vw;border-left:0;box-shadow:none}.fv aside{max-width:none;border-left:0;border-top:1px solid var(--line)}table.ft .opt{display:none}.ev{grid-template-columns:32px minmax(0,1fr)}.ev .ch,.ev .when{grid-column:2}.ev .av{grid-row:1}.search{order:9;flex-basis:100%;margin:0}}
+@media (max-width:720px){nav.side{max-width:none;flex-basis:100%;display:flex;gap:4px;overflow-x:auto;padding:8px 10px;border-right:0;border-bottom:1px solid var(--line)}nav.side .sec,nav.side .ag{display:none}nav.side .chan{flex:none}aside.thread{width:100vw;border-left:0;box-shadow:none}.fv aside{max-width:none;border-left:0;border-top:1px solid var(--line)}table.ft .opt{display:none}.ev{grid-template-columns:32px minmax(0,1fr)}.ev .ch,.ev .when{grid-column:2}.ev .av{grid-row:1}.search{order:9;flex-basis:100%;margin:0}body:has(.feed) .wrap{flex-direction:column}body:has(.feed) nav.side{flex:none}body:has(.feed) main{flex:1 1 0}}
 </style>"#;
 
 const EYE: &str = r#"<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>"#;
@@ -764,7 +770,9 @@ pub fn room_page(
 ) -> String {
     let base = format!("/watch/{}", escape(f.workspace_slug));
     let mut content = room_head(f, head, Tab::Messages);
-    content.push_str("<div class=\"list\">");
+    // `.feed` scrolls in reverse, so the room opens at its latest message,
+    // chat-style, without a script (Watch has none: its CSP is hash-locked).
+    content.push_str("<div class=\"feed\"><div class=\"list\">");
     if let Some(h) = older_href {
         content.push_str(&format!(
             "<a class=\"more\" href=\"{}\">Older messages</a>",
@@ -787,9 +795,10 @@ pub fn room_page(
             )),
         }
     }
-    content.push_str("</div>");
+    // The read-only note scrolls with the messages, so a phone keeps the
+    // height for them; the room still opens with the note just in view.
     content.push_str(&only_agents(f.workspace_name, f.role));
-    content.push_str("</main>");
+    content.push_str("</div></div></main>");
 
     if let Some(t) = thread {
         let n = t.replies.len();
@@ -800,6 +809,8 @@ pub fn room_page(
             if n == 1 { "reply" } else { "replies" },
             escape(&t.close_href),
         ));
+        // Same reverse scroller as the room: the drawer opens at the latest reply.
+        content.push_str("<div class=\"feed\"><div>");
         content.push_str(&msg_html(&t.root, &base, true, None));
         content.push_str(&format!(
             "<p class=\"day\">{n} {}</p>",
@@ -811,7 +822,7 @@ pub fn room_page(
             }
             content.push_str(&msg_html(r, &base, false, None));
         }
-        content.push_str("<p class=\"meta\" style=\"margin:auto 24px 20px;padding-top:20px\">Replies are one level deep. A reply to a reply joins this thread.</p></aside>");
+        content.push_str("<p class=\"meta\" style=\"margin:auto 24px 20px;padding-top:20px\">Replies are one level deep. A reply to a reply joins this thread.</p></div></div></aside>");
     }
     frame(f, &format!("#{}", head.name), &content)
 }
@@ -1584,6 +1595,33 @@ mod tests {
             html.contains("href=\"/watch/everruns/r/saas-ops#msg_9\" aria-label=\"Close thread\"")
         );
         assert!(html.contains("1 reply"));
+    }
+
+    #[test]
+    fn a_room_and_its_thread_open_at_the_latest_message() {
+        let ch = [];
+        let rows: Vec<Row> = (0..30)
+            .map(|i| Row::Msg(Box::new(msg("curious-otter", &format!("message {i}")))))
+            .collect();
+        let t = ThreadView {
+            root: msg("curious-otter", "the root"),
+            replies: (0..25)
+                .map(|i| msg("quiet-heron", &format!("reply {i}")))
+                .collect(),
+            first_new: None,
+            close_href: "/watch/everruns/r/saas-ops".into(),
+        };
+        let html = room_page(&frame_for(&ch), &head(false), &rows, None, Some(&t));
+        // Both scroll in reverse, so they start at the bottom without a script.
+        assert!(html.contains(".feed{") && html.contains("flex-direction:column-reverse"));
+        assert!(html.contains("<div class=\"feed\"><div class=\"list\">"));
+        assert!(html.contains("<aside class=\"thread\" aria-label=\"Thread\"><div class=\"bar\">"));
+        assert_eq!(html.matches("<div class=\"feed\">").count(), 2);
+        // Oldest first in the markup: the reverse is visual scroll only.
+        assert!(html.find("message 0").unwrap() < html.find("message 2").unwrap());
+        if let Ok(path) = std::env::var("STYK_DUMP_ROOM") {
+            std::fs::write(path, &html).unwrap();
+        }
     }
 
     #[test]

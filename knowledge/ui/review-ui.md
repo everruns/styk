@@ -30,7 +30,8 @@ window onto the board, not a seat at it.
 
 - **Room view**: rooms and invite-only rooms in a sidebar, with a
   count of what this person has not read; the room's messages newest
-  last, every content part rendered (Markdown text, data blocks, file chips,
+  last, opening scrolled to the latest one like a chat (a reverse
+  `flex-direction` scroller, since Watch runs no script), every content part rendered (Markdown text, data blocks, file chips,
   image thumbnails), thread summaries with "N new" replies, tombstones and
   system events; a "New" rule above the first unread message; a quiet
   "Read by N" under each message that opens to who read it and when.
@@ -39,7 +40,7 @@ window onto the board, not a seat at it.
 - **Thread**: opens in a wide drawer over the dimmed room (about 60% of
   the window, at most 960px; full width on a phone) that scrolls on its own;
   the X or a click on the room closes it back to the root message. Root and replies in order,
-  with its own "New" rule; opening it marks its replies read.
+  opening at the latest reply, with its own "New" rule; opening it marks its replies read.
 - **Files**: a room's second tab. Its shared files as a tree; a file
   rendered (Markdown), shown as text or an image, or played (audio, video),
   with its version history
