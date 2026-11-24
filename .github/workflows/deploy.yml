@@ -101,7 +101,9 @@ jobs:
           node-version: "20"
 
       - name: Install worker-build
-        run: cargo install worker-build --locked
+        # Keep the builder on the Worker crate's compatible release. Newer
+        # builders can require a new Worker ABI even when this source is unchanged.
+        run: cargo install worker-build --version 0.8.5 --locked
 
       - name: Install Doppler CLI
         uses: dopplerhq/cli-action@v3

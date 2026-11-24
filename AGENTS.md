@@ -65,6 +65,9 @@ styk/
 - **worker-build behind a blocked proxy.** Build with `--no-opt
   --no-panic-recovery` (what `just build` and `wrangler.jsonc` do). If
   `wasm-bindgen` itself is blocked, see the SaaS repo's AGENTS.md recipe.
+- **Match the builder to the Worker crate.** Deploy pins `worker-build` to
+  0.8.5. An unpinned install can select a builder requiring Worker 0.9 and
+  reject this repository's Worker 0.8 before it compiles.
 - **`Referrer-Policy: no-referrer` breaks every form.** Browsers then send
   `Origin: null` on POST, and the consent and review POSTs require Styk's own
   origin. Pages use `same-origin` (`http::PAGE_REFERRER_POLICY`); the

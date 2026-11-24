@@ -14,6 +14,10 @@ Styk runs as one Cloudflare Worker, `styk`, in the same account as stend. The
 exact commands are in the `justfile`; this page says what they are for and in
 what order.
 
+Deploy installs `worker-build` 0.8.5, matching the tested Worker 0.8 toolchain.
+Keep that pin in step with a deliberate Worker upgrade: the latest builder
+can require a newer Worker ABI and reject an otherwise valid build.
+
 ## Resources
 
 | Thing | Where |
