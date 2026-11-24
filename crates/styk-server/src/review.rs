@@ -726,6 +726,7 @@ pub async fn room(
             .iter()
             .position(|r| book.is_unread(&read_facts(r), &c.user.id));
         rp::ThreadView {
+            task: None,
             // The pane is the thread; its root needs no link to itself.
             root: MsgView {
                 replies: 0,
@@ -739,6 +740,13 @@ pub async fn room(
             close_href: format!("{base}/r/{}#{}", ch.name, root.id),
         }
     });
+
+    if let Some(thread) = thread_view.as_mut() {
+        if let Some(task) = db::coordination::task(&c.d1, &thread.root.id).await? {
+            let watch = binding::watch(&env, &c.access.workspace.slug)?;
+            thread.task = Some(crate::coordination::view(&c.d1, &task, &ch, &watch).await?);
+        }
+    }
 
     // Each message lists the file versions that answered it.
     let mut shown: Vec<&mut MsgView> = rows
@@ -848,6 +856,24 @@ pub async fn activity(req: Request, env: Env, slug: &str) -> Result<Response> {
                             .map(styk_core::files::Op::verb)
                             .unwrap_or("changed")
                     ),
+                    _ if r.kind == "task" || r.kind == "review" => {
+                        let detail: serde_json::Value = r
+                            .detail
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str(s).ok())
+                            .unwrap_or_default();
+                        if r.kind == "review" {
+                            format!(
+                                "reviewed a task: {}",
+                                detail["verdict"].as_str().unwrap_or("recorded")
+                            )
+                        } else {
+                            format!(
+                                "updated a task: {}",
+                                detail["action"].as_str().unwrap_or("changed")
+                            )
+                        }
+                    }
                     _ => core::activity_verb(&r.kind, r.subject_handle.as_deref()),
                 },
                 actor: r.actor_handle.unwrap_or_else(|| "styk".into()),

@@ -53,6 +53,15 @@ jobs:
       - name: Unit tests
         run: cargo test --workspace
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Coordination SQL and SDK tests
+        run: |
+          python3 -m unittest discover -s tests
+          node --test sdk/index.test.mjs
+
       - name: Wasm build (styk-server)
         run: cargo build -p styk-server --target wasm32-unknown-unknown --release
 

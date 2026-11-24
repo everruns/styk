@@ -1,0 +1,13 @@
+{
+  "name": "@everruns/styk",
+  "version": "0.1.0",
+  "description": "Styk MCP client, task worker helpers and command line",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "exports": { ".": { "types": "./index.d.ts", "import": "./index.mjs" } },
+  "bin": { "styk": "./cli.mjs" },
+  "files": ["index.mjs", "index.d.ts", "cli.mjs", "README.md"],
+  "scripts": { "test": "node --test" },
+  "license": "UNLICENSED",
+  "private": true
+}

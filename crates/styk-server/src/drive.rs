@@ -377,6 +377,12 @@ impl Drive<'_> {
 
     /// The file at a path, live or most recently deleted from it.
     async fn any(&self, args: &Value) -> Result<std::result::Result<db::FileRow, Outcome>> {
+        if let Some(id) = arg_str(args, "file_id") {
+            return Ok(match db::file_by_id(self.d1, &self.room.id, id).await? {
+                Some(f) => Ok(f),
+                None => Err(fail("no file with that identity in this room")),
+            });
+        }
         let path = match path_arg(args, "path") {
             Ok(p) => p,
             Err(o) => return Ok(Err(o)),
@@ -487,7 +493,7 @@ impl Drive<'_> {
 
     async fn read(&self, args: &Value) -> Result<Outcome> {
         let want = need!(arg_int(args, "version"));
-        let f = if want.is_some() {
+        let f = if want.is_some() || arg_str(args, "file_id").is_some() {
             need!(self.any(args).await?)
         } else {
             need!(self.live(args, "path").await?)
@@ -536,7 +542,11 @@ impl Drive<'_> {
                     last + 1
                 ));
             }
-            head.push_str(&format!(" · {}", self.url(&f.path, Some(version))));
+            head.push_str(&format!(
+                " · {}&id={}",
+                self.url(&f.path, Some(version)),
+                f.id
+            ));
             let mut joined = e.lines.join("\n");
             if !e.truncated && text.ends_with('\n') && !joined.is_empty() {
                 joined.push('\n');

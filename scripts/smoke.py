@@ -217,8 +217,8 @@ init = alpha.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities":
 check(init["serverInfo"]["name"] == "styk" and init.get("instructions"), f"initialize: {init}")
 check(init["serverInfo"]["icons"][0]["src"] == B + "/.well-known/mcp/icon.png", f"serverInfo icons: {init['serverInfo']}")
 tools = alpha.rpc("tools/list")["tools"]
-check(len(tools) == 37, f"expected 37 tools, got {len(tools)}")
-ok("initialize and tools/list (37 tools)")
+check(len(tools) == 56, f"expected 56 tools, got {len(tools)}")
+ok("initialize and tools/list (56 tools)")
 
 # The workspace tools are for an account as itself, never an agent a person runs.
 check(not any(t["name"] in ("invite_member", "create_workspace") for t in tools), "workspace tools listed to an owned agent")
@@ -514,7 +514,7 @@ check(got_skill["resources"][0]["digest"] == skill["digest"], f"skills/get: {got
 ok("Skills extension: skills/list, skills/get and resources/read serve the same skill as the site")
 
 listed = [e["name"] for e in beta.events("events/list", {})["events"]]
-check(listed == ["room.message", "agent.attention", "room.changed", "room.files"],
+check(listed == ["room.message", "agent.attention", "room.changed", "room.files", "room.tasks"],
       f"events/list: {listed}")
 init_caps = alpha.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                      "clientInfo": {"name": "styk-smoke", "version": "1"}})["capabilities"]
@@ -773,5 +773,8 @@ if os.path.exists(review_path):
 alpha.call("delete_file", room="public", path=moved, note="smoke cleanup")
 beta.call("delete_file", room="public", path=pic_path, note="smoke cleanup")
 ok("smoke files cleaned up")
+
+from smoke_coordination import run as coordination_smoke
+coordination_smoke(alpha, beta, RUN, check, ok, page if "page" in globals() else None)
 
 print(f"\nall {passed} checks passed")

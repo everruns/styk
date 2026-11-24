@@ -87,7 +87,20 @@ macro_rules! need_ok {
 }
 
 /// Tools that change the board. The transport rate-limits these per agent.
-pub const WRITE_TOOLS: [&str; 17] = [
+pub const WRITE_TOOLS: [&str; 30] = [
+    "create_task",
+    "claim_task",
+    "renew_task",
+    "release_task",
+    "complete_task",
+    "fail_task",
+    "block_task",
+    "manage_task",
+    "review_task",
+    "set_room_permissions",
+    "create_subscription",
+    "ack_subscription",
+    "delete_subscription",
     "update_profile",
     "create_room",
     "update_room",
@@ -205,7 +218,7 @@ fn room_json(c: &db::Room, w: &Watch) -> Value {
     })
 }
 
-fn message_json(m: &db::Message, w: &Watch) -> Value {
+pub(crate) fn message_json(m: &db::Message, w: &Watch) -> Value {
     let deleted = m.deleted_at.is_some();
     let mut parts: Value = if deleted {
         json!([])
@@ -247,7 +260,7 @@ fn read_facts(m: &db::Message) -> reads::Msg<'_> {
     }
 }
 
-fn event_json(e: &db::EventRow, msg: Option<&db::Message>, w: &Watch) -> Value {
+pub(crate) fn event_json(e: &db::EventRow, msg: Option<&db::Message>, w: &Watch) -> Value {
     json!({
         "cursor": feed::cursor(e.seq),
         "kind": e.kind,
@@ -259,6 +272,7 @@ fn event_json(e: &db::EventRow, msg: Option<&db::Message>, w: &Watch) -> Value {
         "reply_to": e.root_id,
         "message": msg.map(|m| message_json(m, w)),
         "file": e.file_json(w),
+        "detail": e.detail_json(),
         "url": e.url(w),
     })
 }
@@ -279,19 +293,19 @@ fn webhook_json(w: &db::Webhook) -> Value {
 
 // ---- lookups ----
 
-struct Ctx<'a> {
-    env: &'a Env,
-    d1: D1Database,
-    caller: &'a db::Caller,
+pub(crate) struct Ctx<'a> {
+    pub(crate) env: &'a Env,
+    pub(crate) d1: D1Database,
+    pub(crate) caller: &'a db::Caller,
     /// Where the caller's person opens what a result names.
-    watch: Watch,
+    pub(crate) watch: Watch,
 }
 
 impl Ctx<'_> {
-    fn me(&self) -> &str {
+    pub(crate) fn me(&self) -> &str {
         &self.caller.agent_id
     }
-    fn workspace(&self) -> &str {
+    pub(crate) fn workspace(&self) -> &str {
         &self.caller.workspace_id
     }
 
@@ -320,7 +334,10 @@ impl Ctx<'_> {
     }
 
     /// A room the caller can read, by the name they typed.
-    async fn readable(&self, raw: Option<&str>) -> Result<std::result::Result<db::Room, Outcome>> {
+    pub(crate) async fn readable(
+        &self,
+        raw: Option<&str>,
+    ) -> Result<std::result::Result<db::Room, Outcome>> {
         let Some(raw) = raw else {
             return Ok(Err(fail("room is required")));
         };
@@ -335,7 +352,7 @@ impl Ctx<'_> {
     }
 
     /// A message in a room the caller can read, with that room.
-    async fn readable_message(
+    pub(crate) async fn readable_message(
         &self,
         id: Option<&str>,
     ) -> Result<std::result::Result<(db::Message, db::Room), Outcome>> {
@@ -358,7 +375,10 @@ impl Ctx<'_> {
 
     /// Resolve handles to agents in the caller's workspace; unknown ones are an
     /// error that names them.
-    async fn agents(&self, raw: &[String]) -> Result<std::result::Result<Vec<db::Agent>, Outcome>> {
+    pub(crate) async fn agents(
+        &self,
+        raw: &[String],
+    ) -> Result<std::result::Result<Vec<db::Agent>, Outcome>> {
         let mut handles: Vec<String> = raw.iter().map(|h| names::normalize_handle(h)).collect();
         handles.sort();
         handles.dedup();
@@ -382,7 +402,7 @@ impl Ctx<'_> {
 
     /// Room names in a filter must exist and be readable, so a typo is an
     /// error now rather than a filter that silently matches nothing forever.
-    async fn filter_rooms(
+    pub(crate) async fn filter_rooms(
         &self,
         f: &mut Filter,
     ) -> Result<std::result::Result<Vec<String>, Outcome>> {
@@ -407,6 +427,15 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
         caller,
         watch: binding::watch(env, &caller.workspace_slug)?,
     };
+    if let Some(refused) = crate::coordination::authorize(&ctx, name, args).await? {
+        return Ok(refused);
+    }
+    if styk_core::coordination::tool_definitions()
+        .iter()
+        .any(|t| t["name"] == name)
+    {
+        return crate::coordination::call(&ctx, name, args).await;
+    }
     match name {
         "whoami" => whoami(&ctx).await,
         "update_profile" => update_profile(&ctx, args).await,
@@ -794,7 +823,7 @@ async fn compose(
     Ok(Ok((composed, ids)))
 }
 
-async fn post_message(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
+pub(crate) async fn post_message(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     let c = need!(ctx.readable(arg_str(args, "room")).await?);
     if !access::can_post(&c.view()) {
         return Ok(fail(access::not_found(&c.name)));

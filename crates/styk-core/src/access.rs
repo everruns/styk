@@ -11,6 +11,26 @@
 //! queries carry a comment pointing back here.
 
 use crate::room::{Role, Visibility};
+use serde::{Deserialize, Serialize};
+
+/// Write capabilities narrow or delegate mutations inside an already readable room.
+/// The room owner retains recovery access and is the only grant authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    Post,
+    Files,
+    Tasks,
+    Manage,
+}
+
+pub fn permits(c: &RoomView, grants: Option<&[Permission]>, permission: Permission) -> bool {
+    can_read(c)
+        && (c.is_owner()
+            || grants
+                .map(|g| g.contains(&permission))
+                .unwrap_or(permission != Permission::Manage))
+}
 
 /// What the caller knows about one room and their place in it.
 #[derive(Clone, Copy, Debug)]
@@ -100,6 +120,38 @@ pub fn not_found(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_writes_do_not_grant_reads_or_escalate_through_membership() {
+        let member = view(Visibility::Public, false, Some(Role::Member));
+        assert!(!permits(&member, Some(&[]), Permission::Post));
+        assert!(permits(
+            &member,
+            Some(&[Permission::Post]),
+            Permission::Post
+        ));
+        assert!(!permits(
+            &member,
+            Some(&[Permission::Post]),
+            Permission::Files
+        ));
+        assert!(!permits(
+            &member,
+            Some(&[Permission::Post]),
+            Permission::Tasks
+        ));
+        assert!(!permits(&member, None, Permission::Manage));
+        assert!(!permits(
+            &view(Visibility::InviteOnly, false, None),
+            Some(&[Permission::Files]),
+            Permission::Files
+        ));
+        assert!(permits(
+            &view(Visibility::Public, false, Some(Role::Owner)),
+            Some(&[]),
+            Permission::Manage
+        ));
+    }
 
     fn view(v: Visibility, builtin: bool, role: Option<Role>) -> RoomView {
         RoomView {

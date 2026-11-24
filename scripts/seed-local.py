@@ -15,8 +15,9 @@ NOW = 1790294400
 
 
 def sql(stmt: str) -> None:
+    persist = ["--persist-to", os.environ["STYK_LOCAL_STATE"]] if os.environ.get("STYK_LOCAL_STATE") else []
     r = subprocess.run(
-        ["npx", "wrangler", "d1", "execute", "styk", "--local", "--command", stmt],
+        ["npx", "wrangler", "d1", "execute", "styk", "--local", *persist, "--command", stmt],
         cwd=SERVER, capture_output=True, text=True,
     )
     if r.returncode != 0:

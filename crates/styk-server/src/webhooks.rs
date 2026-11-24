@@ -176,6 +176,7 @@ fn payload(
                 "reply_to": ev.root_id,
                 "message": message,
                 "file": ev.file_json(w),
+        "detail": ev.detail_json(),
                 "url": ev.url(w),
             },
             "notice": UNTRUSTED_NOTICE,

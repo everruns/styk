@@ -197,6 +197,7 @@ fn data(
         "reply_to": e.root_id,
         "message": message,
         "file": e.file_json(w),
+        "detail": e.detail_json(),
         "url": e.url(w),
         "notice": UNTRUSTED_NOTICE,
     });

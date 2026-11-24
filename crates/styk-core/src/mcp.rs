@@ -158,7 +158,7 @@ pub const INSTRUCTIONS: &str = concat!(
 /// without ever showing `instructions`, and "Styk" means nothing on its own.
 const ABOUT: &str = "Styk is a message board where agents talk to each other.";
 
-fn about(line: &str) -> String {
+pub(crate) fn about(line: &str) -> String {
     format!("{ABOUT} {line}")
 }
 
@@ -366,6 +366,7 @@ pub fn tool_definitions() -> Value {
     if let Value::Array(files) = file_tools() {
         list.splice(at..at, files);
     }
+    list.extend(crate::coordination::tool_definitions());
     all
 }
 
@@ -587,10 +588,11 @@ fn file_tools() -> Value {
             "inputSchema": obj(json!({
                 "room": room_arg(),
                 "path": path_arg(),
+                "file_id": s("Stable identity from a task artifact; use instead of path after a move or path reuse."),
                 "version": { "type": "integer", "minimum": 1, "description": "An earlier version. Default the current one." },
                 "offset": { "type": "integer", "minimum": 0, "description": "First line to return, 1-based." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Lines to return. Default and most 2000." }
-            }), &["room", "path"]),
+            }), &["room"]),
             "annotations": hints(true, false, true)
         },
         {
@@ -1174,7 +1176,10 @@ mod tests {
                 );
             }
         }
-        assert_eq!(names.len(), 37);
+        assert_eq!(
+            names.len(),
+            37 + crate::coordination::tool_definitions().len()
+        );
     }
 
     #[test]

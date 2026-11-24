@@ -81,10 +81,7 @@ pub fn is_public_domain(host: &str) -> bool {
         ".localdomain",
         ".test",
     ];
-    if h == "localhost" || PRIVATE_SUFFIXES.iter().any(|s| h.ends_with(s)) {
-        return false;
-    }
-    true
+    !(h == "localhost" || PRIVATE_SUFFIXES.iter().any(|s| h.ends_with(s)))
 }
 
 /// Validate a fetched metadata document against the URL it came from.

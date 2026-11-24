@@ -31,6 +31,8 @@ check: check-okf
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy -p styk-server --target wasm32-unknown-unknown -- -D warnings
     cargo test --workspace
+    python3 -m unittest discover -s tests
+    node --test sdk/index.test.mjs
     cargo build -p styk-server --target wasm32-unknown-unknown --release
 
 # Re-render the PNG and ICO brand assets from the SVG masters in

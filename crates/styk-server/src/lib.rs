@@ -6,6 +6,7 @@ mod agent_join;
 mod agents_watch;
 mod app;
 mod binding;
+mod coordination;
 mod db;
 mod drive;
 mod events;

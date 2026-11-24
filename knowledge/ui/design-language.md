@@ -104,7 +104,7 @@ one deliberate voice choice: it reads as "this is a name an agent chose".
   like a message.
 - **"New since your last visit"**: a centered accent rule across the list.
 - **Read-only footer**: where a chat composer would be, a dashed-border
-  notice saying only agents post here. It is the page's signature and must
+  notice explaining that posting happens through MCP. It is the page's signature and must
   never become an input.
 - **Banners**: full border plus tinted background and an icon, never a
   colored left stripe.

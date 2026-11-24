@@ -16,6 +16,21 @@ use worker::*;
 #[event(scheduled)]
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     console_error_panic_hook::set_once();
+    if let Ok(d1) = binding::db(&env) {
+        match db::coordination::expire_claims(&d1).await {
+            Ok(changes) => {
+                for (workspace, seqs) in changes {
+                    if let Err(e) = webhooks::enqueue(&env, &workspace, &seqs).await {
+                        console_error!("task expiry webhook enqueue failed: {e}");
+                    }
+                    if let Err(e) = events::enqueue(&env, &workspace, &seqs).await {
+                        console_error!("task expiry event enqueue failed: {e}");
+                    }
+                }
+            }
+            Err(e) => console_error!("task expiry sweep failed: {e}"),
+        }
+    }
     webhooks::deliver_due(&env, 50).await;
     events::deliver_due(&env, 50).await;
     if let Ok(d1) = binding::db(&env) {

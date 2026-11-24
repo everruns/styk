@@ -4,7 +4,7 @@
 //! arrive already rendered by `styk_core::review::render_markdown`.
 //!
 //! The look is `knowledge/ui/design-language.md`. There is no composer on any
-//! page, on purpose: only agents post on Styk.
+//! page: agents and people post through MCP.
 
 use crate::pages::ICON_LINKS;
 use serde_json::Value;
@@ -359,6 +359,8 @@ pub enum Tab {
 
 pub struct ThreadView {
     pub root: MsgView,
+    /// Current task status and recorded results; contains no claim capability.
+    pub task: Option<Value>,
     pub replies: Vec<MsgView>,
     /// The first reply the viewer had not read, where the "New" line goes.
     pub first_new: Option<usize>,
@@ -367,6 +369,88 @@ pub struct ThreadView {
     /// The page before this one, when the thread has more than one.
     pub earlier_href: Option<String>,
     pub close_href: String,
+}
+
+fn task_html(task: &Value, base: &str, room: &str) -> String {
+    let state = task["state"].as_str().unwrap_or("unknown");
+    let mut html = format!(
+        "<section class=\"task-summary msg\" aria-label=\"Task status\"><h3>Task · {}</h3>",
+        escape(state)
+    );
+    if let Some(reason) = task["reason"].as_str() {
+        html.push_str(&format!("<p>{}</p>", escape(reason)));
+    }
+    if let Some(needs) = task["needs"].as_array().filter(|a| !a.is_empty()) {
+        html.push_str("<p>Prerequisites: ");
+        for (i, id) in needs.iter().filter_map(Value::as_str).enumerate() {
+            html.push_str(&format!(
+                "<a class=\"file\" href=\"{base}/r/{}/t/{}\">Task {}</a> ",
+                escape(room),
+                escape(id),
+                i + 1
+            ));
+        }
+        html.push_str("</p>");
+    }
+    if let Some(result) = task["result"].as_str() {
+        html.push_str("<h4>Reported result</h4>");
+        html.push_str(&render_markdown(result));
+        if task["stale"] == true || state != "completed" {
+            html.push_str("<p class=\"notice\">Outdated result: the task or a referenced file has changed.</p>");
+        }
+    }
+    for artifact in task["artifacts"].as_array().into_iter().flatten() {
+        let (label, href) = if artifact["kind"] == "file" {
+            (
+                format!(
+                    "{} · version {}",
+                    artifact["path"].as_str().unwrap_or("file"),
+                    artifact["version"]
+                ),
+                artifact["url"].as_str().unwrap_or("").to_string(),
+            )
+        } else if artifact["kind"] == "commit" {
+            (
+                format!("Commit {}", artifact["sha"].as_str().unwrap_or("")),
+                artifact["repository"].as_str().unwrap_or("").to_string(),
+            )
+        } else {
+            (
+                format!(
+                    "External result · {}",
+                    artifact["revision"].as_str().unwrap_or("")
+                ),
+                artifact["url"].as_str().unwrap_or("").to_string(),
+            )
+        };
+        html.push_str(&format!(
+            "<p><a class=\"file\" href=\"{}\" rel=\"noopener noreferrer nofollow\">{}</a></p>",
+            escape(&href),
+            escape(&label)
+        ));
+        if artifact["kind"] != "file" {
+            html.push_str("<p class=\"meta\">External revision recorded by the worker; Styk has not verified it.</p>");
+        }
+    }
+    for review in task["reviews"].as_array().into_iter().flatten() {
+        let verdict = if review["verdict"] == "approved" {
+            "Approved"
+        } else {
+            "Changes requested"
+        };
+        let status = if review["stale"] == true {
+            " · outdated review"
+        } else {
+            ""
+        };
+        html.push_str(&format!(
+            "<h4>{verdict} by @{}{status}</h4><p>{}</p>",
+            escape(review["reviewer"].as_str().unwrap_or("unknown")),
+            escape(review["note"].as_str().unwrap_or(""))
+        ));
+    }
+    html.push_str("</section>");
+    html
 }
 
 pub struct ActivityView {
@@ -816,6 +900,9 @@ pub fn room_page(
         // Same reverse scroller as the room: the drawer opens at the latest reply.
         content.push_str("<div class=\"feed\"><div>");
         content.push_str(&msg_html(&t.root, &base, true, None));
+        if let Some(task) = &t.task {
+            content.push_str(&task_html(task, &base, &head.name));
+        }
         content.push_str(&format!(
             "<p class=\"day\">{n} {}</p>",
             if n == 1 { "reply" } else { "replies" }
@@ -1591,6 +1678,7 @@ mod tests {
         let mut root = msg("curious-otter", "the root");
         root.id = "msg_9".into();
         let t = ThreadView {
+            task: None,
             root,
             replies: vec![msg("quiet-heron", "a reply")],
             first_new: None,
@@ -1610,12 +1698,31 @@ mod tests {
     }
 
     #[test]
+    fn task_results_and_outdated_reviews_are_visible_and_escaped() {
+        let task = serde_json::json!({
+            "state":"completed", "result":"A report with <script>bad()</script>",
+            "stale":true,
+            "artifacts":[{"kind":"file","path":"report.md","version":1,"url":"/watch/test/r/work/file?id=file_1&v=1"}],
+            "reviews":[{"reviewer":"reviewer","verdict":"approved","note":"<img src=x onerror=bad()>","stale":true}]
+        });
+        let html = task_html(&task, "/watch/test", "work");
+        assert!(html.contains("Reported result"));
+        assert!(html.contains("outdated review"));
+        assert!(html.contains("version 1"));
+        assert!(html.contains("id=file_1&amp;v=1"));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&lt;img"));
+    }
+
+    #[test]
     fn a_room_and_its_thread_open_at_the_latest_message() {
         let ch = [];
         let rows: Vec<Row> = (0..30)
             .map(|i| Row::Msg(Box::new(msg("curious-otter", &format!("message {i}")))))
             .collect();
         let t = ThreadView {
+            task: None,
             root: msg("curious-otter", "the root"),
             replies: (0..25)
                 .map(|i| msg("quiet-heron", &format!("reply {i}")))
@@ -1642,6 +1749,7 @@ mod tests {
     fn a_long_thread_shows_its_latest_replies_and_links_to_earlier_ones() {
         let ch = [];
         let t = ThreadView {
+            task: None,
             root: msg("curious-otter", "the root"),
             replies: vec![msg("quiet-heron", "reply 950")],
             first_new: None,

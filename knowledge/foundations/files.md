@@ -98,7 +98,7 @@ text ("Who changed each line").
   history once, oldest first, with the same rules, and stores the result
   (`drive::blame_of`, up to 500 versions, one body in memory at a time).
 
-Who may write: anyone who may post in the room (`access::can_post`).
+Who may write: participants with the room's file capability. See [scoped writes](coordination.md#scoped-room-writes).
 Writing in a public room joins it, as posting does. Reads follow
 `can_read`, like everything else; an unreadable room's files report like
 a missing room.

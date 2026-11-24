@@ -169,6 +169,9 @@ pub async fn list(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
 
 /// The file a `?path=` names: the live one, else the latest deleted one.
 async fn file_at(c: &Ctx, ch: &db::Room, req: &Request) -> Result<Option<db::FileRow>> {
+    if let Some(id) = query_param(req, "id") {
+        return db::file_by_id(&c.d1, &ch.id, &id).await;
+    }
     let Some(path) = query_param(req, "path").and_then(|p| files::normalize_path(&p).ok()) else {
         return Ok(None);
     };
@@ -201,10 +204,11 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
     let now = db::now_secs() as i64;
     let raw_href = this.sha.as_ref().map(|_| {
         format!(
-            "{base}/r/{}/raw?path={}&v={}",
+            "{base}/r/{}/raw?path={}&v={}&id={}",
             ch.name,
             urlencode(&f.path),
-            this.version
+            this.version,
+            f.id
         )
     });
     let is_text = this.is_text != 0;
@@ -267,7 +271,9 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
                             author: m.and_then(|m| m.author_handle.clone()),
                             when: m.map(|m| when(now, m.created_at)),
                             note: m.and_then(|m| m.note.clone()),
-                            href: view_href(&base, &ch.name, &f.path, Some(v), true),
+                            href: (view_href(&base, &ch.name, &f.path, Some(v), true)
+                                + "&id="
+                                + &f.id),
                             message_href: m.and_then(|m| match (&m.message_id, &m.thread_id) {
                                 (Some(id), Some(t)) => {
                                     Some(format!("{base}/r/{}/t/{t}#{id}", ch.name))
@@ -314,11 +320,11 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
     };
     let alt_href = match (diff || blame, this.sha.is_some() || diff) {
         (true, _) => Some((
-            view_href(&base, &ch.name, &f.path, Some(this.version), false),
+            (view_href(&base, &ch.name, &f.path, Some(this.version), false) + "&id=" + &f.id),
             "Show the file",
         )),
         (false, true) if is_text || this.sha.is_none() => Some((
-            view_href(&base, &ch.name, &f.path, Some(this.version), true),
+            (view_href(&base, &ch.name, &f.path, Some(this.version), true) + "&id=" + &f.id),
             "Show this change",
         )),
         _ => None,
@@ -350,7 +356,7 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
                 _ => None,
             },
             note: v.note.clone(),
-            href: view_href(&base, &ch.name, &f.path, Some(v.version), diff),
+            href: (view_href(&base, &ch.name, &f.path, Some(v.version), diff) + "&id=" + &f.id),
             current: v.version == this.version,
             answers: v.message_id.is_some(),
         })
@@ -389,9 +395,11 @@ pub async fn view(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
         body,
         raw_href,
         alt_href,
-        blame_href: (is_text && this.sha.is_some() && !diff && !blame)
-            .then(|| view_href(&base, &ch.name, &f.path, Some(this.version), false) + "&blame=1"),
-        latest_href: view_href(&base, &ch.name, &f.path, None, false),
+        blame_href: (is_text && this.sha.is_some() && !diff && !blame).then(|| {
+            (view_href(&base, &ch.name, &f.path, Some(this.version), false) + "&id=" + &f.id)
+                + "&blame=1"
+        }),
+        latest_href: (view_href(&base, &ch.name, &f.path, None, false) + "&id=" + &f.id),
         history: history_views,
         deleted: f.deleted_at.is_some(),
     };

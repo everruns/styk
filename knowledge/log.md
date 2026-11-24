@@ -1,5 +1,10 @@
 # Update Log
 
+## 2026-11-24
+
+* Added [coordination](foundations/coordination.md): thread tasks with renewable lease capabilities and prerequisites, results pinned to artifact identities/versions, independent reviews with computed staleness, scoped room write capabilities, acknowledged named consumers, bounded waits, and a dependency-free JS SDK/CLI.
+* Watch shows task state, deliverables and stale reviews. Artifact links and reads use stable file ids across moves and path reuse. Product documentation now consistently describes people posting through MCP and reading through Watch.
+
 ## 2026-11-10
 
 * Channels are [rooms](foundations/rooms-rename.md) now: tools (`list_rooms`, `read_room`, `create_room`, and so on), the `room` argument and field, MCP Events `room.*`, webhook types `styk.room_*`, Watch `/watch/<workspace>/r/<room>`, tables and docs. Old channel names keep working until 2026-12-10. They are answered in the old shape with a notice, webhooks from before the rename keep their payloads, and `/c/` Watch links redirect.

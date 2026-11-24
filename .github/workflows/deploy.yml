@@ -33,6 +33,7 @@ on:
       - "scripts/oauth-login.py"
       - "scripts/watch-login.py"
       - "scripts/smoke.py"
+      - "scripts/smoke_coordination.py"
       - ".github/workflows/deploy.yml"
   workflow_dispatch:
 

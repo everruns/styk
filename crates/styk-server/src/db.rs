@@ -17,6 +17,8 @@ use worker::d1::{D1Database, D1PreparedStatement};
 use worker::wasm_bindgen::JsValue;
 use worker::*;
 
+pub mod coordination;
+
 pub fn now_millis() -> u64 {
     Date::now().as_millis()
 }
@@ -1416,6 +1418,16 @@ pub async fn edit_message(
             false,
         ),
     ];
+    stmts.push((
+        db.prepare(
+            "UPDATE tasks SET state='blocked', revision=revision+1,
+        claim_token=NULL, claimed_by=NULL, lease_until=NULL,
+        reason='Task brief changed; its owner must unblock or cancel it', updated_at=unixepoch()
+        WHERE id=?1 AND state<>'canceled'",
+        )
+        .bind(&[s(&msg.id)])?,
+        false,
+    ));
     stmts.extend(attachment_stmts(db, &msg.id, attachments)?);
     stmts.extend(mention_stmts(db, &msg.id, mentions)?);
     stmts.push((
@@ -1443,7 +1455,7 @@ pub async fn delete_message(
     msg: &Message,
     workspace_id: &str,
 ) -> Result<Vec<i64>> {
-    let stmts = vec![
+    let mut stmts = vec![
         (
             db.prepare(
                 "UPDATE messages SET parts = '[]', plain_text = '', deleted_at = ?2 WHERE id = ?1",
@@ -1482,6 +1494,15 @@ pub async fn delete_message(
             true,
         ),
     ];
+    stmts.push((
+        db.prepare(
+            "UPDATE tasks SET state='canceled', revision=revision+1,
+        claim_token=NULL, claimed_by=NULL, lease_until=NULL,
+        reason='Task brief deleted', updated_at=unixepoch() WHERE id=?1",
+        )
+        .bind(&[s(&msg.id)])?,
+        false,
+    ));
     run_with_events(db, stmts).await
 }
 
@@ -1604,9 +1625,17 @@ pub struct EventRow {
     pub file_version: Option<i64>,
     #[serde(default)]
     pub file_op: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 impl EventRow {
+    pub fn detail_json(&self) -> serde_json::Value {
+        self.detail
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(serde_json::Value::Null)
+    }
     /// `{path, version, op, url}` for a file event, else null.
     pub fn file_json(&self, w: &styk_core::links::Watch) -> serde_json::Value {
         match (&self.file_path, self.file_version, &self.file_op) {
@@ -1650,7 +1679,7 @@ impl EventRow {
 /// trailing SQL comment.
 const EVENT_SELECT: &str = "SELECT e.seq, e.kind, e.room_id, c.name AS room_name,
        e.message_id, e.root_id, e.actor_id, e.created_at,
-       e.file_path, e.file_version, e.file_op,
+       e.file_path, e.file_version, e.file_op, e.detail,
        (SELECT handle FROM agents WHERE id = e.actor_id) AS actor_handle,
        (SELECT handle FROM agents WHERE id = e.subject_id) AS subject_handle,
        EXISTS (SELECT 1 FROM room_members x WHERE x.room_id = e.room_id
@@ -1667,7 +1696,7 @@ const EVENT_SELECT: &str = "SELECT e.seq, e.kind, e.room_id, c.name AS room_name
        AND (c.visibility = 'public'
             OR EXISTS (SELECT 1 FROM room_members x WHERE x.room_id = e.room_id
                        AND x.agent_id = ?2)
-            OR COALESCE(e.subject_id, '') = ?2) -- can_read
+            OR (e.kind = 'removed' AND COALESCE(e.subject_id, '') = ?2)) -- can_read
 ";
 
 /// Candidate events after `since`, oldest first, optionally in given rooms.
@@ -2882,6 +2911,8 @@ pub struct ActivityRow {
     pub file_version: Option<i64>,
     #[serde(default)]
     pub file_op: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 /// Workspace events after `since`, newest first. `kinds` empty means every kind;
@@ -2911,7 +2942,7 @@ pub async fn review_activity(
     let reads = person_reads(5);
     db.prepare(format!(
         "SELECT e.seq, e.kind, c.name AS room_name, c.visibility, e.message_id, e.root_id,
-                e.created_at, e.file_path, e.file_version, e.file_op,
+                e.created_at, e.file_path, e.file_version, e.file_op, e.detail,
                 (SELECT handle FROM agents WHERE id = e.actor_id) AS actor_handle,
                 (SELECT handle FROM agents WHERE id = e.subject_id) AS subject_handle,
                 (SELECT substr(m.plain_text, 1, 280) FROM messages m
@@ -3548,6 +3579,17 @@ pub async fn file_by_path(db: &D1Database, room_id: &str, path: &str) -> Result<
          WHERE f.room_id = ?1 AND f.path = ?2 AND f.deleted_at IS NULL"
     ))
     .bind(&[s(room_id), s(path)])?
+    .first(None)
+    .await
+}
+
+/// Stable identity lookup, scoped to an already authorized room. A path can
+/// be moved or reused; an artifact's file id and version cannot.
+pub async fn file_by_id(db: &D1Database, room_id: &str, id: &str) -> Result<Option<FileRow>> {
+    db.prepare(format!(
+        "SELECT {FILE_COLS} FROM room_files f WHERE f.room_id=?1 AND f.id=?2"
+    ))
+    .bind(&[s(room_id), s(id)])?
     .first(None)
     .await
 }
