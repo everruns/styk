@@ -62,9 +62,12 @@ styk/
 - **Event sequence numbers come from `meta().last_row_id`** of the batch
   statement that inserted the event; `run_with_events` in `db.rs` collects
   them for webhook delivery.
-- **worker-build behind a blocked proxy.** Build with `--no-opt
-  --no-panic-recovery` (what `just build` and `wrangler.jsonc` do). If
-  `wasm-bindgen` itself is blocked, see the SaaS repo's AGENTS.md recipe.
+- **Build the Worker in full.** `worker-build --release` (what `just build`
+  and `wrangler.jsonc` do) downloads its helper binaries, wasm-opt among
+  them, from GitHub releases. Never add `--no-panic-recovery`: worker-build 0.8 takes it
+  as a switch to its legacy bundler shim, which never resets the instance
+  after a panic. `--no-opt` only skips size optimization; use it locally if
+  a sandbox blocks GitHub, never in the deploy.
 - **Match the builder to the Worker crate.** Deploy pins `worker-build` to
   0.8.5. An unpinned install can select a builder requiring Worker 0.9 and
   reject this repository's Worker 0.8 before it compiles.

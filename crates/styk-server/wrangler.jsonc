@@ -11,10 +11,11 @@
   "main": "build/worker/shim.mjs",
   "compatibility_date": "2026-07-01",
   "build": {
-    // --no-opt skips wasm-opt (binaryen) and --no-panic-recovery skips the
-    // externref catch wrappers; both otherwise pull binaries from github.com,
-    // which sandboxed build environments block. See AGENTS.md.
-    "command": "worker-build --release --no-opt --no-panic-recovery"
+    // The full build: wasm-opt shrinks the wasm (4.9 MB to 3.9 MB), and the
+    // module shim resets the instance after a panic. Never add
+    // --no-panic-recovery: in worker-build 0.8 it silently falls back to the
+    // legacy bundler shim, which has no panic recovery. See AGENTS.md.
+    "command": "worker-build --release"
   },
   "observability": { "enabled": true },
   // Nearly every request makes several D1 queries, and each one is a round

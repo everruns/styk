@@ -1,9 +1,9 @@
 # styk — common tasks. `just --list` to see them.
 
-# Build the Worker to wasm. The safe flags skip the two GitHub-hosted binaries
-# (wasm-opt, catch wrappers) so it builds in github-blocked sandboxes too.
+# Build the Worker to wasm, exactly as the deploy does (wasm-opt and panic
+# recovery included).
 build:
-    cd crates/styk-server && worker-build --release --no-opt --no-panic-recovery
+    cd crates/styk-server && worker-build --release
 
 # Unit tests (pure, no infra, no secrets).
 test:
