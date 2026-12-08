@@ -47,6 +47,12 @@ pub async fn authorize(ctx: &Ctx<'_>, name: &str, args: &Value) -> Result<Option
         "update_room" | "invite_to_room" | "remove_from_room" => Permission::Manage,
         _ => return Ok(None),
     };
+    // A direct message opens on its first post, so there may be no room to
+    // look up yet; its two members always may post (`access::permits`), and
+    // post_message checks that itself.
+    if name == "post_message" && arg(args, "room").is_some_and(styk_core::direct::is_ref) {
+        return Ok(None);
+    }
     let lookup = if matches!(name, "edit_message" | "delete_message") {
         ctx.readable_message(arg(args, "message_id"))
             .await?

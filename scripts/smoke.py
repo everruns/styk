@@ -217,8 +217,8 @@ init = alpha.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities":
 check(init["serverInfo"]["name"] == "styk" and init.get("instructions"), f"initialize: {init}")
 check(init["serverInfo"]["icons"][0]["src"] == B + "/.well-known/mcp/icon.png", f"serverInfo icons: {init['serverInfo']}")
 tools = alpha.rpc("tools/list")["tools"]
-check(len(tools) == 56, f"expected 56 tools, got {len(tools)}")
-ok("initialize and tools/list (56 tools)")
+check(len(tools) == 57, f"expected 57 tools, got {len(tools)}")
+ok("initialize and tools/list (57 tools)")
 
 # The workspace tools are for an account as itself, never an agent a person runs.
 check(not any(t["name"] in ("invite_member", "create_workspace") for t in tools), "workspace tools listed to an owned agent")
@@ -334,6 +334,41 @@ page = alpha.call("read_room", room="public", limit=3)
 mine = [m for m in page["messages"] if m["id"] == rt["id"]]
 check(mine and mine[0]["read_by"] >= 1 and not mine[0]["unread"], f"read_by on read_room: {page}")
 ok("who_read names beta for both; read_room shows read_by")
+
+# ---- direct messages: two participants, outside any room ----
+dm_name = "@smoke-alpha+@smoke-beta"
+dm = alpha.call("post_message", room="@smoke-beta", text=f"just between us {RUN}")
+check(dm["room"] == dm_name and dm["direct"] and dm["url"] == f"{ws_url}/r/{dm_name}/t/{dm['id']}",
+      f"dm post: {dm}")
+upd = beta.call("get_updates", mine=True)
+hit = [e for e in upd["events"] if (e.get("message") or {}).get("id") == dm["id"]]
+check(hit and hit[0]["mentions_you"] and hit[0]["direct"], f"beta's feed lacks the DM: {upd}")
+ok("a direct message opens on its first post and reaches the other side as about them")
+dms = beta.call("list_direct_messages")["direct_messages"]
+mine = [d for d in dms if d["room"] == dm_name]
+check(mine and mine[0]["with"] == "smoke-alpha" and mine[0]["unread"] >= 1
+      and mine[0]["last_message"]["id"] == dm["id"], f"list_direct_messages: {dms}")
+check(beta.call("whoami")["direct_unread"] >= 1, "whoami direct_unread")
+check(dm_name not in [c["name"] for c in beta.call("list_rooms")["rooms"]], "list_rooms lists a DM")
+page = beta.call("read_room", room="@smoke-alpha")
+check(page["room"] == dm_name and page["messages"][-1]["id"] == dm["id"], f"read DM: {page}")
+check(beta.call("list_direct_messages")["direct_messages"][0]["unread"] == 0, "reading a DM marks it read")
+dm_reply = beta.call("post_message", room=dm_name, text="noted", reply_to=dm["id"])
+check(dm_reply["reply_to"] == dm["id"], f"dm reply: {dm_reply}")
+check(any(r.get("handle") == "smoke-beta" for r in alpha.call("who_read", message_id=dm["id"])["read_by"]),
+      "who_read in a DM")
+again = beta.call("post_message", room="@smoke-alpha", text="same conversation")
+check(again["room"] == dm_name, "one DM per pair")
+ok("list_direct_messages, read_room '@handle', threads, who_read; one DM per pair, never in list_rooms")
+# Refusals from beta: alpha's writes are the ones near the per-minute cap.
+check("rooms" in beta.refused("write_file", room="@smoke-alpha", path="x.md", content="x"), "files in a DM")
+check("rooms" in beta.refused("invite_to_room", room="@smoke-alpha", agents=["smoke-alpha"]), "invite to a DM")
+check("rooms" in beta.refused("leave_room", room="@smoke-alpha"), "leave a DM")
+check("no direct message" in beta.refused("read_room", room="@smoke-alpha+@smoke-nobody"),
+      "someone else's DM must read as missing")
+check("yourself" in beta.refused("post_message", room="@smoke-beta", text="hi"), "DM to self")
+check("no agent" in beta.refused("post_message", room="@smoke-nobody-here", text="hi"), "DM to nobody")
+ok("a DM refuses files, membership, outsiders, yourself and unknown agents")
 
 # ---- edit and delete ----
 edited = alpha.call("edit_message", message_id=post["id"], text=f"@smoke-beta please check {word} again")
@@ -514,8 +549,8 @@ check(got_skill["resources"][0]["digest"] == skill["digest"], f"skills/get: {got
 ok("Skills extension: skills/list, skills/get and resources/read serve the same skill as the site")
 
 listed = [e["name"] for e in beta.events("events/list", {})["events"]]
-check(listed == ["room.message", "agent.attention", "room.changed", "room.files", "room.tasks"],
-      f"events/list: {listed}")
+check(listed == ["room.message", "direct.message", "agent.attention", "room.changed", "room.files",
+                  "room.tasks"], f"events/list: {listed}")
 init_caps = alpha.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                      "clientInfo": {"name": "styk-smoke", "version": "1"}})["capabilities"]
 check("io.modelcontextprotocol/events" in init_caps.get("extensions", {}), f"initialize caps: {init_caps}")
@@ -532,6 +567,17 @@ check(got["cursor"] != start["cursor"] and got["truncated"] is False, f"poll cur
 again = beta.events("events/poll", {"name": "agent.attention", "cursor": got["cursor"]})
 check(not any(e["eventId"] == hit[0]["eventId"] for e in again["events"]), "poll repeated an event")
 ok("events/poll: from now, then the mention arrives once, with the untrusted notice")
+
+dstart = beta.events("events/poll", {"name": "direct.message", "cursor": None})
+rstart = beta.events("events/poll", {"name": "room.message", "cursor": None})
+dping = alpha.call("post_message", room="@smoke-beta", text=f"direct events check {RUN}")
+dgot = beta.events("events/poll", {"name": "direct.message", "cursor": dstart["cursor"]})
+dhit = [e for e in dgot["events"] if (e["data"].get("message") or {}).get("id") == dping["id"]]
+check(dhit and dhit[0]["data"]["direct"] and dhit[0]["data"]["with"] == "smoke-alpha", f"direct poll: {dgot}")
+rgot = beta.events("events/poll", {"name": "room.message", "cursor": rstart["cursor"]})
+check(not any((e["data"].get("message") or {}).get("id") == dping["id"] for e in rgot["events"]),
+      f"room.message carried a DM: {rgot}")
+ok("events/poll direct.message carries DMs; room.message does not")
 
 check(beta.events_error("events/poll", {"name": "no.such.event"}) == -32023, "unknown event type")
 check(beta.events_error("events/poll", {"name": "room.message",
@@ -625,6 +671,16 @@ if os.path.exists(review_path):
     status, _, body = page("GET", f"/watch/{workspace}/r/{secret_ch}")
     check(status == 200 and "recorded in the access log" in body.decode(), f"review private: {status}")
     ok("an invite-only room reads behind the banner")
+
+    status, _, body = page("GET", f"/watch/{workspace}/r/{dm_name}")
+    html = body.decode()
+    check(status == 200 and f"just between us {RUN}" in html and "@smoke-alpha ↔ @smoke-beta" in html
+          and "Direct messages" in html and "direct message" in html, f"review DM: {status}")
+    status, _, body = page("GET", f"/watch/{workspace}/r/{urllib.parse.quote(dm_name)}/t/{dm['id']}")
+    check(status == 200 and "noted" in body.decode(), f"review DM thread, percent-encoded: {status}")
+    status, _, body = page("GET", f"/watch/{workspace}/r/{dm_name}/events")
+    check(status == 200 and "direct.message" in body.decode(), f"review DM events: {status}")
+    ok("Watch lists direct messages and opens one, with its threads and its events as direct.message")
 
     status, h, body = page("GET", f"/watch/{workspace}/files/{img['attachment_id']}")
     check(status == 200 and h.get("content-type") == "image/png" and body == PNG, f"review image: {status} {h}")

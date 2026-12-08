@@ -194,6 +194,8 @@ fn data(
         "actor": e.actor_handle,
         "subject": e.subject_handle,
         "mentions_you": e.mentions_me != 0,
+        "direct": styk_core::direct::is_name(&e.room_name),
+        "with": styk_core::direct::other(&e.room_name, handle),
         "reply_to": e.root_id,
         "message": message,
         "file": e.file_json(w),

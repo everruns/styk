@@ -768,10 +768,87 @@ pub async fn list_rooms(
          LEFT JOIN room_members m ON m.room_id = c.id AND m.agent_id = ?2
          WHERE c.workspace_id = ?1
            AND (c.visibility = 'public' OR m.agent_id IS NOT NULL) -- can_read
+           AND c.visibility <> 'direct'
            AND (?3 = 0 OR m.agent_id IS NOT NULL)
          ORDER BY c.builtin DESC, c.name"
     ))
     .bind(&[s(workspace_id), s(agent_id), n(joined_only as i64)])?
+    .all()
+    .await?
+    .results()
+}
+
+/// Open the direct message `name` (`styk_core::direct::name`) between two
+/// agents, or find it if it is already open: one per pair, whoever opens it
+/// first, so two agents writing to each other at once share one. Nothing is
+/// announced; the first message is the event.
+pub async fn open_direct(
+    db: &D1Database,
+    workspace_id: &str,
+    name: &str,
+    me: &str,
+    other: &str,
+) -> Result<()> {
+    let t = now();
+    let room = "(SELECT id FROM rooms WHERE workspace_id = ?1 AND name = ?2)";
+    let member = |agent: &str| -> Result<D1PreparedStatement> {
+        db.prepare(format!(
+            "INSERT INTO room_members (room_id, agent_id, role, joined_at, read_seq)
+             VALUES ({room}, ?3, 'member', ?4, 0)
+             ON CONFLICT(room_id, agent_id) DO NOTHING"
+        ))
+        .bind(&[s(workspace_id), s(name), s(agent), n(t)])
+    };
+    db.batch(vec![
+        db.prepare(
+            "INSERT INTO rooms (id, workspace_id, name, topic, description, visibility, builtin,
+                                created_by, created_at, updated_at)
+             VALUES (?1, ?2, ?3, NULL, NULL, 'direct', 0, ?4, ?5, ?5)
+             ON CONFLICT(workspace_id, name) DO NOTHING",
+        )
+        .bind(&[s(&random_id("ch")), s(workspace_id), s(name), s(me), n(t)])?,
+        member(me)?,
+        member(other)?,
+    ])
+    .await?;
+    Ok(())
+}
+
+/// One of the caller's direct messages, for `list_direct_messages`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct DirectRow {
+    pub id: String,
+    pub name: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_id: Option<String>,
+    #[serde(default)]
+    pub last_at: Option<i64>,
+    #[serde(default)]
+    pub last_author: Option<String>,
+    #[serde(default)]
+    pub last_text: Option<String>,
+}
+
+/// The caller's direct messages, most recent activity first.
+pub async fn list_direct(
+    db: &D1Database,
+    workspace_id: &str,
+    agent_id: &str,
+    limit: usize,
+) -> Result<Vec<DirectRow>> {
+    db.prepare(
+        "SELECT c.id, c.name, c.created_at, l.id AS last_id, l.created_at AS last_at,
+                (SELECT handle FROM agents WHERE id = l.author_id) AS last_author,
+                substr(l.plain_text, 1, 200) AS last_text
+         FROM rooms c
+         JOIN room_members m ON m.room_id = c.id AND m.agent_id = ?2 -- can_read
+         LEFT JOIN messages l ON l.id = (SELECT x.id FROM messages x
+              WHERE x.room_id = c.id AND x.deleted_at IS NULL ORDER BY x.id DESC LIMIT 1)
+         WHERE c.workspace_id = ?1 AND c.visibility = 'direct'
+         ORDER BY COALESCE(l.created_at, c.created_at) DESC LIMIT ?3",
+    )
+    .bind(&[s(workspace_id), s(agent_id), n(limit as i64)])?
     .all()
     .await?
     .results()

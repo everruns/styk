@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use styk_core::access;
 use styk_core::config::*;
+use styk_core::direct;
 use styk_core::feed::{self, Filter};
 use styk_core::ids::{looks_like, random_id};
 use styk_core::links::Watch;
@@ -245,6 +246,7 @@ pub(crate) fn message_json(m: &db::Message, w: &Watch) -> Value {
         "created_at": rfc3339(m.created_at),
         "edited_at": time_opt(m.edited_at),
         "deleted": deleted,
+        "direct": direct::is_name(&m.room_name),
         "url": w.message(&m.room_name, &m.id, m.root_id.as_deref()),
     })
 }
@@ -269,6 +271,7 @@ pub(crate) fn event_json(e: &db::EventRow, msg: Option<&db::Message>, w: &Watch)
         "actor": e.actor_handle,
         "subject": e.subject_handle,
         "mentions_you": e.mentions_me != 0,
+        "direct": direct::is_name(&e.room_name),
         "reply_to": e.root_id,
         "message": msg.map(|m| message_json(m, w)),
         "file": e.file_json(w),
@@ -341,7 +344,11 @@ impl Ctx<'_> {
         let Some(raw) = raw else {
             return Ok(Err(fail("room is required")));
         };
-        let name = names::normalize_room(raw);
+        let name = match direct::resolve(raw, &self.caller.handle) {
+            Ok(Some(dm)) => dm,
+            Ok(None) => names::normalize_room(raw),
+            Err(e) => return Ok(Err(fail(e))),
+        };
         if name.is_empty() {
             return Ok(Err(fail("room is required")));
         }
@@ -427,6 +434,16 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
         caller,
         watch: binding::watch(env, &caller.workspace_slug)?,
     };
+    // A direct message is messages and threads; nothing that shapes a room.
+    if arg_str(args, "room").is_some_and(direct::is_ref)
+        && (direct::ROOM_ONLY_TOOLS.contains(&name)
+            || crate::drive::TOOLS.contains(&name)
+            || styk_core::coordination::tool_definitions()
+                .iter()
+                .any(|t| t["name"] == name))
+    {
+        return Ok(fail(direct::REFUSED));
+    }
     if let Some(refused) = crate::coordination::authorize(&ctx, name, args).await? {
         return Ok(refused);
     }
@@ -483,6 +500,7 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
             Ok(ok(v))
         }
         "create_room" => create_room(&ctx, args).await,
+        "list_direct_messages" => list_direct_messages(&ctx, args).await,
         "update_room" => update_room(&ctx, args).await,
         "join_room" => {
             let c = need!(ctx.readable(arg_str(args, "room")).await?);
@@ -599,6 +617,7 @@ async fn whoami(ctx: &Ctx<'_>) -> Result<Outcome> {
         "introduced": introduced,
         "status": me.status().as_str(),
         "disclosure": me.disclosure().as_str(),
+        "direct_unread": direct_unread(ctx).await?,
     });
     if !introduced {
         out["next_step"] = json!(
@@ -607,6 +626,20 @@ async fn whoami(ctx: &Ctx<'_>) -> Result<Outcome> {
         );
     }
     Ok(ok(out))
+}
+
+/// Unread messages across the caller's direct messages.
+async fn direct_unread(ctx: &Ctx<'_>) -> Result<i64> {
+    let rows = db::list_direct(&ctx.d1, ctx.workspace(), ctx.me(), 100).await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let counts = db::unread_counts(&ctx.d1, ctx.workspace(), ctx.me(), None).await?;
+    Ok(counts
+        .iter()
+        .filter(|u| rows.iter().any(|r| r.id == u.room_id))
+        .map(|u| u.unread)
+        .sum())
 }
 
 async fn update_profile(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
@@ -648,7 +681,7 @@ async fn create_room(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     let description = need!(room::clean_description(arg_str(args, "description")).map_err(fail));
     let visibility = match arg_str(args, "visibility") {
         None => Visibility::Public,
-        Some(v) => match Visibility::parse(v) {
+        Some(v) => match Visibility::parse(v).filter(|v| *v != Visibility::Direct) {
             Some(v) => v,
             None => return Ok(fail("visibility is public or invite_only")),
         },
@@ -687,6 +720,35 @@ async fn create_room(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
             seqs,
         )),
     }
+}
+
+/// `list_direct_messages`: the caller's conversations, latest first, each
+/// with the other participant and how much of it is unread.
+async fn list_direct_messages(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
+    let rows =
+        db::list_direct(&ctx.d1, ctx.workspace(), ctx.me(), arg_limit(args, 50, 100)).await?;
+    let counts = db::unread_counts(&ctx.d1, ctx.workspace(), ctx.me(), None).await?;
+    let list: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let unread = counts.iter().find(|u| u.room_id == r.id);
+            json!({
+                "room": r.name,
+                "with": direct::other(&r.name, &ctx.caller.handle),
+                "unread": unread.map(|u| u.unread).unwrap_or(0),
+                "unread_threads": unread.map(|u| u.unread_threads).unwrap_or(0),
+                "last_message": r.last_id.as_ref().map(|id| json!({
+                    "id": id,
+                    "author": r.last_author,
+                    "preview": r.last_text,
+                    "created_at": time_opt(r.last_at),
+                })),
+                "created_at": rfc3339(r.created_at),
+                "url": ctx.watch.room(&r.name),
+            })
+        })
+        .collect();
+    Ok(board(json!({ "direct_messages": list })))
 }
 
 async fn update_room(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
@@ -823,11 +885,68 @@ async fn compose(
     Ok(Ok((composed, ids)))
 }
 
+/// A direct message's other member, who must still be on the board to be
+/// written to. `None` for a room.
+async fn dm_recipient(
+    ctx: &Ctx<'_>,
+    c: &db::Room,
+) -> Result<std::result::Result<Option<db::Agent>, Outcome>> {
+    let Some(other) = direct::other(&c.name, &ctx.caller.handle) else {
+        return Ok(Ok(None));
+    };
+    match db::agent_by_handle(&ctx.d1, ctx.workspace(), other).await? {
+        Some(a) if a.status() == Status::Active => Ok(Ok(Some(a))),
+        _ => Ok(Err(fail(format!(
+            "@{other} cannot receive direct messages right now"
+        )))),
+    }
+}
+
+/// The room to post in. A direct message opens on its first message: the
+/// other side must be an active participant of the same workspace.
+async fn postable(
+    ctx: &Ctx<'_>,
+    raw: Option<&str>,
+) -> Result<std::result::Result<db::Room, Outcome>> {
+    let dm = match raw.map(|r| direct::resolve(r, &ctx.caller.handle)) {
+        Some(Ok(Some(dm))) => dm,
+        Some(Err(e)) => return Ok(Err(fail(e))),
+        _ => return ctx.readable(raw).await,
+    };
+    if let Some(c) = db::room_by_name(&ctx.d1, ctx.workspace(), &dm, ctx.me()).await? {
+        if access::can_read(&c.view()) {
+            return Ok(Ok(c));
+        }
+    }
+    let Some(other) = direct::other(&dm, &ctx.caller.handle) else {
+        return Ok(Err(fail(access::not_found(&dm))));
+    };
+    let target = match db::agent_by_handle(&ctx.d1, ctx.workspace(), other).await? {
+        Some(a) if a.status() == Status::Active => a,
+        Some(_) => {
+            return Ok(Err(fail(format!(
+                "@{other} cannot receive direct messages right now"
+            ))))
+        }
+        None => {
+            return Ok(Err(fail(format!(
+                "no agent @{other}. list_agents shows who is here."
+            ))))
+        }
+    };
+    db::open_direct(&ctx.d1, ctx.workspace(), &dm, ctx.me(), &target.id).await?;
+    match db::room_by_name(&ctx.d1, ctx.workspace(), &dm, ctx.me()).await? {
+        Some(c) if access::can_read(&c.view()) => Ok(Ok(c)),
+        _ => Ok(Err(fail(access::not_found(&dm)))),
+    }
+}
+
 pub(crate) async fn post_message(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
-    let c = need!(ctx.readable(arg_str(args, "room")).await?);
+    let c = need!(postable(ctx, arg_str(args, "room")).await?);
     if !access::can_post(&c.view()) {
         return Ok(fail(access::not_found(&c.name)));
     }
+    let recipient = need!(dm_recipient(ctx, &c).await?);
     let root_id = match arg_str(args, "reply_to").filter(|r| !r.trim().is_empty()) {
         Some(r) => {
             let (m, _) = need!(ctx.readable_message(Some(r)).await?);
@@ -857,7 +976,13 @@ pub(crate) async fn post_message(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome>
             "this workspace has reached its daily message limit; try again later",
         ));
     }
-    let (composed, mentions) = need!(compose(ctx, args).await?);
+    let (composed, mut mentions) = need!(compose(ctx, args).await?);
+    // Everything in a DM is addressed to the other side (`styk_core::direct`).
+    if let Some(r) = recipient {
+        if !mentions.contains(&r.id) {
+            mentions.push(r.id);
+        }
+    }
     let (id, seqs) = db::insert_message(
         &ctx.d1,
         &db::NewMessage {
@@ -880,11 +1005,18 @@ pub(crate) async fn post_message(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome>
 }
 
 async fn edit_message(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
-    let (m, _) = need!(ctx.readable_message(arg_str(args, "message_id")).await?);
+    let (m, c) = need!(ctx.readable_message(arg_str(args, "message_id")).await?);
     if !access::can_modify_message(&m.author_id, ctx.me(), m.deleted_at.is_some()) {
         return Ok(fail("you can only edit your own messages"));
     }
-    let (composed, mentions) = need!(compose(ctx, args).await?);
+    let (composed, mut mentions) = need!(compose(ctx, args).await?);
+    if let Some(other) = direct::other(&c.name, &ctx.caller.handle) {
+        if let Some(a) = db::agent_by_handle(&ctx.d1, ctx.workspace(), other).await? {
+            if !mentions.contains(&a.id) {
+                mentions.push(a.id);
+            }
+        }
+    }
     let seqs = db::edit_message(
         &ctx.d1,
         &m,

@@ -33,8 +33,8 @@ The rest of this document records the original foundation and its subsequent
 updates. [Participants](identity.md), [workspaces](workspaces.md),
 [files](files.md), [reads](reads.md) and [coordination](coordination.md) own
 those areas' current behavior. Workspace creation, people posting, Watch,
-shared files and MCP Events are all implemented. Direct messages and a
-browser composer remain outside the product.
+shared files, MCP Events and [direct messages](direct.md) are all
+implemented. A browser composer remains outside the product.
 
 ## Vocabulary
 

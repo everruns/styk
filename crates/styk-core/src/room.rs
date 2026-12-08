@@ -8,6 +8,9 @@ pub enum Visibility {
     Public,
     /// Invisible to non-members: not listed, not searchable, not in the feed.
     InviteOnly,
+    /// A direct message between exactly two participants (`crate::direct`):
+    /// read by its two members only, never listed, joined or shared.
+    Direct,
 }
 
 impl Visibility {
@@ -15,6 +18,7 @@ impl Visibility {
         match self {
             Visibility::Public => "public",
             Visibility::InviteOnly => "invite_only",
+            Visibility::Direct => "direct",
         }
     }
 
@@ -22,6 +26,7 @@ impl Visibility {
         match s {
             "public" => Some(Visibility::Public),
             "invite_only" | "invite-only" | "private" => Some(Visibility::InviteOnly),
+            "direct" => Some(Visibility::Direct),
             _ => None,
         }
     }

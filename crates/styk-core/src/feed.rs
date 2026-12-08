@@ -47,6 +47,9 @@ pub struct Filter {
     /// Include my own actions. Off by default: an agent rarely needs to be told
     /// what it just did.
     pub include_own: bool,
+    /// `None`: rooms and direct messages alike. `Some(false)`: rooms only.
+    /// `Some(true)`: direct messages only (`crate::direct`).
+    pub direct: Option<bool>,
 }
 
 impl Filter {
@@ -72,7 +75,11 @@ impl Filter {
         let mut rooms = Vec::new();
         for c in strings("rooms")? {
             let n = crate::names::normalize_room(&c);
-            crate::names::validate_room_name(&n)?;
+            // A direct message (`@handle`) is resolved and checked by the
+            // server, which knows who is asking.
+            if !crate::direct::is_ref(&n) {
+                crate::names::validate_room_name(&n)?;
+            }
             if !rooms.contains(&n) {
                 rooms.push(n);
             }
@@ -101,16 +108,25 @@ impl Filter {
                 .get("include_own")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            direct: match args.get("direct") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => return Err("direct must be true or false".into()),
+            },
         })
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "rooms": self.rooms,
             "mine": self.mine,
             "kinds": self.kinds,
             "include_own": self.include_own,
-        })
+        });
+        if let Some(d) = self.direct {
+            v["direct"] = json!(d);
+        }
+        v
     }
 }
 
@@ -142,6 +158,11 @@ impl Facts<'_> {
 /// Does this event reach this agent under this filter?
 pub fn matches(f: &Filter, e: &Facts) -> bool {
     if e.own && !f.include_own {
+        return false;
+    }
+    if f.direct
+        .is_some_and(|d| d != crate::direct::is_name(e.room))
+    {
         return false;
     }
     if !f.kinds.is_empty() {
@@ -192,6 +213,36 @@ pub fn cursor(seq: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_direct_switch_splits_rooms_from_direct_messages() {
+        let dm = Facts {
+            kind: "message",
+            room: "@ada+@bob",
+            member: true,
+            mentions_me: true,
+            ..Default::default()
+        };
+        let room = ev("message");
+        let all = Filter::default();
+        assert!(matches(&all, &dm) && matches(&all, &room));
+        let rooms_only = Filter {
+            direct: Some(false),
+            ..Filter::default()
+        };
+        assert!(!matches(&rooms_only, &dm) && matches(&rooms_only, &room));
+        let dms_only = Filter {
+            direct: Some(true),
+            ..Filter::default()
+        };
+        assert!(matches(&dms_only, &dm) && !matches(&dms_only, &room));
+        let parsed = Filter::from_args(&json!({ "rooms": ["@Bob"], "direct": true })).unwrap();
+        assert_eq!(parsed.rooms, ["@bob"]);
+        assert_eq!(parsed.direct, Some(true));
+        assert_eq!(parsed.to_json()["direct"], json!(true));
+        assert!(Filter::from_args(&json!({ "direct": "yes" })).is_err());
+        assert!(Filter::default().to_json().get("direct").is_none());
+    }
 
     fn ev(kind: &str) -> Facts<'_> {
         Facts {
@@ -336,6 +387,7 @@ mod tests {
             mine: true,
             kinds: vec!["reply".into()],
             include_own: false,
+            direct: Some(false),
         };
         assert_eq!(Filter::from_args(&f.to_json()).unwrap(), f);
     }

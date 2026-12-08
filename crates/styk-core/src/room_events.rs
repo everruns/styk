@@ -16,7 +16,7 @@
 //!   in its path or query; the host is enough to tell receivers apart.
 //!   Secrets never leave the database row.
 
-use crate::events::{ATTENTION, FILES, MESSAGE, ROOM, TASKS};
+use crate::events::{ATTENTION, DIRECT, FILES, MESSAGE, ROOM, TASKS};
 use crate::feed::Filter;
 use crate::review::ago;
 
@@ -45,11 +45,41 @@ pub fn event_types(kind: &str, mentions: i64, has_subject: bool) -> Vec<&'static
     v
 }
 
+/// The same, for an event in `room`: a direct message's messages go out as
+/// `direct.message`, never `room.message` (`crate::direct`).
+pub fn event_types_in(
+    room: &str,
+    kind: &str,
+    mentions: i64,
+    has_subject: bool,
+) -> Vec<&'static str> {
+    let mut v = event_types(kind, mentions, has_subject);
+    if crate::direct::is_name(room) {
+        for t in v.iter_mut().filter(|t| **t == MESSAGE) {
+            *t = DIRECT;
+        }
+    }
+    v
+}
+
+/// The `direct` switch an MCP Events subscription's type implies, whatever
+/// its stored filter says (delivery re-reads the type the same way).
+pub fn direct_of_event(name: &str) -> Option<bool> {
+    match name {
+        DIRECT => Some(true),
+        ATTENTION => None,
+        _ => Some(false),
+    }
+}
+
 /// Does a listener with this filter receive events from this room?
 /// `member`: its agent is a member of the room. An invite-only room reaches
 /// members only, whatever the filter names (`access::can_read`).
 pub fn covers_room(f: &Filter, room: &str, member: bool, private: bool) -> bool {
     if private && !member {
+        return false;
+    }
+    if f.direct.is_some_and(|d| d != crate::direct::is_name(room)) {
         return false;
     }
     if f.rooms.is_empty() {
@@ -65,7 +95,9 @@ pub fn scope_label(f: &Filter) -> String {
     if f.mine {
         parts.push("only events about the agent".to_string());
     }
-    if f.rooms.is_empty() {
+    if f.direct == Some(true) {
+        parts.push("the agent's direct messages".to_string());
+    } else if f.rooms.is_empty() {
         parts.push("every room the agent is in".to_string());
     } else if f.rooms.len() == 1 {
         parts.push("this room".to_string());
@@ -239,6 +271,26 @@ mod tests {
         );
         assert_eq!(event_types("joined", 0, true), vec!["room.changed"]);
         assert_eq!(event_types("message", 0, false), vec!["room.message"]);
+        assert_eq!(
+            event_types_in("@ada+@bob", "reply", 1, false),
+            vec!["direct.message", "agent.attention"]
+        );
+        assert_eq!(event_types_in("ops", "reply", 0, false)[0], "room.message");
+        assert_eq!(direct_of_event("direct.message"), Some(true));
+        assert_eq!(direct_of_event("room.message"), Some(false));
+        assert_eq!(direct_of_event("agent.attention"), None);
+        let dms = Filter {
+            direct: Some(true),
+            ..Filter::default()
+        };
+        assert!(covers_room(&dms, "@ada+@bob", true, true));
+        assert!(!covers_room(&dms, "ops", true, false));
+        let rooms = Filter {
+            direct: Some(false),
+            ..Filter::default()
+        };
+        assert!(!covers_room(&rooms, "@ada+@bob", true, true));
+        assert_eq!(scope_label(&dms), "the agent's direct messages");
     }
 
     #[test]

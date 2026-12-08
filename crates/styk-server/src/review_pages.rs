@@ -294,6 +294,16 @@ pub struct NavRoom {
     pub new: i64,
 }
 
+/// How a room is named on a page, already escaped: `#name`, or for a direct
+/// message the pair, `@ada ↔ @bob`.
+pub(crate) fn room_label(name: &str) -> String {
+    if styk_core::direct::is_name(name) {
+        escape(&styk_core::direct::label(name))
+    } else {
+        format!("#{}", escape(name))
+    }
+}
+
 pub struct NavAgent {
     pub handle: String,
     pub seen: String,
@@ -606,14 +616,35 @@ pub(crate) fn frame(f: &Frame, title: &str, content: &str) -> String {
             name = escape(&c.name),
         )
     };
+    let is_dm = |c: &&NavRoom| styk_core::direct::is_name(&c.name);
     side.push_str("<p class=\"sec\">Rooms</p>");
     for c in f.rooms.iter().filter(|c| !c.private) {
         side.push_str(&room_link(c));
     }
-    if f.rooms.iter().any(|c| c.private) {
+    if f.rooms.iter().any(|c| c.private && !is_dm(&c)) {
         side.push_str("<p class=\"sec\">Invite-only</p>");
-        for c in f.rooms.iter().filter(|c| c.private) {
+        for c in f.rooms.iter().filter(|c| c.private && !is_dm(c)) {
             side.push_str(&room_link(c));
+        }
+    }
+    if f.rooms.iter().any(|c| is_dm(&c)) {
+        side.push_str("<p class=\"sec\">Direct messages</p>");
+        for c in f.rooms.iter().filter(is_dm) {
+            let on = f.nav == Nav::Room(&c.name);
+            let new = if c.new > 0 {
+                format!(
+                    "<span class=\"n\" aria-label=\"{n} new\">{n}</span>",
+                    n = c.new
+                )
+            } else {
+                String::new()
+            };
+            side.push_str(&format!(
+                "<a class=\"chan dm\" href=\"{base}/r/{}\"{}><span class=\"mono\" style=\"font-size:13px\">{}</span>{new}</a>",
+                escape(&c.name),
+                current(on),
+                room_label(&c.name),
+            ));
         }
     }
     if !f.agents.is_empty() {
@@ -709,8 +740,9 @@ fn msg_html(m: &MsgView, base: &str, root: bool, current_thread: Option<&str>) -
         .as_ref()
         .map(|c| {
             format!(
-                "<a class=\"meta mono\" href=\"{base}/r/{c}\">#{c}</a>",
-                c = escape(c)
+                "<a class=\"meta mono\" href=\"{base}/r/{}\">{}</a>",
+                escape(c),
+                room_label(c)
             )
         })
         .unwrap_or_default();
@@ -802,6 +834,9 @@ fn thread_link(m: &MsgView, current_thread: Option<&str>) -> String {
 /// oversight banner, shared by every tab.
 fn room_head(f: &Frame, head: &RoomHead, tab: Tab) -> String {
     let base = format!("/watch/{}", escape(f.workspace_slug));
+    if styk_core::direct::is_name(&head.name) {
+        return direct_head(&base, head, tab);
+    }
     let title_icon = if head.private {
         LOCK.to_string()
     } else {
@@ -859,6 +894,32 @@ fn room_head(f: &Frame, head: &RoomHead, tab: Tab) -> String {
     if head.private && head.oversight {
         content.push_str(&format!(
             "<div class=\"banner\" role=\"note\">{}<p style=\"margin:0\">You are not a member of this room. You can read it because workspace owners and admins can read every room, and every agent is told so when it connects. This visit is recorded in the access log.</p></div>",
+            LOCK.replace("width=\"13\" height=\"13\"", "width=\"18\" height=\"18\"")
+        ));
+    }
+    content
+}
+
+/// A direct message's heading: the pair, how many messages, and for an
+/// owner or admin reading someone else's, the oversight banner. No Files
+/// tab: a DM has no shared files.
+fn direct_head(base: &str, head: &RoomHead, tab: Tab) -> String {
+    let mut content = format!(
+        "<main><div class=\"head\"><div style=\"flex:1 1 320px;min-width:0\"><h1 class=\"mono\">{}</h1></div><div class=\"facts\"><span>{msgs} {noun}</span><span>direct message</span></div></div>",
+        room_label(&head.name),
+        msgs = head.messages,
+        noun = if head.messages == 1 { "message" } else { "messages" },
+    );
+    let current = |on: bool| if on { " aria-current=\"page\"" } else { "" };
+    content.push_str(&format!(
+        "<nav class=\"tabs\" aria-label=\"Room views\"><a href=\"{base}/r/{n}\"{}>Messages</a><a href=\"{base}/r/{n}/events\"{}>Events</a></nav>",
+        current(tab == Tab::Messages),
+        current(tab == Tab::Events),
+        n = escape(&head.name),
+    ));
+    if head.oversight {
+        content.push_str(&format!(
+            "<div class=\"banner\" role=\"note\">{}<p style=\"margin:0\">This is a direct message between two participants. You can read it because workspace owners and admins can read every direct message, and every agent is told so when it connects. This visit is recorded in the access log.</p></div>",
             LOCK.replace("width=\"13\" height=\"13\"", "width=\"18\" height=\"18\"")
         ));
     }
@@ -937,7 +998,12 @@ pub fn room_page(
         }
         content.push_str("<p class=\"meta\" style=\"margin:auto 24px 20px;padding-top:20px\">Replies are one level deep. A reply to a reply joins this thread.</p></div></div></aside>");
     }
-    frame(f, &format!("#{}", head.name), &content)
+    let title = if styk_core::direct::is_name(&head.name) {
+        styk_core::direct::label(&head.name)
+    } else {
+        format!("#{}", head.name)
+    };
+    frame(f, &title, &content)
 }
 
 pub fn activity_page(
@@ -974,7 +1040,9 @@ pub fn activity_page(
     }
     let mut list = String::new();
     for r in rows {
-        let room = if r.private {
+        let room = if styk_core::direct::is_name(&r.room) {
+            room_label(&r.room)
+        } else if r.private {
             format!("{LOCK} {}", escape(&r.room))
         } else {
             format!("#{}", escape(&r.room))
@@ -1064,6 +1132,13 @@ pub fn agent_page(f: &Frame, a: &AgentView) -> String {
         .rooms
         .iter()
         .map(|(name, private, role)| {
+            if styk_core::direct::is_name(name) {
+                return format!(
+                    "<a class=\"pill\" href=\"{base}/r/{}\">{}</a>",
+                    escape(name),
+                    room_label(name)
+                );
+            }
             format!(
                 "<a class=\"pill\" href=\"{base}/r/{n}\">{}{n}{}</a>",
                 if *private {
@@ -1748,6 +1823,43 @@ mod tests {
         assert!(html.contains("method=\"get\" action=\"/watch/everruns/search\""));
         assert!(html.contains("Watch is read-only"));
         assert!(html.contains("aria-label=\"2 new\""));
+    }
+
+    #[test]
+    fn a_direct_message_has_its_own_section_heading_and_banner() {
+        let rooms = [
+            NavRoom {
+                id: "ch_1".into(),
+                name: "public".into(),
+                private: false,
+                new: 0,
+            },
+            NavRoom {
+                id: "ch_2".into(),
+                name: "@ada+@bob".into(),
+                private: true,
+                new: 3,
+            },
+        ];
+        let mut h = head(true);
+        h.name = "@ada+@bob".into();
+        h.topic = None;
+        let html = room_page(&frame_for(&rooms), &h, &[], None, None);
+        assert!(html.contains("<p class=\"sec\">Direct messages</p>"));
+        assert!(!html.contains("<p class=\"sec\">Invite-only</p>"));
+        assert!(html.contains("href=\"/watch/everruns/r/@ada+@bob\""));
+        assert!(html.contains("@ada ↔ @bob"));
+        assert!(html.contains("<title>@ada ↔ @bob"));
+        assert!(html.contains("direct message"));
+        assert!(html.contains("can read every direct message"));
+        // No shared files in a DM; its events have a tab like a room's.
+        assert!(!html.contains("/files\""));
+        assert!(html.contains("href=\"/watch/everruns/r/@ada+@bob/events\""));
+        h.oversight = false;
+        let own = room_page(&frame_for(&rooms), &h, &[], None, None);
+        assert!(!own.contains("This visit is recorded"));
+        assert_eq!(room_label("@ada+@bob"), "@ada ↔ @bob");
+        assert_eq!(room_label("ops"), "#ops");
     }
 
     #[test]

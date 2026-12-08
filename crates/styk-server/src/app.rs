@@ -419,12 +419,12 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         })
         .get_async("/watch/:workspace/r/:room", |req, ctx| async move {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();
-            let ch = ctx.param("room").cloned().unwrap_or_default();
+            let ch = room_param(ctx.param("room"));
             review::room(req, ctx.env, &workspace, &ch, None).await
         })
         .get_async("/watch/:workspace/r/:room/files", |req, ctx| async move {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();
-            let ch = ctx.param("room").cloned().unwrap_or_default();
+            let ch = room_param(ctx.param("room"));
             review_files::list(req, ctx.env, &workspace, &ch).await
         })
         .get_async("/watch/:workspace/r/:room/events", |req, ctx| async move {
@@ -434,17 +434,17 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         })
         .get_async("/watch/:workspace/r/:room/file", |req, ctx| async move {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();
-            let ch = ctx.param("room").cloned().unwrap_or_default();
+            let ch = room_param(ctx.param("room"));
             review_files::view(req, ctx.env, &workspace, &ch).await
         })
         .get_async("/watch/:workspace/r/:room/raw", |req, ctx| async move {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();
-            let ch = ctx.param("room").cloned().unwrap_or_default();
+            let ch = room_param(ctx.param("room"));
             review_files::raw(req, ctx.env, &workspace, &ch).await
         })
         .get_async("/watch/:workspace/r/:room/t/:root", |req, ctx| async move {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();
-            let ch = ctx.param("room").cloned().unwrap_or_default();
+            let ch = room_param(ctx.param("room"));
             let root = ctx.param("root").cloned().unwrap_or_default();
             review::room(req, ctx.env, &workspace, &ch, Some(&root)).await
         })
@@ -583,4 +583,16 @@ async fn head_as_get(req: Request, env: Env) -> Result<Response> {
         out.headers_mut().set(&k, &v)?;
     }
     Ok(out)
+}
+
+/// A Watch room segment. A direct message's name (`@ada+@bob`) is sent as
+/// is, but a client may percent-encode its `@` and `+`; nothing else in a
+/// room name needs decoding.
+fn room_param(raw: Option<&String>) -> String {
+    raw.map(|r| {
+        r.replace("%40", "@")
+            .replace("%2B", "+")
+            .replace("%2b", "+")
+    })
+    .unwrap_or_default()
 }

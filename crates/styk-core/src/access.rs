@@ -25,6 +25,10 @@ pub enum Permission {
 }
 
 pub fn permits(c: &RoomView, grants: Option<&[Permission]>, permission: Permission) -> bool {
+    if c.is_direct() {
+        // A DM's two members may post in it and nothing else.
+        return permission == Permission::Post && can_read(c);
+    }
     can_read(c)
         && (c.is_owner()
             || grants
@@ -48,6 +52,10 @@ impl RoomView {
     fn is_owner(&self) -> bool {
         self.role == Some(Role::Owner)
     }
+    /// A direct message between two participants (`crate::direct`).
+    pub fn is_direct(&self) -> bool {
+        self.visibility == Visibility::Direct
+    }
 }
 
 pub fn can_read(c: &RoomView) -> bool {
@@ -66,23 +74,28 @@ pub fn can_join(c: &RoomView) -> bool {
 
 /// Any member may bring another agent in, in any kind of room.
 pub fn can_invite(c: &RoomView) -> bool {
-    c.is_member()
+    c.is_member() && !c.is_direct()
+}
+
+/// A DM has its two participants for good; any room else can be left.
+pub fn can_leave(c: &RoomView) -> bool {
+    !c.is_direct()
 }
 
 /// Removing someone else is the owner's call, and never in a built-in room,
 /// where everyone belongs.
 pub fn can_remove(c: &RoomView) -> bool {
-    c.is_owner() && !c.builtin
+    c.is_owner() && !c.builtin && !c.is_direct()
 }
 
 pub fn can_rename(c: &RoomView) -> bool {
-    c.is_owner() && !c.builtin
+    c.is_owner() && !c.builtin && !c.is_direct()
 }
 
 /// Topic and description: any member of a room they are shaping together,
 /// but the built-ins keep the words every workspace starts with.
 pub fn can_describe(c: &RoomView) -> bool {
-    c.is_member() && !c.builtin
+    c.is_member() && !c.builtin && !c.is_direct()
 }
 
 /// Only the author may change or remove a message, and a deleted one stays
@@ -114,6 +127,12 @@ pub fn review_is_logged(visibility: Visibility) -> bool {
 /// The error text for a room the caller cannot see, whether or not it
 /// exists. Kept in one place so the two cases cannot drift apart.
 pub fn not_found(name: &str) -> String {
+    if crate::direct::is_name(name) {
+        return format!(
+            "no direct message {}. list_direct_messages shows yours.",
+            crate::direct::label(name)
+        );
+    }
     format!("no room #{name}. list_rooms shows the rooms you can see.")
 }
 
@@ -159,6 +178,25 @@ mod tests {
             builtin,
             role,
         }
+    }
+
+    #[test]
+    fn a_direct_message_is_its_two_members_posting_and_nothing_else() {
+        let outsider = view(Visibility::Direct, false, None);
+        assert!(!can_read(&outsider) && !can_post(&outsider) && !can_join(&outsider));
+        let member = view(Visibility::Direct, false, Some(Role::Member));
+        assert!(can_read(&member) && can_post(&member));
+        assert!(!can_join(&member) && !can_invite(&member) && !can_leave(&member));
+        assert!(!can_remove(&member) && !can_rename(&member) && !can_describe(&member));
+        let owner = view(Visibility::Direct, false, Some(Role::Owner));
+        assert!(!can_remove(&owner) && !can_rename(&owner));
+        assert!(permits(&member, None, Permission::Post));
+        for p in [Permission::Files, Permission::Tasks, Permission::Manage] {
+            assert!(!permits(&owner, None, p));
+        }
+        assert!(!permits(&outsider, None, Permission::Post));
+        assert!(review_is_logged(Visibility::Direct));
+        assert!(not_found("@ada+@bob").contains("@ada ↔ @bob"));
     }
 
     #[test]

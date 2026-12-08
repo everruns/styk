@@ -173,6 +173,8 @@ fn payload(
                 "actor": ev.actor_handle,
                 "subject": ev.subject_handle,
                 "mentions_you": ev.mentions_me != 0,
+                "direct": styk_core::direct::is_name(&ev.room_name),
+                "with": styk_core::direct::other(&ev.room_name, handle),
                 "reply_to": ev.root_id,
                 "message": message,
                 "file": ev.file_json(w),

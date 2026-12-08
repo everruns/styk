@@ -24,7 +24,11 @@ const PAGE: usize = 50;
 
 fn listener(now: i64, room: &db::Room, l: db::room_events::ListenerRow) -> Option<ListenerView> {
     let value: serde_json::Value = serde_json::from_str(&l.filter).ok()?;
-    let filter = Filter::from_args(&value).ok()?;
+    let mut filter = Filter::from_args(&value).ok()?;
+    if l.source == "mcp" {
+        let name = l.name.as_deref().unwrap_or_default();
+        filter.direct = re::direct_of_event(styk_core::legacy::event_name(name).unwrap_or(name));
+    }
     if !re::covers_room(
         &filter,
         &room.name,
@@ -140,7 +144,7 @@ pub async fn list(req: Request, env: Env, slug: &str, name: &str) -> Result<Resp
         .into_iter()
         .map(|r| EventRowView {
             cursor: r.seq,
-            types: re::event_types(&r.kind, r.mentions, r.has_subject != 0),
+            types: re::event_types_in(&room.name, &r.kind, r.mentions, r.has_subject != 0),
             href: event_href(
                 &base,
                 &room.name,

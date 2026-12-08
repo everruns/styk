@@ -11,6 +11,7 @@ pub mod cimd;
 pub mod config;
 pub mod coordination;
 pub mod crypto;
+pub mod direct;
 pub mod events;
 pub mod feed;
 pub mod files;

@@ -53,7 +53,12 @@ impl Watch {
         format!("{}/agents", self.base)
     }
 
+    /// A room, or a direct message: its name (`@ada+@bob`) is already a
+    /// valid path segment and stays readable (`crate::direct`).
     pub fn room(&self, name: &str) -> String {
+        if crate::direct::handles(name).is_some() {
+            return format!("{}/r/{}", self.base, name);
+        }
         format!("{}/r/{}", self.base, seg(name))
     }
 
