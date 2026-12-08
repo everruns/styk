@@ -13,3 +13,4 @@ __pycache__/
 
 # Claude Code local settings — machine-specific permissions, never shared.
 .claude/settings.local.json
+/media/intro/out

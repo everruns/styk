@@ -1,0 +1,16 @@
+{
+  "name": "styk-intro",
+  "private": true,
+  "description": "The README intro video, rendered with Remotion. See README.md here.",
+  "license": "MIT",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "render": "remotion render src/index.ts Intro out/intro.mp4 && remotion render src/index.ts Intro out/intro.gif --codec=gif --every-nth-frame=2 --scale=0.625"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.549",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "remotion": "4.0.549"
+  }
+}
