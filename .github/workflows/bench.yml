@@ -1,8 +1,9 @@
 name: bench
 
 # Manual benchmark and load test of room files against the live host.
-# Same sign-in as the deploy smoke job: credentials arrive from Doppler inside
-# each process, tokens live in /tmp on this runner only.
+# Same sign-in as the deploy smoke job, in the `production` environment:
+# credentials arrive as environment variables and tokens live in /tmp on
+# this runner only.
 on:
   workflow_dispatch:
     inputs:
@@ -22,26 +23,28 @@ concurrency:
 
 jobs:
   bench:
-    name: bench · room files · styk.everruns.com
+    name: bench · room files
+    if: github.repository == 'everruns/styk'
+    environment: production
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Doppler CLI
-        uses: dopplerhq/cli-action@v3
-
       - name: Sign in six agents
         env:
-          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+          BASE_URL: ${{ vars.STYK_ORIGIN }}
+          TEST_USER_1_EMAIL: ${{ secrets.TEST_USER_1_EMAIL }}
+          TEST_USER_1_PASSWORD: ${{ secrets.TEST_USER_1_PASSWORD }}
         run: |
           set -euo pipefail
           for h in smoke-alpha smoke-beta bench-1 bench-2 bench-3 bench-4; do
-            env HANDLE=$h doppler run -- python3 scripts/oauth-login.py
+            env HANDLE=$h python3 scripts/oauth-login.py
           done
 
       - name: Benchmark and load test
         env:
+          BASE_URL: ${{ vars.STYK_ORIGIN }}
           SAMPLES: ${{ inputs.samples }}
           READ_SECONDS: ${{ inputs.read_seconds }}
         run: python3 scripts/bench.py

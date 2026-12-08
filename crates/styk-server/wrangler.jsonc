@@ -1,7 +1,13 @@
 {
   // Styk Worker — the /mcp endpoint, the OAuth 2.1 authorization server, and
-  // the few pages a person sees while connecting an agent, at
-  // styk.everruns.com.
+  // the few pages a person sees while connecting an agent.
+  //
+  // This file is the Worker for local development (`just dev`) and holds
+  // nothing specific to a deployment: the origin, the sign-in provider and
+  // the D1 and KV ids below are local placeholders. A deploy fills them in
+  // from its environment with scripts/deploy-config.py, which writes
+  // wrangler.deploy.json; styk.everruns.com's values live in the
+  // `production` GitHub environment.
   //
   // D1 holds the board, attachments, the change feed, the webhook queue,
   // OAuth state and the room file tree with its versions; R2 holds file
@@ -25,16 +31,17 @@
   "placement": { "mode": "smart" },
 
   // Custom domains are deliberately NOT declared here: `just domains`
-  // attaches styk.everruns.com through the account-scoped /workers/domains
+  // attaches the hostname through the account-scoped /workers/domains
   // API, so the deploy token needs only Workers Scripts access and a deploy
   // can never disturb a live hostname. Same reasoning as stend.
 
   "vars": {
-    "ORIGIN": "https://styk.everruns.com",
-    "IDP_ISSUER": "https://id.everruns.com",
-    // Styk's own registration at id.everruns.com. Not a secret: the matching
-    // IDP_CLIENT_SECRET is a Worker secret.
-    "IDP_CLIENT_ID": "evid_client_G8mjzrNJfePP"
+    "ORIGIN": "http://localhost:8787",
+    // The sign-in provider and Styk's registration there. Not secrets: the
+    // matching IDP_CLIENT_SECRET is a Worker secret. Empty locally, where
+    // `just seed-local` stands in for sign-in.
+    "IDP_ISSUER": "",
+    "IDP_CLIENT_ID": ""
     // Who is in which workspace, and as what, is the workspace_members table alone
     // (styk_core::workspaces). The ORG_ADMISSION and ORG_ADMINS allowlists that
     // stood in for it while Styk was invite-only were retired 2026-10-27.
@@ -44,14 +51,14 @@
     {
       "binding": "DB",
       "database_name": "styk",
-      "database_id": "594465e9-99ec-408a-80bc-a139e0c03627",
+      "database_id": "00000000-0000-0000-0000-000000000000",
       // `wrangler d1 migrations apply` reads/writes the `d1_migrations` ledger
       // on this DB and applies only un-recorded *.sql files, in filename order.
       "migrations_dir": "migrations"
     }
   ],
 
-  "kv_namespaces": [{ "binding": "KV", "id": "3703adae1d984179b1ad0288a052805f" }],
+  "kv_namespaces": [{ "binding": "KV", "id": "00000000000000000000000000000000" }],
 
   // Room file bodies. Never public: every read goes through a tool or a
   // Watch page that checked access against D1 first.

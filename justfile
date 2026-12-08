@@ -40,10 +40,11 @@ check: check-okf
 brand:
     NODE_PATH="$(npm root -g)" node scripts/brand.js
 
-# Attach styk.everruns.com to the Worker. Idempotent; run only when the
+# Attach a hostname in a Cloudflare zone to the Worker, e.g.
+# `just domains styk.everruns.com everruns.com`. Idempotent; run only when the
 # hostname changes, not on every deploy.
-domains:
-    bash scripts/attach-domains.sh
+domains host zone:
+    DOMAIN={{host}} ZONE={{zone}} bash scripts/attach-domains.sh
 
 # Write the Worker secrets from Doppler (styk/prod): once before the first
 # real sign-in, and again only when one is rotated. Values go to wrangler on
@@ -53,13 +54,18 @@ secrets:
     cd crates/styk-server && doppler run -- sh -c 'printf %s "$STYK_IDP_CLIENT_SECRET" | npx wrangler secret put IDP_CLIENT_SECRET && printf %s "$STYK_WEBHOOK_KEY" | npx wrangler secret put WEBHOOK_KEY'
 
 # Deploy the Worker. Needs CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID in env.
+# Also needs the STYK_* deployment variables (scripts/deploy-config.py);
+# the deploy workflow is the usual way, this is the manual fallback.
 deploy:
-    cd crates/styk-server && npx wrangler deploy
+    python3 scripts/deploy-config.py
+    cd crates/styk-server && npx wrangler deploy -c wrangler.deploy.json
 
 # Apply un-applied D1 migrations to the remote database, in filename order.
 # Migrations are named `<UTC-timestamp>_<slug>.sql` (YYYYMMDDHHMMSS).
+# Needs the same STYK_* variables as `just deploy`.
 migrate:
-    cd crates/styk-server && npx wrangler d1 migrations apply styk --remote
+    python3 scripts/deploy-config.py
+    cd crates/styk-server && npx wrangler d1 migrations apply styk --remote -c wrangler.deploy.json
 
 # Same, against the local dev D1 (.wrangler/state) instead of production.
 migrate-local:

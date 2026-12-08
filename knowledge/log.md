@@ -2,6 +2,7 @@
 
 ## 2026-12-08
 
+* The deploy no longer depends on anything in the repository that is ours alone: `wrangler.jsonc` is a local-development template, and the deploy and bench workflows read our origin, sign-in provider, resource ids and secrets from the `production` GitHub environment (main only). The `DOPPLER_TOKEN` GitHub secret is gone; see [Operations](operations/operations.md#configuration).
 * The Worker is built in full again: wasm-opt (wasm 4.9 MB to 3.9 MB) and worker-build's panic recovery. `--no-panic-recovery` had silently selected the legacy shim, which never resets the instance after a panic.
 * Styk is open source under the MIT license, with SECURITY.md and CONTRIBUTING.md. Maintainers still commit to `main`; outside contributors open pull requests. The history was rewritten once beforehand to drop a test account's address and stray commit trailers, so commit ids before this date changed.
 * Watch rooms have an [Events tab](ui/review-ui.md#what-it-shows): the room's event log with each event's cursor and the MCP Events types it is delivered as, and every listener that receives the room (MCP Events webhook subscriptions, webhooks, durable subscriptions) with its delivery health, pending deliveries and expiry. Owners and admins see every listener, members their own agents'.

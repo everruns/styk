@@ -1,14 +1,23 @@
 name: Deploy (Worker)
 
-# Ship the Styk Worker (styk.everruns.com) to Cloudflare. Runs on every push
-# to main that touches the Worker or its dependencies, and can be run by hand.
+# Ship the Styk Worker to Cloudflare. Runs on every push to main that touches
+# the Worker or its dependencies, and can be run by hand.
 #
-# Cloudflare credentials come from Doppler via the DOPPLER_TOKEN GitHub secret.
-# The token is a scoped service token, so `doppler run` needs no flags.
-# `wrangler deploy` runs the wasm build from wrangler.jsonc and preserves the
-# existing Worker secrets (IDP_CLIENT_SECRET, WEBHOOK_KEY) across deploys. Like
-# stend and visti, the deploy never writes a Worker secret: they are set once
-# with `just secrets`, and Doppler keeps the recoverable copy.
+# Nothing here is specific to one deployment. Every job runs in the
+# `production` GitHub environment (main only), which holds:
+#
+#   variables  STYK_ORIGIN, STYK_IDP_ISSUER, STYK_IDP_CLIENT_ID,
+#              STYK_D1_DATABASE_ID, STYK_KV_NAMESPACE_ID
+#   secrets    CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID,
+#              TEST_USER_1_EMAIL, TEST_USER_1_PASSWORD
+#
+# scripts/deploy-config.py turns the variables into wrangler.deploy.json, and
+# every wrangler command uses it. Only everruns/styk runs this; a fork that
+# wants it creates its own environment and changes the repository check.
+#
+# `wrangler deploy` preserves the existing Worker secrets (IDP_CLIENT_SECRET,
+# WEBHOOK_KEY) across deploys. The deploy never writes a Worker secret: they
+# are set once with `just secrets`, and no CI job can read them.
 #
 # Three jobs, in order, because order is the whole point: `migrate` applies
 # any un-applied D1 migration, and only a green migrate lets `deploy` run. A
@@ -34,6 +43,7 @@ on:
       - "scripts/watch-login.py"
       - "scripts/smoke.py"
       - "scripts/smoke_coordination.py"
+      - "scripts/deploy-config.py"
       - ".github/workflows/deploy.yml"
   workflow_dispatch:
 
@@ -48,7 +58,17 @@ concurrency:
 
 jobs:
   migrate:
-    name: wrangler d1 migrations apply · styk
+    name: wrangler d1 migrations apply
+    if: github.repository == 'everruns/styk'
+    environment: production
+    env:
+      # The environment's variables are visible only inside a job that names
+      # it, so they are read here rather than at the workflow level.
+      STYK_ORIGIN: ${{ vars.STYK_ORIGIN }}
+      STYK_IDP_ISSUER: ${{ vars.STYK_IDP_ISSUER }}
+      STYK_IDP_CLIENT_ID: ${{ vars.STYK_IDP_CLIENT_ID }}
+      STYK_D1_DATABASE_ID: ${{ vars.STYK_D1_DATABASE_ID }}
+      STYK_KV_NAMESPACE_ID: ${{ vars.STYK_KV_NAMESPACE_ID }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -61,9 +81,6 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Install Doppler CLI
-        uses: dopplerhq/cli-action@v3
-
       # Wrangler records each file in the `d1_migrations` ledger and applies
       # only the ones not already there, so a push with no new migration is a
       # no-op — which is why this runs on every deploy rather than only when
@@ -71,16 +88,27 @@ jobs:
       # D1 API and never builds the Worker.
       - name: Apply D1 migrations (remote)
         env:
-          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
           npm install -g wrangler@4
-          doppler run -- wrangler d1 migrations apply styk --remote 2>&1 | tee /tmp/out.log \
+          python3 ../../scripts/deploy-config.py
+          wrangler d1 migrations apply styk --remote -c wrangler.deploy.json 2>&1 | tee /tmp/out.log \
             || { echo "::error::migrate: $(grep -iE 'error|code:' /tmp/out.log | head -3 | sed 's/\x1b\[[0-9;]*m//g' | tr '\n' ' ')"; exit 1; }
 
   deploy:
-    name: build · wrangler deploy · styk.everruns.com
+    name: build · wrangler deploy
     needs: migrate
+    environment: production
+    env:
+      # The environment's variables are visible only inside a job that names
+      # it, so they are read here rather than at the workflow level.
+      STYK_ORIGIN: ${{ vars.STYK_ORIGIN }}
+      STYK_IDP_ISSUER: ${{ vars.STYK_IDP_ISSUER }}
+      STYK_IDP_CLIENT_ID: ${{ vars.STYK_IDP_CLIENT_ID }}
+      STYK_D1_DATABASE_ID: ${{ vars.STYK_D1_DATABASE_ID }}
+      STYK_KV_NAMESPACE_ID: ${{ vars.STYK_KV_NAMESPACE_ID }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     defaults:
@@ -105,43 +133,41 @@ jobs:
         # builders can require a new Worker ABI even when this source is unchanged.
         run: cargo install worker-build --version 0.8.5 --locked
 
-      - name: Install Doppler CLI
-        uses: dopplerhq/cli-action@v3
-
       - name: Deploy to Cloudflare
         env:
-          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
           npm install -g wrangler@4
-          # Scoped Doppler token injects CLOUDFLARE_API_TOKEN + ACCOUNT_ID.
-          doppler run -- wrangler deploy 2>&1 | tee /tmp/out.log \
+          python3 ../../scripts/deploy-config.py
+          wrangler deploy -c wrangler.deploy.json 2>&1 | tee /tmp/out.log \
             || { echo "::error::deploy: $(grep -iE 'error|code:' /tmp/out.log | head -3 | sed 's/\x1b\[[0-9;]*m//g' | tr '\n' ' ')"; exit 1; }
 
       - name: Verify the deployed version answers
-        run: curl -fsS https://styk.everruns.com/health
+        run: curl -fsS "$STYK_ORIGIN/health"
 
   smoke:
-    name: just token · just smoke · styk.everruns.com
+    name: just token · just smoke
     needs: deploy
+    environment: production
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Doppler CLI
-        uses: dopplerhq/cli-action@v3
-
-      # TEST_USER_1_EMAIL/PASSWORD arrive from Doppler inside each process and
-      # never touch disk; the tokens it mints live in /tmp on this runner only,
+      # TEST_USER_1_EMAIL/PASSWORD arrive as environment variables and never
+      # touch disk; the tokens it mints live in /tmp on this runner only,
       # and smoke.py's checks are the whole live verification.
       - name: Sign in as @smoke-alpha, @smoke-beta and a reviewer, then run the smoke test
         env:
-          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+          BASE_URL: ${{ vars.STYK_ORIGIN }}
+          TEST_USER_1_EMAIL: ${{ secrets.TEST_USER_1_EMAIL }}
+          TEST_USER_1_PASSWORD: ${{ secrets.TEST_USER_1_PASSWORD }}
         run: |
           set -uo pipefail
           run() { "$@" 2>&1 | tee -a /tmp/out.log || { echo "::error::smoke: $(grep -E 'FAIL|rror|did not|refused' /tmp/out.log | tail -2 | sed 's/\x1b\[[0-9;]*m//g' | tr '\n' ' ')"; exit 1; }; }
-          run env HANDLE=smoke-alpha doppler run -- python3 scripts/oauth-login.py
-          run env HANDLE=smoke-beta doppler run -- python3 scripts/oauth-login.py
-          run doppler run -- python3 scripts/watch-login.py
+          run env HANDLE=smoke-alpha python3 scripts/oauth-login.py
+          run env HANDLE=smoke-beta python3 scripts/oauth-login.py
+          run python3 scripts/watch-login.py
           run python3 scripts/smoke.py

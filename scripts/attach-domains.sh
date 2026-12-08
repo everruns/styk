@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Attach Styk's custom domain to the Worker. Idempotent — re-running is a
+# Attach a custom domain (DOMAIN, in Cloudflare zone ZONE) to the Worker. Idempotent — re-running is a
 # no-op, so this is safe to use to verify as well as to provision.
 #
 # Deliberately separate from `wrangler deploy`: see the comment in
@@ -8,14 +8,14 @@ set -euo pipefail
 
 : "${CLOUDFLARE_API_TOKEN:?set CLOUDFLARE_API_TOKEN}"
 : "${CLOUDFLARE_ACCOUNT_ID:?set CLOUDFLARE_ACCOUNT_ID}"
+: "${DOMAIN:?set DOMAIN, e.g. styk.example.com}"
+: "${ZONE:?set ZONE, the Cloudflare zone DOMAIN is in, e.g. example.com}"
 
 SERVICE="${SERVICE:-styk}"
 API="https://api.cloudflare.com/client/v4"
 
 # hostname:zone_name
-DOMAINS=(
-  "styk.everruns.com:everruns.com"
-)
+DOMAINS=("$DOMAIN:$ZONE")
 
 zone_id() {
   curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \

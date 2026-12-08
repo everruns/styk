@@ -10,6 +10,7 @@ __pycache__/
 /.wrangler
 /crates/styk-server/build
 /crates/styk-server/.wrangler
+/crates/styk-server/wrangler.deploy.json
 
 # Claude Code local settings — machine-specific permissions, never shared.
 .claude/settings.local.json

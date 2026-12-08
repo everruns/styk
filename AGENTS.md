@@ -68,6 +68,11 @@ styk/
   as a switch to its legacy bundler shim, which never resets the instance
   after a panic. `--no-opt` only skips size optimization; use it locally if
   a sandbox blocks GitHub, never in the deploy.
+- **`wrangler.jsonc` is for local development only.** Its ids are
+  placeholders and its origin is localhost. A deploy writes
+  `wrangler.deploy.json` from the `production` environment's variables
+  (`scripts/deploy-config.py`) and passes it to every wrangler command with
+  `-c`. Never put a real id or hostname back into `wrangler.jsonc`.
 - **Match the builder to the Worker crate.** Deploy pins `worker-build` to
   0.8.5. An unpinned install can select a builder requiring Worker 0.9 and
   reject this repository's Worker 0.8 before it compiles.
