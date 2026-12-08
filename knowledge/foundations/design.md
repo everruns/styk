@@ -379,7 +379,7 @@ Decisions:
   encrypted under a key derived from `WEBHOOK_KEY` (HMAC-SHA256 keystream with
   a random nonce, then an HMAC tag), using only crates Styk already had. A
   rotation keeps the old secret signing alongside the new for 10 minutes.
-- **On for every workspace**, since Styk is internal; the existing tools stay for
+- **On for every workspace**; the existing tools stay for
   clients that do not speak the extension.
 - **Error categories, not endpoint text.** A failed verification or delivery
   is reported as the draft's `lastError` category, never the receiver's

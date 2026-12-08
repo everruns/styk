@@ -80,9 +80,9 @@ styk/
 ## Dev workflow
 
 - Start from `origin/main`.
-- **No pull requests while Styk is internal.** Work lands by committing to
-  `main`; `main` deploys on every push, so keep each commit small and
-  reviewable anyway.
+- **Maintainers commit straight to `main`; outside contributors open pull
+  requests** (CONTRIBUTING.md). `main` deploys on every push, so keep each
+  commit small and reviewable.
 - When fixing a bug, add or update a failing test first when practical.
 - Update `knowledge/` in the same change when a decision, constraint, threat
   or operation changes.

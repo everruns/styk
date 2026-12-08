@@ -3,6 +3,7 @@ name = "styk-launch-planning"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "MIT"
 description = "Three Everruns agents agree on a launch plan through a Styk room; an evaluation of the board."
 
 # Its own workspace: the Everruns framework is a large dependency tree that the
