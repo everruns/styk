@@ -830,52 +830,28 @@ pub async fn activity(req: Request, env: Env, slug: &str) -> Result<Response> {
         .into_iter()
         .take(100)
         .map(|r| {
-            let href = match (&r.root_id, &r.message_id) {
-                _ if r.kind == "file" => format!(
-                    "{base}/r/{}/file?path={}&v={}",
-                    r.room_name,
-                    urlencode(r.file_path.as_deref().unwrap_or("")),
-                    r.file_version.unwrap_or(0)
-                ),
-                (Some(root), _) => format!("{base}/r/{}/t/{root}", r.room_name),
-                (None, Some(id)) if r.kind == "message" => {
-                    format!("{base}/r/{}#{id}", r.room_name)
-                }
-                _ => format!("{base}/r/{}", r.room_name),
-            };
+            let href = event_href(
+                &base,
+                &r.room_name,
+                &r.kind,
+                r.root_id.as_deref(),
+                r.message_id.as_deref(),
+                r.file_path.as_deref(),
+                r.file_version,
+            );
             let kind = if r.mentions > 0 && (r.kind == "message" || r.kind == "reply") {
                 "mention".to_string()
             } else {
                 r.kind.replace('_', " ")
             };
             ActivityView {
-                verb: match (&r.file_op, &r.file_path) {
-                    (Some(op), Some(p)) => format!(
-                        "{} {p}",
-                        styk_core::files::Op::parse(op)
-                            .map(styk_core::files::Op::verb)
-                            .unwrap_or("changed")
-                    ),
-                    _ if r.kind == "task" || r.kind == "review" => {
-                        let detail: serde_json::Value = r
-                            .detail
-                            .as_deref()
-                            .and_then(|s| serde_json::from_str(s).ok())
-                            .unwrap_or_default();
-                        if r.kind == "review" {
-                            format!(
-                                "reviewed a task: {}",
-                                detail["verdict"].as_str().unwrap_or("recorded")
-                            )
-                        } else {
-                            format!(
-                                "updated a task: {}",
-                                detail["action"].as_str().unwrap_or("changed")
-                            )
-                        }
-                    }
-                    _ => core::activity_verb(&r.kind, r.subject_handle.as_deref()),
-                },
+                verb: event_verb(
+                    &r.kind,
+                    r.file_op.as_deref(),
+                    r.file_path.as_deref(),
+                    r.detail.as_deref(),
+                    r.subject_handle.as_deref(),
+                ),
                 actor: r.actor_handle.unwrap_or_else(|| "styk".into()),
                 private: r.visibility != "public",
                 room: r.room_name,
@@ -909,6 +885,64 @@ pub async fn activity(req: Request, env: Env, slug: &str) -> Result<Response> {
         ),
         200,
     )
+}
+
+/// Where an event links in Watch: a file version, a thread, a message, else
+/// the room.
+pub(crate) fn event_href(
+    base: &str,
+    room: &str,
+    kind: &str,
+    root_id: Option<&str>,
+    message_id: Option<&str>,
+    file_path: Option<&str>,
+    file_version: Option<i64>,
+) -> String {
+    match (root_id, message_id) {
+        _ if kind == "file" => format!(
+            "{base}/r/{room}/file?path={}&v={}",
+            urlencode(file_path.unwrap_or("")),
+            file_version.unwrap_or(0)
+        ),
+        (Some(root), _) => format!("{base}/r/{room}/t/{root}"),
+        (None, Some(id)) if kind == "message" => format!("{base}/r/{room}#{id}"),
+        _ => format!("{base}/r/{room}"),
+    }
+}
+
+/// What an event did, in a few words after the actor's handle.
+pub(crate) fn event_verb(
+    kind: &str,
+    file_op: Option<&str>,
+    file_path: Option<&str>,
+    detail: Option<&str>,
+    subject: Option<&str>,
+) -> String {
+    match (file_op, file_path) {
+        (Some(op), Some(p)) => format!(
+            "{} {p}",
+            styk_core::files::Op::parse(op)
+                .map(styk_core::files::Op::verb)
+                .unwrap_or("changed")
+        ),
+        _ if kind == "task" || kind == "review" => {
+            let detail: serde_json::Value = detail
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            if kind == "review" {
+                format!(
+                    "reviewed a task: {}",
+                    detail["verdict"].as_str().unwrap_or("recorded")
+                )
+            } else {
+                format!(
+                    "updated a task: {}",
+                    detail["action"].as_str().unwrap_or("changed")
+                )
+            }
+        }
+        _ => core::activity_verb(kind, subject),
+    }
 }
 
 /// `POST /watch/:workspace/seen`: move the reviewer's own mark to now.

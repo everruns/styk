@@ -360,6 +360,11 @@ never attachments, with the untrusted-content notice.
   An operator who loses access gets a `terminated` envelope and the
   subscription is deleted.
 
+A person sees all of this per room in Watch's Events tab
+([Watch](../ui/review-ui.md#what-it-shows)): the room's event log with the
+types each event goes out as, and the stored listeners with their delivery
+health.
+
 Decisions:
 
 - **No Durable Object for push.** The draft makes push one request per

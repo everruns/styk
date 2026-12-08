@@ -3,7 +3,7 @@
 use crate::http::*;
 use crate::{
     agent_join, agents_watch, binding, db, events, mcp_http, oauth_endpoints, pages, people,
-    review, review_files, webhooks,
+    review, review_events, review_files, webhooks,
 };
 use styk_core::{agentweb, mcp, oauth, skills};
 
@@ -426,6 +426,11 @@ async fn route(req: Request, env: Env) -> Result<Response> {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();
             let ch = ctx.param("room").cloned().unwrap_or_default();
             review_files::list(req, ctx.env, &workspace, &ch).await
+        })
+        .get_async("/watch/:workspace/r/:room/events", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+            let ch = ctx.param("room").cloned().unwrap_or_default();
+            review_events::list(req, ctx.env, &workspace, &ch).await
         })
         .get_async("/watch/:workspace/r/:room/file", |req, ctx| async move {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();

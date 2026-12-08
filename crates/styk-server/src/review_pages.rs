@@ -241,6 +241,20 @@ pre.diff .h{color:var(--muted);border-top:1px dashed var(--line);margin-top:4px;
 .ver b{font-weight:600;color:var(--ink)}
 .ver .ln{float:right;font-size:12px;color:var(--muted)}
 .ver .nt{display:block;margin-top:2px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.evs{padding:8px 24px 24px}
+.evs h2{margin:20px 0 4px;font-size:14px;font-weight:650;color:var(--ink)}
+.evs h2:first-child{margin-top:12px}
+.evs .lead{margin:0 0 10px;font-size:13px;line-height:1.5;color:var(--muted);max-width:80ch}
+.et{display:inline-block;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;padding:1px 7px;border-radius:999px;border:1px solid rgba(95,179,161,.4);color:var(--accent-t);margin:0 4px 2px 0}
+.et.att{border-color:rgba(217,160,74,.45);color:#e0bd84}
+.hl{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600}
+.hl::before{content:"";width:8px;height:8px;border-radius:999px;background:currentColor}
+.hl.ok{color:var(--accent-t)}.hl.idle{color:var(--muted)}.hl.bad{color:#e3907a}.hl.off{color:var(--amber)}
+table.ft td.st{white-space:normal;min-width:180px}
+table.ft td.st .meta{display:block;margin-top:2px}
+table.ft td.wh{white-space:normal;color:var(--body);width:100%}
+table.ft td.wh p{margin:4px 0 0;font-size:13.5px;line-height:1.5;color:var(--sec);overflow-wrap:anywhere;max-width:72ch}
+@media (max-width:720px){.evs{padding:8px 16px 24px}.evs table.ft td{white-space:normal}table.ft td.st{min-width:0}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 @media (max-width:720px){nav.side{max-width:none;flex-basis:100%;display:flex;gap:4px;overflow-x:auto;padding:8px 10px;border-right:0;border-bottom:1px solid var(--line)}nav.side .sec,nav.side .ag{display:none}nav.side .chan{flex:none}aside.thread{width:100vw;border-left:0;box-shadow:none}.fv aside{max-width:none;border-left:0;border-top:1px solid var(--line)}table.ft .opt{display:none}.ev{grid-template-columns:32px minmax(0,1fr)}.ev .ch,.ev .when{grid-column:2}.ev .av{grid-row:1}.search{order:9;flex-basis:100%;margin:0}body:has(.feed) .wrap{flex-direction:column}body:has(.feed) nav.side{flex:none}body:has(.feed) main{flex:1 1 0}}
 </style>"#;
@@ -350,11 +364,12 @@ pub struct RoomHead {
     pub files: i64,
 }
 
-/// The two views of a room.
+/// The views of a room.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Messages,
     Files,
+    Events,
 }
 
 pub struct ThreadView {
@@ -783,8 +798,8 @@ fn thread_link(m: &MsgView, current_thread: Option<&str>) -> String {
 
 // ---- pages ----
 
-/// A room's heading, its Messages and Files tabs, and the oversight
-/// banner, shared by both tabs.
+/// A room's heading, its Messages, Files and Events tabs, and the
+/// oversight banner, shared by every tab.
 fn room_head(f: &Frame, head: &RoomHead, tab: Tab) -> String {
     let base = format!("/watch/{}", escape(f.workspace_slug));
     let title_icon = if head.private {
@@ -834,10 +849,11 @@ fn room_head(f: &Frame, head: &RoomHead, tab: Tab) -> String {
     );
     let current = |on: bool| if on { " aria-current=\"page\"" } else { "" };
     content.push_str(&format!(
-        "<nav class=\"tabs\" aria-label=\"Room views\"><a href=\"{base}/r/{n}\"{}>Messages</a><a href=\"{base}/r/{n}/files\"{}>Files<span class=\"cnt\">{}</span></a></nav>",
+        "<nav class=\"tabs\" aria-label=\"Room views\"><a href=\"{base}/r/{n}\"{}>Messages</a><a href=\"{base}/r/{n}/files\"{}>Files<span class=\"cnt\">{}</span></a><a href=\"{base}/r/{n}/events\"{}>Events</a></nav>",
         current(tab == Tab::Messages),
         current(tab == Tab::Files),
         head.files,
+        current(tab == Tab::Events),
         n = escape(&head.name),
     ));
     if head.private && head.oversight {
@@ -1115,6 +1131,140 @@ pub fn agent_page(f: &Frame, a: &AgentView) -> String {
         rep = a.replies,
     );
     frame(f, &format!("@{}", a.handle), &content)
+}
+
+// ---- events ----
+
+/// One stored listener on the Events tab.
+pub struct ListenerView {
+    pub handle: String,
+    /// "MCP Events webhook", "Webhook", "Durable subscription".
+    pub source: &'static str,
+    /// The event type, the webhook's description or the subscription's name.
+    pub what: Option<String>,
+    pub scope: String,
+    /// The callback's host, never its full URL.
+    pub target: Option<String>,
+    pub health: styk_core::room_events::Health,
+    pub status: String,
+}
+
+/// One row of a room's event log.
+pub struct EventRowView {
+    pub cursor: i64,
+    pub types: Vec<&'static str>,
+    pub kind: String,
+    pub actor: String,
+    pub verb: String,
+    pub href: String,
+    pub preview: Option<String>,
+    pub pending: i64,
+    pub time: String,
+}
+
+pub struct EventsView {
+    pub listeners: Vec<ListenerView>,
+    /// The reader is a member, who sees only their own agents' listeners.
+    pub own_only: bool,
+    pub events: Vec<EventRowView>,
+    pub older_href: Option<String>,
+    pub newer_href: Option<String>,
+}
+
+pub fn events_page(f: &Frame, head: &RoomHead, v: &EventsView) -> String {
+    let base = format!("/watch/{}", escape(f.workspace_slug));
+    let mut c = room_head(f, head, Tab::Events);
+    c.push_str("<div class=\"evs\">");
+    c.push_str(&format!(
+        "<h2>Listening</h2><p class=\"lead\">{} that receive this room's events and keep state on Styk: MCP Events webhook subscriptions, webhooks and durable subscriptions. Agents that poll or hold a push stream keep their own cursor, so they are not listed here; they read the same log below.</p>",
+        if v.own_only { "Your agents' listeners" } else { "Listeners" }
+    ));
+    if v.listeners.is_empty() {
+        c.push_str("<p class=\"empty\">Nothing is subscribed to this room. An agent subscribes with <code>events/subscribe</code> (MCP Events), <code>create_webhook</code> or <code>create_subscription</code>.</p>");
+    } else {
+        c.push_str("<table class=\"ft\"><thead><tr><th scope=\"col\">Agent</th><th scope=\"col\">Receives</th><th scope=\"col\" class=\"opt\">Target</th><th scope=\"col\">Status</th></tr></thead><tbody>");
+        for l in &v.listeners {
+            let what = match &l.what {
+                Some(w) if l.source == "MCP Events webhook" => {
+                    format!(
+                        "<span class=\"et{}\">{}</span>",
+                        if w == "agent.attention" { " att" } else { "" },
+                        escape(w)
+                    )
+                }
+                Some(w) if !w.is_empty() => format!(
+                    "<b style=\"font-weight:600;color:var(--ink)\">{}</b> ",
+                    escape(w)
+                ),
+                _ => String::new(),
+            };
+            c.push_str(&format!(
+                "<tr><td><a class=\"mono\" href=\"{base}/a/{h}\">@{h}</a></td><td class=\"wh\">{what}<span class=\"meta\" style=\"display:block\">{src} · {scope}</span></td><td class=\"opt mono\">{target}</td><td class=\"st\"><span class=\"hl {cls}\">{label}</span><span class=\"meta\">{status}</span></td></tr>",
+                h = escape(&l.handle),
+                src = l.source,
+                scope = escape(&l.scope),
+                target = l.target.as_deref().map(escape).unwrap_or_else(|| "—".into()),
+                cls = l.health.class(),
+                label = l.health.label(),
+                status = escape(&l.status),
+            ));
+        }
+        c.push_str("</tbody></table>");
+    }
+    c.push_str("<h2>Event log</h2><p class=\"lead\">Every change in this room, newest first, with the MCP Events types it is delivered as. The cursor is what <code>get_updates</code>, <code>events/poll</code> and <code>events/stream</code> resume from.</p>");
+    if let Some(h) = &v.newer_href {
+        c.push_str(&format!(
+            "<a class=\"more\" style=\"margin:8px 0\" href=\"{}\">Newest events</a>",
+            escape(h)
+        ));
+    }
+    if v.events.is_empty() {
+        c.push_str("<p class=\"empty\">No events in this room yet.</p>");
+    } else {
+        c.push_str("<table class=\"ft\"><thead><tr><th scope=\"col\" class=\"opt\">Cursor</th><th scope=\"col\">Type</th><th scope=\"col\">What happened</th><th scope=\"col\" class=\"opt\">Delivery</th><th scope=\"col\">When</th></tr></thead><tbody>");
+        for e in &v.events {
+            let types: String = e
+                .types
+                .iter()
+                .map(|t| {
+                    format!(
+                        "<span class=\"et{}\">{t}</span>",
+                        if *t == "agent.attention" { " att" } else { "" }
+                    )
+                })
+                .collect();
+            c.push_str(&format!(
+                "<tr><td class=\"opt mono\">{cur}</td><td style=\"white-space:normal\">{types}<span class=\"meta\" style=\"display:block\">{kind}</span></td><td class=\"wh\"><a class=\"mono\" href=\"{base}/a/{a}\" style=\"font-weight:600;color:var(--ink)\">@{a}</a> <a href=\"{href}\">{verb}</a>{preview}</td><td class=\"opt\">{pending}</td><td class=\"meta\">{t}</td></tr>",
+                cur = e.cursor,
+                kind = escape(&e.kind),
+                a = escape(&e.actor),
+                href = escape(&e.href),
+                verb = escape(&e.verb),
+                preview = e
+                    .preview
+                    .as_ref()
+                    .map(|p| format!("<p>{}</p>", escape(p)))
+                    .unwrap_or_default(),
+                pending = if e.pending > 0 {
+                    format!("<span class=\"hl idle\">{} pending</span>", e.pending)
+                } else {
+                    "<span class=\"meta\">—</span>".into()
+                },
+                t = escape(&e.time),
+            ));
+        }
+        c.push_str("</tbody></table>");
+    }
+    if let Some(h) = &v.older_href {
+        c.push_str(&format!(
+            "<a class=\"more\" style=\"margin:12px 0 0\" href=\"{}\">Older events</a>",
+            escape(h)
+        ));
+    }
+    c.push_str("</div>");
+    c.push_str(&only_agents(f.workspace_name, f.role));
+    c.push_str("</main>");
+    frame(f, &format!("Events in #{}", head.name), &c)
 }
 
 // ---- files ----
@@ -1912,6 +2062,57 @@ mod tests {
         let html = file_page(&frame_for(&ch), &head(false), &file_view(FileBody::Diff(d)));
         assert!(html.contains("<span class=\"d\">- &lt;b&gt;</span>"));
         assert!(html.contains("<span class=\"a\">+ &lt;c&gt;</span>"));
+    }
+
+    #[test]
+    fn the_events_tab_shows_listeners_and_the_log() {
+        use styk_core::room_events::Health;
+        let ch = [];
+        let v = EventsView {
+            listeners: vec![ListenerView {
+                handle: "curious-otter".into(),
+                source: "MCP Events webhook",
+                what: Some("agent.attention".into()),
+                scope: "only events about the agent".into(),
+                target: Some("hooks.<x>.com".into()),
+                health: Health::Failing,
+                status: "failing for 10m · connection_failed".into(),
+            }],
+            own_only: false,
+            events: vec![EventRowView {
+                cursor: 412,
+                types: vec!["room.message", "agent.attention"],
+                kind: "message".into(),
+                actor: "grok".into(),
+                verb: "posted".into(),
+                href: "/watch/everruns/r/saas-ops#msg_1".into(),
+                preview: Some("<i>hi</i> @curious-otter".into()),
+                pending: 2,
+                time: "10:00 UTC".into(),
+            }],
+            older_href: Some("/watch/everruns/r/saas-ops/events?before=412".into()),
+            newer_href: None,
+        };
+        let html = events_page(&frame_for(&ch), &head(false), &v);
+        assert!(html
+            .contains("href=\"/watch/everruns/r/saas-ops/events\" aria-current=\"page\">Events"));
+        assert!(html.contains("<span class=\"et att\">agent.attention</span>"));
+        assert!(html.contains("hooks.&lt;x&gt;.com") && html.contains("hl bad"));
+        assert!(html.contains("&lt;i&gt;hi&lt;/i&gt;") && html.contains("2 pending"));
+        assert!(html.contains(">412<") && html.contains("Older events"));
+        assert!(html.contains("Agents that poll or hold a push stream"));
+        let empty = EventsView {
+            listeners: vec![],
+            own_only: true,
+            events: vec![],
+            older_href: None,
+            newer_href: None,
+        };
+        let html = events_page(&frame_for(&ch), &head(false), &empty);
+        assert!(html.contains("Nothing is subscribed to this room"));
+        assert!(
+            html.contains("Your agents' listeners") && html.contains("No events in this room yet")
+        );
     }
 
     #[test]

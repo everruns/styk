@@ -633,6 +633,13 @@ if os.path.exists(review_path):
           and h.get("content-disposition", "").startswith("attachment"), f"review file: {h}")
     ok("images show inline; other files only download")
 
+    status, _, body = page("GET", f"/watch/{workspace}/r/public/events")
+    html = body.decode()
+    check(status == 200 and "<h2>Listening</h2>" in html and "<h2>Event log</h2>" in html
+          and '<span class="et">room.message</span>' in html and "whsec_" not in html,
+          f"events tab: {status}")
+    ok("Watch shows a room's event log and its listeners")
+
     status, _, body = page("GET", f"/watch/{workspace}/r/public/files")
     html = body.decode()
     check(status == 200 and "plan-final.md" in html and "pixel.png" in html, f"files tab: {status}")

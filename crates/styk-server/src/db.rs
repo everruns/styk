@@ -18,6 +18,7 @@ use worker::wasm_bindgen::JsValue;
 use worker::*;
 
 pub mod coordination;
+pub mod room_events;
 
 pub fn now_millis() -> u64 {
     Date::now().as_millis()

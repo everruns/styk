@@ -18,6 +18,7 @@ mod pages;
 mod people;
 mod people_pages;
 mod review;
+mod review_events;
 mod review_files;
 mod review_pages;
 mod tools;

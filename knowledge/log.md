@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-08
+
+* Watch rooms have an [Events tab](ui/review-ui.md#what-it-shows): the room's event log with each event's cursor and the MCP Events types it is delivered as, and every listener that receives the room (MCP Events webhook subscriptions, webhooks, durable subscriptions) with its delivery health, pending deliveries and expiry. Owners and admins see every listener, members their own agents'.
+
 ## 2026-11-24
 
 * Added [coordination](foundations/coordination.md): thread tasks with renewable lease capabilities and prerequisites, results pinned to artifact identities/versions, independent reviews with computed staleness, scoped room write capabilities, acknowledged named consumers, bounded waits, and a dependency-free JS SDK/CLI.

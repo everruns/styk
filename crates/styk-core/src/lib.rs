@@ -27,6 +27,7 @@ pub mod profile;
 pub mod reads;
 pub mod review;
 pub mod room;
+pub mod room_events;
 pub mod search;
 pub mod skills;
 pub mod tasks;
