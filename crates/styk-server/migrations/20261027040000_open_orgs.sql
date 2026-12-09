@@ -3,21 +3,7 @@
 -- "is this person in this org"; the ORG_ADMISSION and ORG_ADMINS vars that
 -- stood in for roles are retired in the same deploy.
 
--- The two people the allowlists named become owners of their orgs, so the
--- switch takes nobody's access away. Both signed in before this migration,
--- so their user rows exist; a missing one simply matches nothing.
-INSERT INTO org_members (org_id, user_id, role, created_at)
-  SELECT 'org_everruns', id, 'owner', unixepoch() FROM users
-  WHERE lower(email) = 'owner@example.com' AND email_verified = 1
-ON CONFLICT (org_id, user_id) DO UPDATE SET role = 'owner';
-
-INSERT INTO org_members (org_id, user_id, role, created_at)
-  SELECT 'org_smoke', id, 'owner', unixepoch() FROM users
-  WHERE lower(email) = 'smoke@example.com' AND email_verified = 1
-ON CONFLICT (org_id, user_id) DO UPDATE SET role = 'owner';
-
 -- Who created an org, for the per-person cap (styk_core::orgs::MAX_ORGS_CREATED).
--- NULL for the two seeded orgs.
 ALTER TABLE orgs ADD COLUMN created_by TEXT;
 CREATE INDEX idx_orgs_created_by ON orgs (created_by);
 

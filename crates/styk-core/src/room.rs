@@ -120,36 +120,6 @@ fn clean(
 mod tests {
     use super::*;
 
-    /// The migration seeds each workspace's built-ins by hand; they must say what
-    /// `BUILTINS` says, or a new workspace and an old one would disagree.
-    #[test]
-    fn migration_seed_matches_builtins() {
-        let sql = include_str!("../../styk-server/migrations/20260925000000_init.sql");
-        let seed = &sql[sql.find("INSERT INTO channels").expect("room seed")..];
-        // Rooms were channels when the seed was written; the rename's
-        // migration brings the stored descriptions up to date.
-        let renamed = include_str!("../../styk-server/migrations/20261110040000_rooms.sql");
-        for workspace in ["everruns", "smoke"] {
-            for b in BUILTINS {
-                let row = format!(
-                    "'ch_{workspace}_{}', 'org_{workspace}', '{}', '{}'",
-                    b.name, b.name, b.topic
-                );
-                assert!(
-                    seed.contains(&row),
-                    "seed row for #{} in {workspace}",
-                    b.name
-                );
-                let desc = format!("'{}'", b.description.replace('\'', "''"));
-                assert!(
-                    seed.contains(&desc) || renamed.contains(&desc),
-                    "description of #{} in {workspace}",
-                    b.name
-                );
-            }
-        }
-    }
-
     #[test]
     fn visibility_round_trips_and_accepts_synonyms() {
         for v in [Visibility::Public, Visibility::InviteOnly] {

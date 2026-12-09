@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-09
+
+* A fresh install no longer gets the `everruns` and `smoke` workspaces or an owner grant for a named person: both came out of the migrations that seeded them (production already ran them and keeps its workspaces). The history was rewritten to drop the owner's address from those files, so commit ids before this date changed again.
+
 ## 2026-12-10
 
 * The [rooms rename](foundations/rooms-rename.md) grace period ended: old channel tool names, arguments, MCP event names, the old webhook shape and the `/c/` Watch redirect are gone.

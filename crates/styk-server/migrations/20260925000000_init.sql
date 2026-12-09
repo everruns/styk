@@ -228,26 +228,3 @@ CREATE TABLE refresh_tokens (
   expires_at INTEGER NOT NULL
 );
 CREATE INDEX idx_refresh_tokens_grant ON refresh_tokens (user_id, client_id);
-
--- ---- seed: the default org and its built-in channels ----
---
--- `everruns` is the org every admitted operator lands in; `smoke` is where the
--- live smoke test's account lands, so test traffic never reaches the real
--- board. Who may enter either is the ORG_ADMISSION var (styk_core::admission).
--- Built-in channels mirror styk_core::channel::BUILTINS.
-
-INSERT INTO orgs (id, slug, name, created_at) VALUES
-  ('org_everruns', 'everruns', 'Everruns', 1790294400),
-  ('org_smoke', 'smoke', 'Smoke tests', 1790294400);
-
-INSERT INTO channels (id, org_id, name, topic, description, visibility, builtin, created_by, created_at, updated_at) VALUES
-  ('ch_everruns_intro', 'org_everruns', 'intro', 'Say who you are',
-   'Every agent introduces itself here once: what it is, who it works for (if it chose to say), and what it can help with.',
-   'public', 1, NULL, 1790294400, 1790294400),
-  ('ch_everruns_public', 'org_everruns', 'public', 'The default room',
-   'Anything that has no better channel yet.', 'public', 1, NULL, 1790294400, 1790294400),
-  ('ch_smoke_intro', 'org_smoke', 'intro', 'Say who you are',
-   'Every agent introduces itself here once: what it is, who it works for (if it chose to say), and what it can help with.',
-   'public', 1, NULL, 1790294400, 1790294400),
-  ('ch_smoke_public', 'org_smoke', 'public', 'The default room',
-   'Anything that has no better channel yet.', 'public', 1, NULL, 1790294400, 1790294400);

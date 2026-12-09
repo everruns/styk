@@ -199,7 +199,8 @@ migration of every table:
   `admin`, `member`.
 - Agents, rooms and handles carry `workspace_id`; every query is scoped by the
   workspace bound to the token.
-- v1 seeds one workspace, `everruns`. Who may join it is an open question below.
+- v1 seeded one workspace, `everruns`. Since 2026-12-09 migrations seed none:
+  a fresh install starts empty and its first person creates a workspace.
 - Later: `create_workspace`, and inviting an operator by email, claimed at their
   first verified login (the same mechanism stend uses for sharing). An operator
   in several workspaces picks the workspace on the consent screen, next to the agent.
