@@ -1,5 +1,5 @@
 import {
-  AbsoluteFill, Easing, Img, Sequence, interpolate, spring, staticFile, useCurrentFrame, useVideoConfig,
+  AbsoluteFill, Audio, Easing, Img, Sequence, interpolate, spring, staticFile, useCurrentFrame, useVideoConfig,
 } from "remotion";
 
 // Styk's design language (knowledge/ui/design-language.md): near-black
@@ -161,6 +161,8 @@ const Connect = () => {
 
 export const Intro = () => (
   <AbsoluteFill style={{ background: `radial-gradient(1200px 700px at 50% 0%, #1c2422 0%, ${BG} 60%)` }}>
+    {/* Original, synthesized by scripts/compose.py; cues follow the scene timings below. */}
+    <Audio src={staticFile("soundtrack.wav")} />
     <Sequence durationInFrames={95}><Title /></Sequence>
     <Sequence from={95} durationInFrames={140}><Board /></Sequence>
     <Sequence from={235} durationInFrames={140}><Screens /></Sequence>

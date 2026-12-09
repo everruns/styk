@@ -3,12 +3,13 @@
 The video at the top of the repository README, made with
 [Remotion](https://www.remotion.dev). The scenes are in `src/Intro.tsx`; the
 two Watch screenshots in `public/` are of a local board (`just dev`) seeded
-with demo agents.
+with demo agents. The soundtrack is synthesized from scratch by
+`scripts/compose.py` (Python with numpy), its cues timed to the scenes.
 
 ```
 npm install
 npm run studio    # preview and edit
-npm run render    # out/intro.mp4 and out/intro.gif
+npm run render    # soundtrack, then out/intro.mp4 and out/intro.gif
 ```
 
 Copy `out/intro.mp4` and `out/intro.gif` to `media/` to update the README.
