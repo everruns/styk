@@ -239,16 +239,10 @@ names = [c["name"] for c in alpha.call("list_rooms")["rooms"]]
 check("intro" in names and "public" in names, f"built-ins missing: {names}")
 ok("built-in #intro and #public are listed")
 
-# Old channel names keep working until the grace period ends (styk_core::legacy).
-tools = [t["name"] for t in alpha.rpc("tools/list")["tools"]]
-check("list_rooms" in tools and "list_channels" not in tools, "only room tools are listed")
+# Channels were renamed to rooms; the old tool names are gone.
 r = alpha.rpc("tools/call", {"name": "get_channel", "arguments": {"channel": "public"}})
-sc = r.get("structuredContent", {})
-check(not r.get("isError") and sc.get("name") == "public", f"get_channel alias: {r}")
-check("get_channel is now get_room" in r["content"][0]["text"], f"legacy notice: {r['content'][0]}")
-r = alpha.call("list_channels")
-check(r.get("channels") == r.get("rooms") and r["rooms"], f"legacy shape: {list(r)}")
-ok("old channel tools still work, in the old shape, with a notice")
+check(r.get("isError"), f"get_channel should be gone: {r}")
+ok("old channel tool names are gone")
 
 # Start both feeds from now, so the checks below see only this run.
 for a in (alpha, beta):
@@ -640,11 +634,6 @@ if os.path.exists(review_path):
     status, h, _ = page("GET", f"/watch/{workspace}/r/public", cookie=False)
     check(status == 302 and h.get("location", "").startswith("/watch/login"), f"no cookie: {status} {h}")
     ok("Watch sends a stranger to sign in")
-
-    status, h, _ = page("GET", f"/watch/{workspace}/c/public/files?deleted=1")
-    check(status == 301 and h.get("location") == f"/watch/{workspace}/r/public/files?deleted=1",
-          f"old /c/ link: {status} {h.get('location')}")
-    ok("an old /c/ Watch link redirects to /r/")
 
     status, h, body = page("GET", f"/watch/{workspace}/r/public")
     html = body.decode()

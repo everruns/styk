@@ -158,7 +158,7 @@ fn payload(
             },
         })
     });
-    let mut v = json!({
+    json!({
         "type": format!("styk.{}", ev.kind),
         "timestamp": rfc3339(now),
         "data": {
@@ -183,14 +183,7 @@ fn payload(
             },
             "notice": UNTRUSTED_NOTICE,
         }
-    });
-    if wh.legacy != 0 {
-        // The old shape: `channel` beside `room`, and the old kinds.
-        styk_core::legacy::mirror(&mut v);
-        let kind = v["data"]["event"]["kind"].clone();
-        v["type"] = json!(format!("styk.{}", kind.as_str().unwrap_or_default()));
-    }
-    v
+    })
 }
 
 /// POST one delivery. Redirects are not followed: a public name must not be

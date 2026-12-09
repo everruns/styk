@@ -1833,15 +1833,11 @@ pub struct Webhook {
     pub created_at: i64,
     #[serde(default)]
     pub pending: i64,
-    /// Made before rooms were channels: delivered in the old shape until the
-    /// grace period ends (styk_core::legacy).
-    #[serde(default)]
-    pub legacy: i64,
 }
 
 const WEBHOOK_COLS: &str =
     "w.id, w.workspace_id, w.agent_id, w.url, w.description, w.filter, w.active,
-     w.disabled_reason, w.failing_since, w.last_success_at, w.created_at, w.legacy,
+     w.disabled_reason, w.failing_since, w.last_success_at, w.created_at,
      (SELECT COUNT(*) FROM webhook_deliveries d WHERE d.webhook_id = w.id) AS pending";
 
 pub async fn webhooks_of(db: &D1Database, agent_id: &str) -> Result<Vec<Webhook>> {

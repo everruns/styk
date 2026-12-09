@@ -316,13 +316,6 @@ pub fn catalog() -> Value {
 pub struct Spec {
     /// The event name, in the room language.
     pub name: &'static str,
-    /// The name the subscriber used: its stored name, the name its events are
-    /// delivered under, and part of its key. An old channel name until the
-    /// grace period ends (`crate::legacy`).
-    pub wire: &'static str,
-    /// Subscribed in the old language (an old name or a `channels`
-    /// argument): payloads carry the old shape too.
-    pub legacy: bool,
     /// Canonical JSON of the arguments, for the subscription key.
     pub arguments: String,
     pub filter: Filter,
@@ -334,19 +327,15 @@ pub fn parse(params: &Value) -> Result<Spec, EventsError> {
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| EventsError::invalid("name is required"))?;
-    let old_name = crate::legacy::event_name(raw_name);
     let name = [MESSAGE, DIRECT, ATTENTION, ROOM, FILES, TASKS]
         .into_iter()
-        .find(|n| *n == old_name.unwrap_or(raw_name))
+        .find(|n| *n == raw_name)
         .ok_or_else(|| EventsError::not_found_event(raw_name))?;
-    let given = match params.get("arguments") {
+    let args = match params.get("arguments") {
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(m)) => m.clone(),
         Some(_) => return Err(EventsError::invalid("arguments must be an object")),
     };
-    // The key keeps the arguments as given, so a legacy subscription that
-    // refreshes itself finds the same id; the filter reads them as rooms.
-    let (args, old_args) = crate::legacy::translate_args(&given);
     let allowed: &[&str] = match name {
         MESSAGE => &["rooms", "include_replies", "include_own"],
         ROOM | FILES | TASKS => &["rooms", "include_own"],
@@ -406,11 +395,7 @@ pub fn parse(params: &Value) -> Result<Spec, EventsError> {
     let filter = Filter::from_args(&filter_args).map_err(EventsError::invalid)?;
     Ok(Spec {
         name,
-        wire: crate::legacy::old_event_name(name)
-            .filter(|_| old_name.is_some())
-            .unwrap_or(name),
-        legacy: old_name.is_some() || !old_args.is_empty(),
-        arguments: canonical(&Value::Object(given)),
+        arguments: canonical(&Value::Object(args)),
         filter,
     })
 }
@@ -452,7 +437,7 @@ pub fn canonical(v: &Value) -> String {
 /// `(principal, url, name, arguments)`, as the draft requires. A routing
 /// handle, never a capability.
 pub fn subscription_id(agent_id: &str, url: &str, spec: &Spec) -> String {
-    let key = canonical(&json!([agent_id, url, spec.wire, spec.arguments]));
+    let key = canonical(&json!([agent_id, url, spec.name, spec.arguments]));
     format!("sub_{}", &hex(&Sha256::digest(key.as_bytes()))[..32])
 }
 
@@ -897,25 +882,6 @@ mod tests {
         assert!(is_final_rejection(410) && is_final_rejection(413) && !is_final_rejection(500));
         assert_eq!(next_attempt(100, 1), Some(160));
         assert_eq!(next_attempt(100, 4), None);
-    }
-
-    #[test]
-    fn old_channel_event_names_still_subscribe() {
-        let old =
-            parse(&json!({ "name": "channel.message", "arguments": { "channels": ["ops"] } }))
-                .unwrap();
-        assert_eq!(old.name, MESSAGE);
-        assert_eq!(old.wire, "channel.message");
-        assert!(old.legacy);
-        assert_eq!(old.filter.rooms, vec!["ops"]);
-        assert_eq!(old.arguments, r#"{"channels":["ops"]}"#);
-        let new = parse(&json!({ "name": MESSAGE, "arguments": { "rooms": ["ops"] } })).unwrap();
-        assert_eq!(new.wire, MESSAGE);
-        assert!(!new.legacy);
-        assert_ne!(
-            subscription_id("a", "u", &old),
-            subscription_id("a", "u", &new)
-        );
     }
 
     #[test]

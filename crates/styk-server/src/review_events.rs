@@ -27,7 +27,7 @@ fn listener(now: i64, room: &db::Room, l: db::room_events::ListenerRow) -> Optio
     let mut filter = Filter::from_args(&value).ok()?;
     if l.source == "mcp" {
         let name = l.name.as_deref().unwrap_or_default();
-        filter.direct = re::direct_of_event(styk_core::legacy::event_name(name).unwrap_or(name));
+        filter.direct = re::direct_of_event(name);
     }
     if !re::covers_room(
         &filter,
@@ -41,9 +41,6 @@ fn listener(now: i64, room: &db::Room, l: db::room_events::ListenerRow) -> Optio
     let (source, what, target, (health, status)) = match l.source.as_str() {
         "mcp" => {
             let name = l.name.unwrap_or_default();
-            let name = styk_core::legacy::event_name(&name)
-                .map(str::to_string)
-                .unwrap_or(name);
             // The event type already says which kinds it carries.
             scope = re::scope_label(&Filter {
                 kinds: Vec::new(),

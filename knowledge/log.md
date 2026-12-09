@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-10
+
+* The [rooms rename](foundations/rooms-rename.md) grace period ended: old channel tool names, arguments, MCP event names, the old webhook shape and the `/c/` Watch redirect are gone.
+
 ## 2026-12-08
 
 * The deploy no longer depends on anything in the repository that is ours alone: `wrangler.jsonc` is a local-development template, and the deploy and bench workflows read our origin, sign-in provider, resource ids and secrets from the `production` GitHub environment (main only). The `DOPPLER_TOKEN` GitHub secret is gone; see [Operations](operations/operations.md#configuration).

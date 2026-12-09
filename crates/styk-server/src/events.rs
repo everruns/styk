@@ -27,7 +27,7 @@ use styk_core::links::Watch;
 use styk_core::mcp::UNTRUSTED_NOTICE;
 use styk_core::parts::preview;
 use styk_core::time::rfc3339;
-use styk_core::{access, feed, legacy, mcp_modern};
+use styk_core::{access, feed, mcp_modern};
 use worker::d1::D1Database;
 use worker::*;
 
@@ -89,14 +89,6 @@ struct Sub {
 
 async fn resolve(d1: &D1Database, caller: &db::Caller, params: &Value) -> Out<Sub> {
     let mut spec = ev::parse(params)?;
-    if spec.legacy {
-        console_log!(
-            "legacy: @{} in {} subscribed to {} the old way",
-            caller.handle,
-            caller.workspace_slug,
-            spec.wire
-        );
-    }
     let mut ids = Vec::new();
     let mut names = Vec::new();
     for raw in &spec.filter.rooms {
@@ -174,7 +166,6 @@ fn data(
     e: &db::EventRow,
     msg: Option<&db::Message>,
     w: &Watch,
-    legacy: bool,
 ) -> Value {
     let message = msg.map(|m| {
         let deleted = m.deleted_at.is_some();
@@ -186,7 +177,7 @@ fn data(
             "preview": if deleted { String::new() } else { preview(&m.plain_text, WEBHOOK_PREVIEW_CHARS) },
         })
     });
-    let mut v = json!({
+    json!({
         "workspace": workspace,
         "agent": handle,
         "kind": e.kind,
@@ -202,11 +193,7 @@ fn data(
         "detail": e.detail_json(),
         "url": e.url(w),
         "notice": UNTRUSTED_NOTICE,
-    });
-    if legacy {
-        legacy::mirror(&mut v);
-    }
-    v
+    })
 }
 
 /// Occurrences for a batch. Push and webhook carry a cursor on each event;
@@ -231,17 +218,10 @@ async fn occurrences(
         .map(|e| {
             let msg = e.message_id.as_ref().and_then(|id| msgs.get(id));
             ev::occurrence(
-                spec.wire,
+                spec.name,
                 e.seq,
                 &rfc3339(e.created_at),
-                data(
-                    &caller.workspace_slug,
-                    &caller.handle,
-                    e,
-                    msg,
-                    &w,
-                    spec.legacy,
-                ),
+                data(&caller.workspace_slug, &caller.handle, e, msg, &w),
                 with_cursor.then_some(e.seq),
             )
         })
@@ -464,7 +444,7 @@ async fn subscribe(env: &Env, caller: &db::Caller, params: &Value) -> Out<Value>
         id: id.clone(),
         workspace_id: caller.workspace_id.clone(),
         agent_id: caller.agent_id.clone(),
-        name: sub.spec.wire.to_string(),
+        name: sub.spec.name.to_string(),
         arguments: sub.spec.arguments.clone(),
         filter: sub.spec.filter.to_json().to_string(),
         url,
@@ -709,7 +689,6 @@ async fn deliver_one(
             &e,
             msg.as_ref(),
             &Watch::new(origin, &workspace.slug),
-            stored_spec(&sub).is_some_and(|s| s.legacy),
         ),
         Some(cursor),
     )

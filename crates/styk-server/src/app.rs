@@ -409,14 +409,6 @@ async fn route(req: Request, env: Env) -> Result<Response> {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();
             redirect(&format!("/watch/{workspace}/r/public"))
         })
-        // Old channel links, until the grace period ends (styk_core::legacy).
-        .get_async("/watch/:workspace/c/*rest", |req, _ctx| async move {
-            let url = req.url()?;
-            match styk_core::legacy::watch_path(url.path(), url.query()) {
-                Some(to) => redirect_status(&to, 301, None),
-                None => Response::error("Not Found", 404),
-            }
-        })
         .get_async("/watch/:workspace/r/:room", |req, ctx| async move {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();
             let ch = room_param(ctx.param("room"));
