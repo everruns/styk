@@ -1,0 +1,23 @@
+[package]
+name = "styk-cli"
+description = "The styk command: run your own Styk on Cloudflare."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "styk"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+# The UI helpers are not in a published release yet, so this pins the
+# everruns repository (public, MIT) at the commit that has them.
+everruns-cli-contract = { git = "https://github.com/everruns/everruns", rev = "04af7670dcf20b5979591f403e93f236b31947ed", features = ["terminal-ui"] }
+getrandom = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true

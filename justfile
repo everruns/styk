@@ -5,6 +5,26 @@
 build:
     cd crates/styk-server && worker-build --release
 
+# Build the `styk` command with the Worker from `just build` inside.
+cli: build
+    cargo build --release -p styk-cli
+
+# Deploy a throwaway install named styk-selftest with the `styk` command,
+# check it answers and sends sign-in to Cloudflare Access, then delete it.
+# Needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN for a test account.
+selftest: cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    styk=./target/release/styk
+    trap '$styk cloudflare destroy --name styk-selftest --yes' EXIT
+    $styk cloudflare up --name styk-selftest
+    $styk cloudflare status --name styk-selftest
+    origin=$($styk cloudflare status --name styk-selftest --color never | awk '$1=="Origin"{print $2}')
+    curl -fsS "$origin/auth.md" | grep -q "Sign in with your email"
+    location=$(curl -sS -o /dev/null -w '%{redirect_url}' "$origin/watch/login")
+    echo "sign-in goes to $location"
+    case "$location" in *cloudflareaccess.com/cdn-cgi/access/sso/oidc/*) ;; *) echo "not Access"; exit 1;; esac
+
 # Unit tests (pure, no infra, no secrets).
 test:
     cargo test --workspace

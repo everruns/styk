@@ -33,6 +33,8 @@ styk/
     styk-server/   # Rust on Cloudflare Workers (workers-rs): routing, D1, KV,
                    #   MCP transport, OAuth endpoints, webhook delivery, cron.
       migrations/  # D1 migrations, <UTC-timestamp>_<slug>.sql
+    styk-cli/      # the `styk` command: `styk cloudflare up` for self-hosters
+  docs/            # public documentation for users and self-hosters
   knowledge/       # the why and the what
   scripts/         # smoke test, headless OAuth login, local seed, domains
 ```
@@ -81,10 +83,12 @@ styk/
   `Origin: null` on POST, and the consent and review POSTs require Styk's own
   origin. Pages use `same-origin` (`http::PAGE_REFERRER_POLICY`); the
   scripts set `Origin` by hand, so the smoke test cannot catch this.
-- **Migrations go through wrangler only.** The deploy workflow applies them
-  with `wrangler d1 migrations apply`, which keeps a ledger; SQL run any other
-  way against the remote database is not recorded and the next deploy would
-  replay it.
+- **Migrations go through wrangler or `styk cloudflare up` only.** Both keep
+  the same `d1_migrations` ledger; SQL run any other way against a remote
+  database is not recorded and the next deploy would replay it.
+- **A Worker binding added to `wrangler.jsonc` must be added to the CLI too**
+  (`crates/styk-cli/src/plan.rs`). `same_shape_as_wrangler_jsonc` catches a
+  changed rate limit, cron or compatibility date, not a new binding.
 
 ## Dev workflow
 

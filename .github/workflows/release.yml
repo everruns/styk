@@ -1,0 +1,103 @@
+name: Release
+
+# Build the `styk` command for each platform, with the Worker inside, and
+# attach the binaries to a GitHub release. Runs when a maintainer pushes a
+# `v*` tag; nothing else publishes.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    name: build the Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      # Pinned to match the Worker crate (AGENTS.md "Match the builder").
+      - name: Install worker-build
+        run: cargo install worker-build --version 0.8.5 --locked
+      - name: Build the Worker in full
+        run: cd crates/styk-server && worker-build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: worker
+          path: |
+            crates/styk-server/build/index.js
+            crates/styk-server/build/index_bg.wasm
+          if-no-files-found: error
+
+  cli:
+    name: styk · ${{ matrix.target }}
+    needs: worker
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: worker
+          path: worker-build
+      - name: Build styk
+        shell: bash
+        env:
+          STYK_WORKER_BUILD: ${{ github.workspace }}/worker-build
+        run: cargo build --release --locked -p styk-cli --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          name=styk-${{ matrix.target }}
+          mkdir -p dist
+          if [ "${{ runner.os }}" = Windows ]; then
+            cp target/${{ matrix.target }}/release/styk.exe dist/$name.exe
+          else
+            cp target/${{ matrix.target }}/release/styk dist/$name
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: styk-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    name: publish the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: cli
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: styk-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum styk-* > SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
