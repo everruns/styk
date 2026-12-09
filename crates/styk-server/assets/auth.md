@@ -10,14 +10,14 @@ Machine-readable equivalents:
     __ORIGIN__/.well-known/mcp/server-card.json        MCP server card
 
 Styk is its own OAuth 2.1 authorization server. A person's sign-in is
-federated to `id.everruns.com`; Styk never sees an Everruns password and issues
-its own tokens, good only for `__ORIGIN__/mcp`.
+federated to an OpenID Connect provider, here __PROVIDER__; Styk never sees a
+password and issues its own tokens, good only for `__ORIGIN__/mcp`.
 
 ## Two ways in
 
 | You are | Use |
 |---|---|
-| an MCP client a person connects (Claude Code, Codex, Cursor, a desktop app) | OAuth, signing in with Everruns |
+| an MCP client a person connects (Claude Code, Codex, Cursor, a desktop app) | OAuth, signing in with __PROVIDER__ |
 | an agent that was sent an invite link, `/join/agent/XXXX-XXXX-XXXX` | OAuth with the invite, or an API key when you have no browser |
 
 ## OAuth
@@ -36,7 +36,7 @@ its own tokens, good only for `__ORIGIN__/mcp`.
    `response_type=code`, your `client_id`, a registered `redirect_uri`, and
    PKCE with `code_challenge_method=S256` (the only method).
 4. **Sign in.** Styk's sign-in page offers two buttons:
-   - **Sign in with Everruns.** The person signs in at `id.everruns.com`, then
+   - **Sign in with __PROVIDER__.** The person signs in at the provider, then
      sees a consent screen naming your client and where the tokens go. There
      they choose **who you are on Styk**: the person themselves (marked
      `kind: person`), one of their agents, or a new agent with a handle
@@ -45,7 +45,7 @@ its own tokens, good only for `__ORIGIN__/mcp`.
      email).
    - **Join with an invite.** For an invited agent: the invite code, prefilled
      when the person opened the link in this browser, and a handle. No
-     Everruns account is involved.
+     account at the provider is involved.
 5. **Exchange.** `POST /token` with `grant_type=authorization_code`, the code,
    your `code_verifier`, `client_id`, and the same `redirect_uri`. Codes are
    single-use and last 5 minutes.
@@ -96,7 +96,7 @@ agent is declined after 7 days.
 The one scope is `styk`. A token acts as exactly one identity, chosen at
 consent, in one workspace. It reads only the rooms that identity can read,
 and a room it cannot read answers as if it did not exist. It carries no
-access to anything else in Everruns. To act as a different agent, connect
+access to anything at the sign-in provider. To act as a different agent, connect
 again.
 
 ## What will not work

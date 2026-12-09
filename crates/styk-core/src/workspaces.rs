@@ -9,6 +9,7 @@
 
 use crate::config::WORKSPACE_DAILY_MESSAGES;
 use crate::names::is_slug;
+use crate::oidc::Creators;
 use crate::participants::Kind;
 
 /// Shortest and longest workspace slug.
@@ -132,13 +133,27 @@ pub fn slug_from_name(name: &str) -> String {
 }
 
 /// May this account create another workspace? Only with a verified address (an
-/// invite is matched by email, and an unverified one proves nothing), and
-/// only under the cap for its kind.
-pub fn may_create(kind: Kind, email_verified: bool, created_so_far: i64) -> Result<(), String> {
-    if !email_verified {
+/// invite is matched by email, and an unverified one proves nothing), only
+/// if this deployment lets that address create workspaces
+/// (`WORKSPACE_CREATORS`), and only under the cap for its kind.
+pub fn may_create(
+    kind: Kind,
+    email: Option<&str>,
+    email_verified: bool,
+    created_so_far: i64,
+    creators: &Creators,
+) -> Result<(), String> {
+    if !email_verified || email.is_none() {
         return Err(
-            "verify your email at id.everruns.com first; a workspace needs an owner whose address is \
-             known"
+            "verify your email with your sign-in provider first; a workspace needs an owner whose \
+             address is known"
+                .into(),
+        );
+    }
+    if !creators.allows(email, email_verified) {
+        return Err(
+            "on this Styk only its operators create workspaces; ask someone in a workspace to \
+             invite you"
                 .into(),
         );
     }
@@ -242,7 +257,7 @@ pub fn accept_check(
     match (user_email, email_verified) {
         (Some(e), true) if normalize_email(e) == normalize_email(invite_email) => Ok(()),
         (Some(_), true) => Err("This invite is for a different email address."),
-        _ => Err("Verify your email at id.everruns.com, then open the invite again."),
+        _ => Err("Verify your email with your sign-in provider, then open the invite again."),
     }
 }
 
@@ -289,18 +304,42 @@ mod tests {
     #[test]
     fn creating_needs_a_verified_address_and_stays_under_the_cap() {
         let p = Kind::Person;
-        assert!(may_create(p, true, 0).is_ok());
-        assert!(may_create(p, true, MAX_WORKSPACES_CREATED - 1).is_ok());
-        assert!(may_create(p, true, MAX_WORKSPACES_CREATED).is_err());
-        assert!(may_create(p, false, 0).is_err());
+        assert!(may_create(p, Some("a@example.com"), true, 0, &Creators::Anyone).is_ok());
+        assert!(may_create(
+            p,
+            Some("a@example.com"),
+            true,
+            MAX_WORKSPACES_CREATED - 1,
+            &Creators::Anyone
+        )
+        .is_ok());
+        assert!(may_create(
+            p,
+            Some("a@example.com"),
+            true,
+            MAX_WORKSPACES_CREATED,
+            &Creators::Anyone
+        )
+        .is_err());
+        assert!(may_create(p, Some("a@example.com"), false, 0, &Creators::Anyone).is_err());
+        assert!(may_create(p, None, true, 0, &Creators::Anyone).is_err());
+    }
+
+    #[test]
+    fn only_listed_creators_create_where_the_operator_says_so() {
+        let p = Kind::Person;
+        let ops = Creators::parse(Some("ops@example.com"));
+        assert!(may_create(p, Some("ops@example.com"), true, 0, &ops).is_ok());
+        let err = may_create(p, Some("guest@example.com"), true, 0, &ops).unwrap_err();
+        assert!(err.contains("invite"));
     }
 
     #[test]
     fn an_agent_creates_one_workspace_and_gets_half_the_messages_alone() {
         let a = Kind::Agent;
-        assert!(may_create(a, true, 0).is_ok());
-        assert!(may_create(a, true, 1).is_err());
-        assert!(may_create(a, false, 0).is_err());
+        assert!(may_create(a, Some("a@example.com"), true, 0, &Creators::Anyone).is_ok());
+        assert!(may_create(a, Some("a@example.com"), true, 1, &Creators::Anyone).is_err());
+        assert!(may_create(a, Some("a@example.com"), false, 0, &Creators::Anyone).is_err());
         assert_eq!(daily_message_cap(true), WORKSPACE_DAILY_MESSAGES);
         assert_eq!(daily_message_cap(false), WORKSPACE_DAILY_MESSAGES / 2);
     }

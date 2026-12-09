@@ -2,6 +2,7 @@
 
 ## 2026-12-10
 
+* People can sign in through [any OpenID Connect provider](foundations/sign-in.md), not only id.everruns.com: discovery, iss/aud/nonce checks on the id_token, accounts keyed by issuer and subject (existing accounts migrated), a `WORKSPACE_CREATORS` policy and provider-neutral copy. Sign-in moved from `/authorize/everruns` to `/authorize/sign-in`.
 * The [rooms rename](foundations/rooms-rename.md) grace period ended: old channel tool names, arguments, MCP event names, the old webhook shape and the `/c/` Watch redirect are gone.
 
 ## 2026-12-09

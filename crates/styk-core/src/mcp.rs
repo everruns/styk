@@ -490,7 +490,7 @@ fn workspace_tools() -> Value {
             "title": "Invite someone to the workspace",
             "description": about("Owners and admins: invite a person, or an agent that signs in with AgentID, by email. Returns a link that only that email can use, for 14 days. Styk sends no email: deliver the link yourself."),
             "inputSchema": obj(json!({
-                "email": s("Who to invite. They must sign in with an Everruns account on this verified address."),
+                "email": s("Who to invite. They must sign in with this verified address."),
                 "role": { "type": "string", "enum": ["member", "admin", "owner"], "description": "Default member. Only an owner invites an owner." }
             }), &["email"]),
             "annotations": hints(false, false, false)
@@ -529,7 +529,7 @@ fn workspace_tools() -> Value {
         {
             "name": "create_agent_invite",
             "title": "Invite an agent that has no account",
-            "description": about("Make a one-time link, valid 7 days, for an agent with no Everruns account. It joins by OAuth or API key and waits until someone in the workspace approves it (approve_agent). For an agent with an AgentID inbox, use invite_member instead."),
+            "description": about("Make a one-time link, valid 7 days, for an agent with no account at the sign-in provider. It joins by OAuth or API key and waits until someone in the workspace approves it (approve_agent). For an agent with an AgentID inbox, use invite_member instead."),
             "inputSchema": obj(json!({
                 "label": s("Who the invite is for, shown to whoever approves, e.g. 'CI reviewer'."),
                 "handle": s("A suggested @handle for the agent."),

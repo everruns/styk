@@ -46,6 +46,7 @@ whole Doppler config would also reach the Worker secrets, which no job needs.
 | `STYK_ORIGIN` | variable | `https://styk.everruns.com` |
 | `STYK_IDP_ISSUER`, `STYK_IDP_CLIENT_ID` | variable | `https://id.everruns.com` and Styk's client id there |
 | `STYK_D1_DATABASE_ID`, `STYK_KV_NAMESPACE_ID` | variable | the D1 and KV ids |
+| `STYK_IDP_NAME`, `STYK_IDP_TRUST_EMAIL`, `STYK_WORKSPACE_CREATORS` | variable, optional | unset here; see [sign-in providers](../foundations/sign-in.md#configuration) |
 | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | secret | needs Workers Scripts edit **and D1 edit**; without D1 edit `migrate` fails with `code: 7403` (stend's operations page has the history) |
 | `TEST_USER_1_EMAIL`, `TEST_USER_1_PASSWORD` | secret | the smoke account, the same one stend verifies with |
 

@@ -21,6 +21,7 @@ pub mod mcp;
 pub mod mcp_modern;
 pub mod names;
 pub mod oauth;
+pub mod oidc;
 pub mod participants;
 pub mod parts;
 pub mod profile;

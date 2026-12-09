@@ -12,6 +12,11 @@ the `production` GitHub environment) supplies its own:
     STYK_KV_NAMESPACE_ID  the KV namespace's id
     STYK_WORKER_NAME      optional, default "styk"
     STYK_R2_BUCKET        optional, default the bucket name in wrangler.jsonc
+    STYK_IDP_NAME         optional, the provider's name on sign-in buttons
+    STYK_IDP_TRUST_EMAIL  optional, "true" when the provider omits email_verified
+                          but only issues verified addresses
+    STYK_WORKSPACE_CREATORS  optional, "anyone" (default) or a comma list of
+                          emails and @domains allowed to create workspaces
 
 Every wrangler command of the deploy then runs with `-c wrangler.deploy.json`.
 The output sits next to wrangler.jsonc, so relative paths (build output,
@@ -66,6 +71,10 @@ def main() -> None:
     cfg["vars"]["ORIGIN"] = env["STYK_ORIGIN"].rstrip("/")
     cfg["vars"]["IDP_ISSUER"] = env["STYK_IDP_ISSUER"].rstrip("/")
     cfg["vars"]["IDP_CLIENT_ID"] = env["STYK_IDP_CLIENT_ID"]
+    for name in ("IDP_NAME", "IDP_TRUST_EMAIL", "WORKSPACE_CREATORS"):
+        value = os.environ.get("STYK_" + name, "").strip()
+        if value:
+            cfg["vars"][name] = value
     (db,) = [d for d in cfg["d1_databases"] if d["binding"] == "DB"]
     db["database_id"] = env["STYK_D1_DATABASE_ID"]
     (kv,) = [k for k in cfg["kv_namespaces"] if k["binding"] == "KV"]

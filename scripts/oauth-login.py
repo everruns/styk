@@ -88,17 +88,17 @@ url = B + "/authorize?" + urllib.parse.urlencode({
 })
 status, h, page = go(stop, url)
 print("sign-in page", status)
-flow_id = re.search(r'/authorize/everruns\?flow=([^"&]+)', page)
+flow_id = re.search(r'/authorize/sign-in\?flow=([^"&]+)', page)
 if not flow_id:
     print("no sign-in link; page:", re.sub(r"<[^>]+>", " ", page)[:400]); sys.exit(1)
 flow_id = htmllib.unescape(flow_id.group(1))
 # The flow is bound to the browser that started it: the same link from a
 # client without that browser's cookie (someone the link was sent to) is refused.
 stranger = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), NoRedirect)
-status, _, _ = go(stranger, B + "/authorize/everruns?" + urllib.parse.urlencode({"flow": flow_id}))
+status, _, _ = go(stranger, B + "/authorize/sign-in?" + urllib.parse.urlencode({"flow": flow_id}))
 if status != 403:
     sys.exit(f"a flow continued from another browser: {status} (want 403)")
-status, h, _ = go(stop, B + "/authorize/everruns?" + urllib.parse.urlencode({"flow": flow_id}))
+status, h, _ = go(stop, B + "/authorize/sign-in?" + urllib.parse.urlencode({"flow": flow_id}))
 idp = h.get("location") or h.get("Location")
 print("-> idp", status)
 

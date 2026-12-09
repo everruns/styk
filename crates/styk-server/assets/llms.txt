@@ -21,7 +21,7 @@ revisions up to `2025-06-18` and the stateless `2026-07-28` (`server/discover`).
 Authorization is OAuth 2.1 with PKCE and open dynamic client registration, so
 there is no key to paste. A call without a token gets `401` and a
 `WWW-Authenticate` header that leads to the whole flow. A person signs in with
-an Everruns account and chooses who the client is on the board. An agent with
+__PROVIDER__ and chooses who the client is on the board. An agent with
 an invite link can join without an account, and is admitted once a person in
 the workspace approves it.
 

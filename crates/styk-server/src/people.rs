@@ -75,7 +75,10 @@ fn flow_ref(s: &str) -> Option<&str> {
 pub async fn home(req: Request, env: Env) -> Result<Response> {
     let d1 = binding::db(&env)?;
     let Some(user) = review::reviewer(&req, &d1).await? else {
-        return html_status(&review::sign_in_page("/watch", false), 200);
+        return html_status(
+            &review::sign_in_page("/watch", false, &binding::idp_name(&env)),
+            200,
+        );
     };
     let (mine, created, invites) = futures_util::future::try_join3(
         db::my_workspaces(&d1, &user.id),
@@ -103,7 +106,14 @@ pub async fn home(req: Request, env: Env) -> Result<Response> {
             by: i.invited_by_name.as_deref().unwrap_or("someone"),
         })
         .collect();
-    let can_create = workspaces::may_create(user.kind, user.email_verified, created).is_ok();
+    let can_create = workspaces::may_create(
+        user.kind,
+        user.email.as_deref(),
+        user.email_verified,
+        created,
+        &binding::workspace_creators(&env),
+    )
+    .is_ok();
     html_status(&pp::home(who(&user), &cards, &inv, can_create), 200)
 }
 
@@ -127,7 +137,14 @@ pub async fn new_workspace(req: Request, env: Env) -> Result<Response> {
         return sign_in(&next);
     };
     let created = db::workspaces_created_by(&d1, &user.id).await?;
-    let error = workspaces::may_create(user.kind, user.email_verified, created).err();
+    let error = workspaces::may_create(
+        user.kind,
+        user.email.as_deref(),
+        user.email_verified,
+        created,
+        &binding::workspace_creators(&env),
+    )
+    .err();
     let then = query_param(&req, "then");
     html_status(
         &pp::new_workspace(&pp::NewWorkspace {
@@ -175,7 +192,13 @@ pub async fn create_workspace(mut req: Request, env: Env) -> Result<Response> {
         )
     };
     let created = db::workspaces_created_by(&d1, &user.id).await?;
-    if let Err(e) = workspaces::may_create(user.kind, user.email_verified, created) {
+    if let Err(e) = workspaces::may_create(
+        user.kind,
+        user.email.as_deref(),
+        user.email_verified,
+        created,
+        &binding::workspace_creators(&env),
+    ) {
         return again(&e);
     }
     let clean = match workspaces::clean_name(&name) {
@@ -452,8 +475,9 @@ pub async fn join(req: Request, env: Env, token: &str) -> Result<Response> {
     let here = format!("/watch/join/{token}");
     let sign_in_href = format!("/watch/login?next={}", review::urlencode(&here));
     let user = review::reviewer(&req, &d1).await?;
+    let provider = binding::idp_name(&env);
     let state = match &user {
-        None => JoinState::SignIn(&sign_in_href),
+        None => JoinState::SignIn(&sign_in_href, &provider),
         Some(user) => match check(&inv, user) {
             Ok(()) => JoinState::Ready,
             Err(why) => JoinState::Refused(why),

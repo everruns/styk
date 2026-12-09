@@ -13,7 +13,7 @@ use styk_core::cimd;
 use styk_core::config::{
     ACCESS_TOKEN_TTL, AUTH_CODE_TTL, DEFAULT_SCOPE, LOGIN_FLOW_TTL, REFRESH_TOKEN_TTL,
 };
-use styk_core::crypto::{self, random_bytes, random_token, sha256_hex, verify_pkce};
+use styk_core::crypto::{random_bytes, random_token, sha256_hex, verify_pkce};
 use styk_core::names;
 use styk_core::oauth;
 use styk_core::participants::{Kind, Origin};
@@ -33,7 +33,7 @@ struct Flow {
     state: Option<String>,
     code_challenge: String,
     resource: Option<String>,
-    /// PKCE verifier for Styk's own leg against id.everruns.com.
+    /// PKCE verifier (and nonce seed) for Styk's own leg against the provider.
     idp_verifier: String,
     /// Set once the upstream login completes.
     user_id: Option<String>,
@@ -375,7 +375,7 @@ pub async fn authorize(req: Request, env: Env) -> Result<Response> {
     put_flow(&env, &flow_id, &flow).await?;
 
     // Who is connecting: a person (or an agent they run), who signs in with
-    // Everruns, or an invited agent, which has no account.
+    // the provider, or an invited agent, which has no account.
     let code = agent_join::remembered_code(&req);
     let handle = names::handle_from_client_name(&flow.client_name).unwrap_or_default();
     let mut res = html_status(
@@ -386,6 +386,7 @@ pub async fn authorize(req: Request, env: Env) -> Result<Response> {
             handle: &handle,
             invite_first: code.is_some(),
             error: None,
+            provider: &binding::idp_name(&env),
         }),
         200,
     )?;
@@ -394,10 +395,10 @@ pub async fn authorize(req: Request, env: Env) -> Result<Response> {
     Ok(res)
 }
 
-// ---- GET /authorize/everruns ----
+// ---- GET /authorize/sign-in ----
 
-/// "Sign in with Everruns": the parked flow continues at id.everruns.com.
-pub async fn authorize_everruns(req: Request, env: Env) -> Result<Response> {
+/// "Sign in with {provider}": the parked flow continues at the provider.
+pub async fn authorize_sign_in(req: Request, env: Env) -> Result<Response> {
     let Some(flow_id) = query_param(&req, "flow") else {
         return page(
             "Nothing to authorize",
@@ -415,15 +416,21 @@ pub async fn authorize_everruns(req: Request, env: Env) -> Result<Response> {
     if !same_browser(&req, flow.browser_hash.as_deref()) {
         return wrong_browser();
     }
-    let challenge = crypto::s256_challenge(&flow.idp_verifier);
-    let url = idp::authorization_url(&env, &flow_id, &challenge, &callback_uri(&env)?, None)?;
+    let url = idp::authorization_url(
+        &env,
+        &flow_id,
+        &flow.idp_verifier,
+        &callback_uri(&env)?,
+        None,
+    )
+    .await?;
     redirect(&url)
 }
 
 // ---- POST /authorize/invite ----
 
 /// "Join with this invite": redeem it as a pending agent and finish the
-/// authorization for that agent. No Everruns account takes part; the grant's
+/// authorization for that agent. No provider account takes part; the grant's
 /// subject is the agent itself (`user_id` = its id), so revoking it touches
 /// only this agent.
 pub async fn authorize_invite(mut req: Request, env: Env) -> Result<Response> {
@@ -472,6 +479,7 @@ pub async fn authorize_invite(mut req: Request, env: Env) -> Result<Response> {
                     handle: &handle,
                     invite_first: true,
                     error: Some(&why),
+                    provider: &binding::idp_name(&env),
                 }),
                 400,
             )
@@ -525,7 +533,7 @@ async fn finish(
     redirect(url.as_str())
 }
 
-// ---- GET /oauth/callback (from id.everruns.com) ----
+// ---- GET /oauth/callback (from the sign-in provider) ----
 
 pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
     let Some(flow_id) = query_param(&req, "state") else {
@@ -536,7 +544,7 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
         );
     };
     // A sign-in to the review pages comes back through the same callback, the
-    // one redirect id.everruns.com has registered for Styk.
+    // one redirect the provider has registered for Styk.
     if let Some(raw) = db::get_login_flow(&binding::db(&env)?, &flow_id).await? {
         if let Some(rf) = review::parse_flow(&raw) {
             return review::login_callback(req, env, &flow_id, rf).await;
@@ -574,7 +582,7 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
     let d1 = binding::db(&env)?;
     // Open sign-up: a person with no workspace yet still reaches the consent
     // screen, which offers to create one.
-    let user = match record_login(&d1, &identity).await? {
+    let user = match record_login(&env, &d1, &identity).await? {
         db::Login::Ok(u) => u,
         db::Login::Refused(why) => return page("Sign-in refused", why, 403),
     };
@@ -583,7 +591,7 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
         user.email
             .clone()
             .or_else(|| user.name.clone())
-            .unwrap_or_else(|| "your Everruns account".into()),
+            .unwrap_or_else(|| format!("your {} account", binding::idp_name(&env))),
     );
     flow.user_id = Some(user.id);
     put_flow(&env, &flow_id, &flow).await?;
@@ -594,16 +602,18 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
     ))
 }
 
-/// Record a completed id.everruns.com login: the user row, person or agent.
+/// Record a completed sign-in: the user row, person or agent, keyed by the
+/// issuer and its subject (`oidc::account_key`).
 /// Which workspaces the account is in is its membership rows, nothing else.
 pub async fn record_login(
+    env: &Env,
     d1: &worker::d1::D1Database,
-    identity: &idp::IdpIdentity,
+    identity: &styk_core::oidc::Identity,
 ) -> Result<db::Login> {
     db::upsert_user(
         d1,
         &styk_core::ids::random_id("u"),
-        &identity.sub,
+        &styk_core::oidc::account_key(&binding::idp_issuer(env)?, &identity.sub),
         identity.email.clone(),
         identity.name.clone(),
         identity.email_verified,
@@ -640,7 +650,6 @@ pub async fn switch_account(req: Request, env: Env) -> Result<Response> {
         return wrong_browser();
     }
     let idp_verifier = random_token(32);
-    let challenge = crypto::s256_challenge(&idp_verifier);
     flow.idp_verifier = idp_verifier;
     flow.user_id = None;
     flow.user_label = None;
@@ -648,10 +657,11 @@ pub async fn switch_account(req: Request, env: Env) -> Result<Response> {
     let url = idp::authorization_url(
         &env,
         &flow_id,
-        &challenge,
+        &flow.idp_verifier,
         &callback_uri(&env)?,
         Some("login"),
-    )?;
+    )
+    .await?;
     redirect(&url)
 }
 
@@ -759,7 +769,10 @@ async fn consent_form(
         .or_else(|| workspaces.first())
         .cloned()
     else {
-        return html_status(&pages::no_workspace(flow_id, agent_account), 200);
+        return html_status(
+            &pages::no_workspace(flow_id, agent_account, &binding::idp_name(env)),
+            200,
+        );
     };
     let mut agents = db::agents_of_user(&d1, &user_id, &workspace.id).await?;
     // The connecting client's name is the default: reconnecting it selects
@@ -813,10 +826,7 @@ async fn consent_form(
             flow_id,
             client_name: &flow.client_name,
             destination: &destination,
-            who: flow
-                .user_label
-                .as_deref()
-                .unwrap_or("your Everruns account"),
+            who: flow.user_label.as_deref().unwrap_or("your account"),
             operator_name: user.name.as_deref(),
             operator_email: user.email.as_deref().filter(|_| user.email_verified),
             agent_account,

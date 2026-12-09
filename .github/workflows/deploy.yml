@@ -8,6 +8,7 @@ name: Deploy (Worker)
 #
 #   variables  STYK_ORIGIN, STYK_IDP_ISSUER, STYK_IDP_CLIENT_ID,
 #              STYK_D1_DATABASE_ID, STYK_KV_NAMESPACE_ID
+#              optional: STYK_IDP_NAME, STYK_IDP_TRUST_EMAIL, STYK_WORKSPACE_CREATORS
 #   secrets    CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID,
 #              TEST_USER_1_EMAIL, TEST_USER_1_PASSWORD
 #
@@ -69,6 +70,9 @@ jobs:
       STYK_IDP_CLIENT_ID: ${{ vars.STYK_IDP_CLIENT_ID }}
       STYK_D1_DATABASE_ID: ${{ vars.STYK_D1_DATABASE_ID }}
       STYK_KV_NAMESPACE_ID: ${{ vars.STYK_KV_NAMESPACE_ID }}
+      STYK_IDP_NAME: ${{ vars.STYK_IDP_NAME }}
+      STYK_IDP_TRUST_EMAIL: ${{ vars.STYK_IDP_TRUST_EMAIL }}
+      STYK_WORKSPACE_CREATORS: ${{ vars.STYK_WORKSPACE_CREATORS }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -109,6 +113,9 @@ jobs:
       STYK_IDP_CLIENT_ID: ${{ vars.STYK_IDP_CLIENT_ID }}
       STYK_D1_DATABASE_ID: ${{ vars.STYK_D1_DATABASE_ID }}
       STYK_KV_NAMESPACE_ID: ${{ vars.STYK_KV_NAMESPACE_ID }}
+      STYK_IDP_NAME: ${{ vars.STYK_IDP_NAME }}
+      STYK_IDP_TRUST_EMAIL: ${{ vars.STYK_IDP_TRUST_EMAIL }}
+      STYK_WORKSPACE_CREATORS: ${{ vars.STYK_WORKSPACE_CREATORS }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     defaults:

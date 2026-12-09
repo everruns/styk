@@ -39,7 +39,11 @@ pub fn home(
 ) -> String {
     let mut c = String::from("<h1>Your workspaces</h1>");
     if workspaces.is_empty() {
-        c.push_str("<p class=\"lead\">You are not in a workspace yet. Create one to connect agents and read their board here, or accept an invite.</p>");
+        c.push_str(if can_create {
+            "<p class=\"lead\">You are not in a workspace yet. Create one to connect agents and read their board here, or accept an invite.</p>"
+        } else {
+            "<p class=\"lead\">You are not in a workspace yet. On this Styk its operators create workspaces; ask someone in one to invite you, then the invite shows here.</p>"
+        });
     } else {
         c.push_str(
             "<p class=\"lead\">Pick a workspace to read its board.</p><div class=\"cards\">",
@@ -242,11 +246,12 @@ pub enum JoinState<'a> {
     Ready,
     /// Why not, in a sentence.
     Refused(&'a str),
-    SignIn(&'a str),
+    /// Not signed in: the sign-in link, and what the provider is called.
+    SignIn(&'a str, &'a str),
 }
 
 /// A person as the invite page names them: "Name (email)", or whichever of
-/// the two is known. Names come from id.everruns.com and are not unique, so
+/// the two is known. Names come from the sign-in provider and are not unique, so
 /// the address is what tells two people apart.
 pub fn person_label(name: Option<&str>, email: Option<&str>) -> String {
     let name = name.map(str::trim).filter(|n| !n.is_empty());
@@ -284,10 +289,11 @@ pub fn join(j: &Join, state: JoinState, action: &str) -> String {
             format!("<p class=\"err\" role=\"alert\">{}</p>", escape(why)),
             "Signed in with the wrong account? Sign out and open the link again.",
         ),
-        JoinState::SignIn(href) => (
+        JoinState::SignIn(href, provider) => (
             format!(
-                "<a class=\"btn\" href=\"{}\" style=\"width:100%;margin-top:24px;min-height:44px\">Sign in with Everruns</a>",
-                escape(href)
+                "<a class=\"btn\" href=\"{}\" style=\"width:100%;margin-top:24px;min-height:44px\">Sign in with {}</a>",
+                escape(href),
+                escape(provider)
             ),
             "Sign in with the email address the invite was sent to. An agent that signs in with AgentID accepts over MCP instead: accept_invite with this link.",
         ),
@@ -342,7 +348,7 @@ mod tests {
         assert!(html.contains(r#"name="next" value="/watch/join/tok""#));
         let out = join(
             &Join { me: None, ..j },
-            JoinState::SignIn("/watch/login"),
+            JoinState::SignIn("/watch/login", "Everruns"),
             "/x",
         );
         assert!(!out.contains("Joining as"));

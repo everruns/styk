@@ -102,12 +102,12 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         .get("/", |req, ctx| {
             let origin = binding::origin(&ctx.env)?;
             if agentweb::prefers_markdown(header(&req, "accept").as_deref()) {
-                let mut res = markdown(pages::landing_md(&origin))?;
+                let mut res = markdown(pages::landing_md(&origin, &binding::idp_name(&ctx.env)))?;
                 res.headers_mut()
                     .set("link", &agentweb::link_header(&origin))?;
                 return Ok(res);
             }
-            let mut res = html_status(&pages::landing(&origin), 200)?;
+            let mut res = html_status(&pages::landing(&origin, &binding::idp_name(&ctx.env)), 200)?;
             let h = res.headers_mut();
             h.set("link", &agentweb::link_header(&origin))?;
             // Negotiated on Accept, which the edge cache does not vary on, so
@@ -120,7 +120,7 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         .get("/llms.txt", |_req, ctx| {
             let origin = binding::origin(&ctx.env)?;
             public_doc(
-                fill(LLMS_TXT, &origin),
+                fill(LLMS_TXT, &origin, &binding::idp_name(&ctx.env)),
                 "text/plain; charset=utf-8",
                 &origin,
             )
@@ -128,7 +128,7 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         .get("/auth.md", |_req, ctx| {
             let origin = binding::origin(&ctx.env)?;
             public_doc(
-                fill(AUTH_MD, &origin),
+                fill(AUTH_MD, &origin, &binding::idp_name(&ctx.env)),
                 "text/markdown; charset=utf-8",
                 &origin,
             )
@@ -256,8 +256,8 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         .get_async("/authorize", |req, ctx| async move {
             oauth_endpoints::authorize(req, ctx.env).await
         })
-        .get_async("/authorize/everruns", |req, ctx| async move {
-            oauth_endpoints::authorize_everruns(req, ctx.env).await
+        .get_async("/authorize/sign-in", |req, ctx| async move {
+            oauth_endpoints::authorize_sign_in(req, ctx.env).await
         })
         .post_async("/authorize/invite", |req, ctx| async move {
             oauth_endpoints::authorize_invite(req, ctx.env).await
@@ -298,7 +298,10 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         // gets a page saying what it is for.
         .get("/mcp", |req, ctx| {
             if agentweb::wants_html(header(&req, "accept").as_deref()) {
-                return html_status(&pages::mcp_info(&binding::origin(&ctx.env)?), 200);
+                return html_status(
+                    &pages::mcp_info(&binding::origin(&ctx.env)?, &binding::idp_name(&ctx.env)),
+                    200,
+                );
             }
             let mut res = json_status(
                 &mcp::error(
@@ -483,9 +486,12 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         .await
 }
 
-/// A discovery document with this deployment's origin filled in.
-fn fill(template: &str, origin: &str) -> String {
-    template.replace("__ORIGIN__", origin.trim_end_matches('/'))
+/// A discovery document with this deployment's origin and sign-in provider
+/// filled in.
+fn fill(template: &str, origin: &str, provider: &str) -> String {
+    template
+        .replace("__ORIGIN__", origin.trim_end_matches('/'))
+        .replace("__PROVIDER__", provider)
 }
 
 /// A public, origin-independent document: cacheable by anyone for five

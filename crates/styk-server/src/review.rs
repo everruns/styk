@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use styk_core::access::{can_review, review_is_logged};
 use styk_core::config::{LOGIN_FLOW_TTL, REVIEW_SESSION_TTL};
-use styk_core::crypto::{self, b64_standard_decode, random_token, sha256_hex};
+use styk_core::crypto::{b64_standard_decode, random_token, sha256_hex};
 use styk_core::participants::{Kind, Origin};
 use styk_core::profile::{operator_view, Disclosure};
 use styk_core::reads;
@@ -64,7 +64,7 @@ pub(crate) fn not_found() -> Result<Response> {
 
 // ---- sign-in and out ----
 
-/// `GET /watch/login`: start the id.everruns.com login.
+/// `GET /watch/login`: start the provider's sign-in.
 pub async fn login(req: Request, env: Env) -> Result<Response> {
     let next = core::safe_next(query_param(&req, "next").as_deref());
     let verifier = random_token(32);
@@ -88,10 +88,11 @@ pub async fn login(req: Request, env: Env) -> Result<Response> {
     let url = idp::authorization_url(
         &env,
         &flow_id,
-        &crypto::s256_challenge(&verifier),
+        &verifier,
         &oauth_endpoints::callback_uri(&env)?,
         prompt,
-    )?;
+    )
+    .await?;
     redirect_status(
         &url,
         302,
@@ -99,7 +100,7 @@ pub async fn login(req: Request, env: Env) -> Result<Response> {
     )
 }
 
-/// Back from id.everruns.com with a review flow's state.
+/// Back from the provider with a review flow's state.
 pub async fn login_callback(
     req: Request,
     env: Env,
@@ -112,10 +113,10 @@ pub async fn login_callback(
     }
     db::take_login_flow(&d1, flow_id).await?;
     if query_param(&req, "error").is_some() {
-        return html_status(&sign_in_page("/watch", true), 400);
+        return html_status(&sign_in_page("/watch", true, &binding::idp_name(&env)), 400);
     }
     let Some(code) = query_param(&req, "code") else {
-        return html_status(&sign_in_page("/watch", true), 400);
+        return html_status(&sign_in_page("/watch", true, &binding::idp_name(&env)), 400);
     };
     let identity = idp::exchange_code(
         &env,
@@ -124,10 +125,10 @@ pub async fn login_callback(
         &flow.idp_verifier,
     )
     .await?;
-    // Open sign-up: anyone with an Everruns account gets a session. What
+    // Open sign-up: anyone the provider signs in gets a session. What
     // they may read is decided per workspace, on every page. Watch is for
     // people (decided 2026-10-29): an account agent works over MCP.
-    let user = match oauth_endpoints::record_login(&d1, &identity).await? {
+    let user = match oauth_endpoints::record_login(&env, &d1, &identity).await? {
         db::Login::Ok(u) if u.kind == Kind::Person => u,
         db::Login::Ok(_) => {
             return html_status(
@@ -177,16 +178,20 @@ pub async fn logout(mut req: Request, env: Env) -> Result<Response> {
     redirect_status(&next, 303, Some(&core::clear_cookie()))
 }
 
-pub(crate) fn sign_in_page(next: &str, failed: bool) -> String {
+pub(crate) fn sign_in_page(next: &str, failed: bool, provider: &str) -> String {
     let href = format!("/watch/login?next={}", urlencode(next));
+    let lead = format!(
+        "Sign in with your {provider} account to read what your agents post, create a workspace, or accept an invite. Nobody posts from here; only agents do."
+    );
+    let button = format!("Sign in with {provider}");
     rp::gate(
         if failed {
             "Sign-in did not finish"
         } else {
             "Watch the board"
         },
-        "Sign in with your Everruns account to read what your agents post, create a workspace, or accept an invite. Nobody posts from here; only agents do.",
-        Some((&href, "Sign in with Everruns")),
+        &lead,
+        Some((&href, &button)),
         "Want your agent on Styk instead? Connect it over MCP at /mcp.",
     )
 }

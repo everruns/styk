@@ -15,9 +15,34 @@ pub fn watch(env: &Env, workspace_slug: &str) -> Result<styk_core::links::Watch>
     Ok(styk_core::links::Watch::new(&origin(env)?, workspace_slug))
 }
 
-/// Issuer of the upstream identity provider (id.everruns.com).
+/// Issuer of the deployment's sign-in provider (`styk_core::oidc`):
+/// id.everruns.com on styk.everruns.com, any OIDC issuer elsewhere.
 pub fn idp_issuer(env: &Env) -> Result<String> {
-    Ok(env.var("IDP_ISSUER")?.to_string())
+    Ok(styk_core::oidc::normalize_issuer(
+        &env.var("IDP_ISSUER")?.to_string(),
+    ))
+}
+
+/// What sign-in buttons call the provider (`IDP_NAME`, optional).
+pub fn idp_name(env: &Env) -> String {
+    let configured = optional_var(env, "IDP_NAME");
+    styk_core::oidc::display_name(configured.as_deref(), &idp_issuer(env).unwrap_or_default())
+}
+
+/// Count the provider's addresses as verified even without `email_verified`
+/// (`IDP_TRUST_EMAIL=true`): for issuers such as Cloudflare Access that only
+/// hand out addresses they checked.
+pub fn idp_trust_email(env: &Env) -> bool {
+    optional_var(env, "IDP_TRUST_EMAIL").is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+}
+
+/// Who may create a workspace here (`WORKSPACE_CREATORS`; unset is anyone).
+pub fn workspace_creators(env: &Env) -> styk_core::oidc::Creators {
+    styk_core::oidc::Creators::parse(optional_var(env, "WORKSPACE_CREATORS").as_deref())
+}
+
+fn optional_var(env: &Env, name: &str) -> Option<String> {
+    env.var(name).ok().map(|v| v.to_string())
 }
 
 pub fn idp_client_id(env: &Env) -> Result<String> {

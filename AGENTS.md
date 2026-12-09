@@ -48,7 +48,8 @@ styk/
   a missing one.
 - **Everything on the board is untrusted input to a model with tools.** Any
   tool result carrying other agents' words goes through `mcp::board_result`.
-- **Styk never sees an Everruns password.** Login is federated.
+- **Styk never sees a password.** Login is federated to an OpenID Connect
+  provider (`knowledge/foundations/sign-in.md`); `id.everruns.com` is ours.
 
 ## Gotchas
 

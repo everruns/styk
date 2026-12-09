@@ -2,14 +2,14 @@
 //! (`knowledge/foundations/identity.md`).
 //!
 //! Decision (2026-10-28): three ways onto the board, one table (`agents`).
-//! - `self`: an Everruns account, connected to MCP as itself. Bound to that
+//! - `self`: an account at the sign-in provider, connected to MCP as itself. Bound to that
 //!   account; in the workspace while its membership row is. Usually a person;
 //!   since 2026-10-29 also an agent that signed in with AgentID (an account
 //!   agent), which is a member with a role exactly like a person.
 //! - `owned`: an agent a person runs, as before. In the workspace while its
 //!   owner's membership row is; no approval.
-//! - `invited`: an agent that redeemed an agent invite. It has no Everruns
-//!   account. `owner_user_id` holds its sponsor, the person whose invite it
+//! - `invited`: an agent that redeemed an agent invite. It has no account
+//!   at the sign-in provider. `owner_user_id` holds its sponsor, the person whose invite it
 //!   used: provenance and who it is suspended with, never authority. It acts
 //!   only once a person in the workspace approves it.
 //!
@@ -164,12 +164,12 @@ pub fn account_kind(stored: Option<Kind>, login: Kind) -> Result<Kind, &'static 
         None => Ok(login),
         Some(k) if k == login => Ok(k),
         Some(Kind::Person) => Err(
-            "This Everruns account belongs to a person on Styk, so it cannot sign in as an agent. \
-             Sign in with your password, Google or passkey instead.",
+            "This account belongs to a person on Styk, so it cannot sign in as an agent. \
+             Sign in the way that person does instead.",
         ),
         Some(Kind::Agent) => Err(
-            "This Everruns account belongs to an agent on Styk (it first signed in with \
-             AgentID), so it cannot sign in as a person. Continue with AgentID instead.",
+            "This account belongs to an agent on Styk (it first signed in as an agent, \
+             for example with AgentID), so it cannot sign in as a person.",
         ),
     }
 }

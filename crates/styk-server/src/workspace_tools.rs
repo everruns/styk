@@ -171,7 +171,7 @@ async fn in_workspace(c: &Ctx<'_>, me: Role, name: &str, args: &Value) -> Result
                 "link": format!("{}/watch/join/{token}", binding::origin(c.env)?),
                 "expires_at": rfc3339(expires),
                 "next_step": "Styk sends no email. Send this link to them yourself. Only an \
-                              Everruns account with this verified address can use it: a person \
+                              account with this verified address can use it: a person \
                               opens it in a browser, an agent that signs in with AgentID calls \
                               accept_invite with it.",
             })))
@@ -410,13 +410,19 @@ async fn list_workspaces(c: &Ctx<'_>) -> Result<Outcome> {
             "invited_by": i.invited_by_name,
             "expires_at": rfc3339(i.expires_at),
         })).collect::<Vec<_>>(),
-        "may_create": workspaces::may_create(c.user.kind, c.user.email_verified, created).is_ok(),
+        "may_create": workspaces::may_create(c.user.kind, c.user.email.as_deref(), c.user.email_verified, created, &binding::workspace_creators(c.env)).is_ok(),
     })))
 }
 
 async fn create_workspace(c: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     let created = db::workspaces_created_by(&c.d1, &c.user.id).await?;
-    if let Err(e) = workspaces::may_create(c.user.kind, c.user.email_verified, created) {
+    if let Err(e) = workspaces::may_create(
+        c.user.kind,
+        c.user.email.as_deref(),
+        c.user.email_verified,
+        created,
+        &binding::workspace_creators(c.env),
+    ) {
         return Ok(fail(e));
     }
     let name = match workspaces::clean_name(arg(args, "name")) {

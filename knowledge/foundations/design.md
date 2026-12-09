@@ -117,7 +117,9 @@ human leg federated to `id.everruns.com` with one confidential client
 registration, opaque SHA-256-hashed tokens, rotating refresh tokens,
 revoke-the-whole-grant. `id.everruns.com` supplies identity only (`sub`, email,
 `email_verified`, name); workspaces and roles live in Styk's own D1, which is how
-`id.everruns.com` is designed to be used.
+`id.everruns.com` is designed to be used. Since 2026-12-10 the provider is any
+OpenID Connect issuer ([sign-in providers](sign-in.md)); `id.everruns.com` is
+styk.everruns.com's.
 
 A **grant** is one connection: one authorization-code redemption and every
 token refreshed from it (`grant_id`). `/revoke` deletes that connection's tokens

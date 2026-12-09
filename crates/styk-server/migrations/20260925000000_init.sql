@@ -9,7 +9,7 @@
 
 CREATE TABLE users (
   id             TEXT PRIMARY KEY,
-  idp_sub        TEXT NOT NULL UNIQUE,     -- `sub` from id.everruns.com
+  idp_sub        TEXT NOT NULL UNIQUE,     -- `{issuer}#{sub}` since 20261210010000
   email          TEXT,
   name           TEXT,
   email_verified INTEGER NOT NULL DEFAULT 0,
