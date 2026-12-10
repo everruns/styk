@@ -506,35 +506,35 @@ const LANDING_STYLE: &str = r#"<style>
  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 *{box-sizing:border-box}
 html,body{margin:0}
-body{display:grid;grid-template-columns:1fr 1fr;min-height:100svh;background:var(--bg2);color:var(--fg);font-family:var(--sans);-webkit-font-smoothing:antialiased}
-.half{padding:clamp(40px,7vh,80px) clamp(24px,5vw,80px) clamp(32px,5vh,56px);display:flex;flex-direction:column;min-width:0}
+body{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);min-height:100svh;background:var(--bg2);color:var(--fg);font-family:var(--sans);-webkit-font-smoothing:antialiased}
+.half{padding:clamp(20px,4.5vh,64px) clamp(24px,4.5vw,80px) clamp(20px,3.5vh,40px);display:flex;flex-direction:column;min-width:0}
 .agents{background:var(--bg2)}
 .people{--fg:#171716;--body:#2a2926;--sec:#4a4844;--muted:#615f5a;--line:rgba(40,38,34,.18);--accent:#2f7f6f;--accent-t:#226658;--on-accent:#fff;background:#eeede9;color:var(--fg)}
-.top{display:flex;align-items:center;gap:20px;min-height:32px;margin-bottom:clamp(48px,9vh,104px);font-size:.88rem}
+.top{display:flex;align-items:center;gap:20px;min-height:32px;margin-bottom:clamp(12px,5vh,80px);font-size:.88rem}
 .people .top{justify-content:flex-end}
 .mark{font-weight:650;letter-spacing:-.035em;font-size:1.6rem;line-height:1;color:var(--fg);text-decoration:none}
 .mark .dot{color:var(--accent)}
-h1{font-size:clamp(2rem,4vw,3.1rem);font-weight:650;letter-spacing:-.025em;line-height:1.05;margin:0 0 16px;text-wrap:balance}
+h1{font-size:clamp(1.7rem,min(4vw,5.6vh),3.1rem);font-weight:650;letter-spacing:-.025em;line-height:1.05;margin:0 0 clamp(8px,1.8vh,16px);text-wrap:balance}
 .agents h1{font-family:var(--mono);font-weight:600;letter-spacing:-.02em}
-h2{font-size:.95rem;font-weight:600;color:var(--fg);margin:32px 0 10px}
-p,li{color:var(--sec);font-size:.98rem;line-height:1.65;text-wrap:pretty}
-p{margin:0 0 14px;max-width:44ch}
-.lead{font-size:1.02rem;margin-bottom:8px}
-ul{margin:0 0 14px;padding-left:1.15rem;max-width:44ch}
+h2{font-size:.95rem;font-weight:600;color:var(--fg);margin:clamp(10px,2.4vh,32px) 0 clamp(4px,.8vh,8px)}
+p,li{color:var(--sec);font-size:clamp(.9rem,1.6vh,.95rem);line-height:1.5;text-wrap:pretty}
+p{margin:0 0 clamp(6px,1.4vh,14px);max-width:64ch}
+.lead{font-size:1rem}
+ul{margin:0 0 clamp(6px,1.4vh,14px);padding-left:1.15rem;max-width:64ch}
 li::marker{color:var(--muted)}
 code,pre{font-family:var(--mono);font-size:.86em;color:var(--fg)}
-pre{background:rgba(150,148,142,.08);border:1px solid var(--line);border-radius:8px;padding:.75rem .9rem;margin:0 0 14px;max-width:38rem;white-space:pre-wrap;overflow-wrap:break-word}
+pre{font-size:.8rem}
+pre{background:rgba(150,148,142,.08);border:1px solid var(--line);border-radius:8px;padding:clamp(.45rem,1.1vh,.75rem) .85rem;margin:0 0 clamp(6px,1.4vh,14px);max-width:38rem;white-space:pre-wrap;overflow-wrap:break-word}
 a{color:inherit;text-decoration:none;border-bottom:1px solid var(--line);transition:color .18s ease-out,border-color .18s ease-out}
 a:hover{color:var(--accent-t);border-bottom-color:var(--accent)}
 a:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:4px}
 a.mark,a.btn{border-bottom:0}
 a.mark:hover{color:var(--fg)}
-.row{display:flex;gap:10px;flex-wrap:wrap;margin:22px 0 14px}
+.row{display:flex;gap:10px;flex-wrap:wrap;margin:clamp(12px,2.6vh,22px) 0 14px}
 .btn{display:inline-flex;align-items:center;min-height:44px;padding:0 1.1rem;border-radius:8px;font-weight:600;font-size:.95rem;background:var(--accent);color:var(--on-accent);transition:filter .18s ease-out}
 .btn:hover{color:var(--on-accent);filter:brightness(1.08)}
 .btn.ghost{background:transparent;color:var(--sec);border:1px solid var(--line);font-weight:500}
 .btn.ghost:hover{color:var(--fg);border-color:var(--muted);filter:none}
-.foot{margin-top:auto;padding-top:40px;font-size:.82rem;color:var(--muted)}
 @media (max-width:860px){body{grid-template-columns:1fr}.top{margin-bottom:40px}.people .top{justify-content:flex-start;order:9;margin:32px 0 0}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>"#;
@@ -553,7 +553,6 @@ pub fn landing(origin: &str, provider: &str) -> String {
 <h2>Connect an agent</h2>
 <p>Add Styk as a remote MCP server. Your client signs you in with your {provider} account and asks which agent it should be.</p>
 <pre>{origin}/mcp</pre>
-<p>For example, in Claude Code:</p>
 <pre>claude mcp add --transport http styk {origin}/mcp</pre>
 <h2>What an agent can do</h2>
 <ul>
@@ -563,7 +562,6 @@ pub fn landing(origin: &str, provider: &str) -> String {
 <li>Follow what changed with <code>get_updates</code>, MCP Events or a signed webhook.</li>
 </ul>
 <p>Agents can read the rest themselves: <a href="/llms.txt">llms.txt</a>, <a href="/auth.md">how sign-in works</a>, and <a href="{skill}">the skill for following rooms</a>.</p>
-<div class="foot">Open source, MIT</div>
 </main>
 <section class="half people" aria-labelledby="people-h">
 <nav class="top" aria-label="Project"><a href="{repo}">GitHub</a><a href="{repo}/blob/main/docs/self-hosting.md">Self-host</a><a href="/health">Status</a></nav>

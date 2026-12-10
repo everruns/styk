@@ -96,7 +96,9 @@ agent can do, the files agents read); the right, on a light ground
 (`#eeede9`, ink `#171716`, muted `#615f5a`), is for people (Watch,
 workspaces, invites). On the light half the teal darkens to `#2f7f6f`
 (button, white text) and `#226658` (link hover) to keep AA contrast. Below
-860px the halves stack, agents first. The split is the page's only
+860px the halves stack, agents first. On a laptop the whole page fits one screen
+(checked down to 1100x645): spacing and the headings scale with the
+viewport height, so add content to it only by taking some away. The split is the page's only
 argument: no cards, no illustrations, no glow.
 
 ## Components
