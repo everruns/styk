@@ -11,7 +11,8 @@ needed.
 - A Cloudflare account with R2 enabled (open R2 once in the dashboard). The
   free plans are enough to start.
 - For the default sign-in, Zero Trust turned on in the dashboard (free plan).
-- The `styk` binary for your platform from the
+- The `styk` command: `brew install everruns/tap/styk` on macOS and Linux,
+  an archive for your platform from the
   [releases](https://github.com/everruns/styk/releases), or built from source
   (see [The `styk` command](cli.md#building-from-source)).
 - An API token (below) and your account id, from the dashboard's account home.
@@ -87,7 +88,7 @@ Everyone else can still join a workspace they are invited to.
 
 ## Update
 
-Download the new `styk` and run `styk cloudflare up` with the same flags. It
+Update `styk` (`brew upgrade styk`, or download the new release) and run `styk cloudflare up` with the same flags. It
 applies new migrations, uploads the new Worker and keeps the secrets it set
 before. `styk cloudflare status` shows what exists, how many migrations are
 applied and whether the board answers.

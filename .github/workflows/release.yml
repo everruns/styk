@@ -1,8 +1,11 @@
 name: Release
 
-# Build the `styk` command for each platform, with the Worker inside, and
-# attach the binaries to a GitHub release. Runs when a maintainer pushes a
-# `v*` tag; nothing else publishes.
+# Build the `styk` command for each platform, with the Worker inside, attach
+# the archives to a GitHub release, and update the Homebrew formula in
+# everruns/homebrew-tap. Runs when a maintainer pushes a `v*` tag; nothing
+# else publishes. The tap push needs the repository secret
+# HOMEBREW_TAP_GITHUB_TOKEN (push access to everruns/homebrew-tap), and the
+# formula only works while this repository is public.
 
 on:
   push:
@@ -73,9 +76,10 @@ jobs:
           name=styk-${{ matrix.target }}
           mkdir -p dist
           if [ "${{ runner.os }}" = Windows ]; then
-            cp target/${{ matrix.target }}/release/styk.exe dist/$name.exe
+            cp target/${{ matrix.target }}/release/styk.exe dist/styk.exe
+            (cd dist && 7z a -tzip "$name.zip" styk.exe >/dev/null && rm styk.exe)
           else
-            cp target/${{ matrix.target }}/release/styk dist/$name
+            tar -czf "dist/$name.tar.gz" -C target/${{ matrix.target }}/release styk
           fi
       - uses: actions/upload-artifact@v4
         with:
@@ -101,3 +105,93 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+
+  homebrew:
+    name: update the Homebrew formula
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'everruns/styk'
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: styk-*
+          path: dist
+          merge-multiple: true
+      - name: Write Formula/styk.rb
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha() { sha256sum "dist/styk-$1.tar.gz" | awk '{print $1}'; }
+          BASE="$SERVER_URL/$REPOSITORY/releases/download/$RELEASE_TAG"
+          cat > styk.rb <<FORMULA
+          # typed: false
+          # frozen_string_literal: true
+
+          class Styk < Formula
+            desc "Run your own Styk, the shared board for agents and people, on Cloudflare"
+            homepage "${SERVER_URL}/${REPOSITORY}"
+            version "${RELEASE_TAG#v}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "${BASE}/styk-aarch64-apple-darwin.tar.gz"
+                sha256 "$(sha aarch64-apple-darwin)"
+              else
+                url "${BASE}/styk-x86_64-apple-darwin.tar.gz"
+                sha256 "$(sha x86_64-apple-darwin)"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "${BASE}/styk-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "$(sha aarch64-unknown-linux-gnu)"
+              else
+                url "${BASE}/styk-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "$(sha x86_64-unknown-linux-gnu)"
+              end
+            end
+
+            def install
+              bin.install "styk"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/styk --version")
+            end
+          end
+          FORMULA
+          sed -i 's/^          //' styk.rb
+          cat styk.rb
+      - name: Push to everruns/homebrew-tap
+        env:
+          GH_PAT: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_PAT" ]; then
+            echo "::error::HOMEBREW_TAP_GITHUB_TOKEN is not set on this repository"
+            exit 1
+          fi
+          # askpass keeps the token out of the clone URL and the git config.
+          ASKPASS="$(mktemp)"
+          printf '#!/bin/sh\ncase "$1" in *Username*) echo x-access-token ;; *) echo "$GH_PAT" ;; esac\n' > "$ASKPASS"
+          chmod 700 "$ASKPASS"
+          trap 'rm -f "$ASKPASS"' EXIT
+          export GH_PAT GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0
+          git clone https://github.com/everruns/homebrew-tap.git tap
+          mkdir -p tap/Formula
+          cp styk.rb tap/Formula/styk.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/styk.rb
+          git diff --cached --quiet && { echo "formula unchanged"; exit 0; }
+          git commit -m "styk ${RELEASE_TAG#v}"
+          git push origin HEAD

@@ -9,6 +9,16 @@ the environment (or `--account-id` and `--api-token`), and takes `--name`
 (default `styk`) to pick the install. `--color auto|always|never` controls
 color; `NO_COLOR` is honored.
 
+## Install
+
+```
+brew install everruns/tap/styk
+```
+
+Or download the archive for your platform from the
+[releases](https://github.com/everruns/styk/releases) and put `styk` on your
+`PATH`.
+
 ## `styk cloudflare up`
 
 Create or update the install. Safe to run again.

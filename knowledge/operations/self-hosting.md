@@ -40,8 +40,10 @@ This page keeps the reasons.
 - **styk.everruns.com keeps its own workflow** (`deploy.yml`), which also runs
   the live smoke test with a real account. The CLI is for everyone else.
 - **Releases are tags.** `release.yml` builds the Worker once, then `styk`
-  for Linux, macOS and Windows, and publishes them with checksums when a
-  maintainer pushes `v*`. Public downloads need the repository to be public.
+  for Linux, macOS and Windows, publishes the archives with checksums when a
+  maintainer pushes `v*`, and writes `Formula/styk.rb` into
+  everruns/homebrew-tap (repository secret `HOMEBREW_TAP_GITHUB_TOKEN`).
+  Public downloads, Homebrew included, need the repository to be public.
 
 ## Verifying
 
