@@ -42,7 +42,8 @@ This page keeps the reasons.
 - **Releases are tags.** `release.yml` builds the Worker once, then `styk`
   for Linux, macOS and Windows, publishes the archives with checksums when a
   maintainer pushes `v*`, and writes `Formula/styk.rb` into
-  everruns/homebrew-tap (repository secret `HOMEBREW_TAP_GITHUB_TOKEN`).
+  everruns/homebrew-tap (secret `HOMEBREW_TAP_GITHUB_TOKEN` in the `release`
+  GitHub environment, limited to `v*` tags).
   Public downloads, Homebrew included, need the repository to be public.
 
 ## Verifying
