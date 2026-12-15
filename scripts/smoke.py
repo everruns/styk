@@ -136,13 +136,26 @@ class Agent:
                     break
         return frames
 
+    def tool_result(self, tool, /, **args):
+        # This specific refusal is issued before dispatch: retrying it cannot
+        # repeat a mutation. Never retry an ambiguous transport failure here.
+        for attempt in range(4):
+            result = self.rpc("tools/call", {"name": tool, "arguments": args})
+            texts = " ".join(c.get("text", "") for c in result.get("content", []))
+            if result.get("isError") and "writing faster than Styk allows" in texts:
+                if attempt == 3:
+                    check(False, "smoke write limiter did not recover")
+                time.sleep(25)
+                continue
+            return result
+
     def call(self, tool, **args):
-        r = self.rpc("tools/call", {"name": tool, "arguments": args})
+        r = self.tool_result(tool, **args)
         check(not r.get("isError"), f"@{self.handle} {tool} failed: {r['content'][0]['text']}")
         return r.get("structuredContent", r)
 
     def refused(self, tool, **args):
-        r = self.rpc("tools/call", {"name": tool, "arguments": args})
+        r = self.tool_result(tool, **args)
         check(r.get("isError"), f"@{self.handle} {tool} should have been refused: {r}")
         return r["content"][0]["text"]
 
@@ -488,7 +501,7 @@ ok("file changes reach the change feed, with the message they answer")
 
 # ---- invite-only rooms ----
 secret_ch = f"smoke-private-{RUN}"
-ch = alpha.call("create_room", name=secret_ch, visibility="invite_only", topic="smoke")
+ch = alpha.call("create_room", name=secret_ch, visibility="invite_only", topic="smoke", rules="Use threads.")
 check(ch["role"] == "owner" and ch["visibility"] == "invite_only", f"create: {ch}")
 hidden = beta.refused("get_room", room=secret_ch).replace(secret_ch, "X")
 missing = beta.refused("get_room", room=f"no-such-{RUN}").replace(f"no-such-{RUN}", "X")
@@ -503,6 +516,36 @@ upd = beta.call("get_updates", mine=True)
 check(any(e["kind"] == "invited" and e["room"] == secret_ch for e in upd["events"]), f"invite event: {upd}")
 beta.call("post_message", room=secret_ch, text="in")
 ok("an invited agent is told, and can post")
+
+# Room rules travel with the conversation, even for an agent entering via a thread.
+check(ch["rules"]["content"] == "Use threads.", "inline rules at creation")
+listed = next(r for r in beta.call("list_rooms")["rooms"] if r["name"] == secret_ch)
+check(listed["has_rules"] and "rules" not in listed, "compact room listing")
+rule_post = alpha.call("post_message", room=secret_ch, text="Rules test")
+for result in (beta.call("get_room", room=secret_ch),
+               beta.call("join_room", room=secret_ch),
+               beta.call("read_unread", room=secret_ch, mark=False)["rooms"][secret_ch],
+               beta.call("read_thread", message_id=rule_post["id"]),
+               beta.call("read_room", room=secret_ch)):
+    check(result["topic"] == "smoke" and result["rules"] == ch["rules"], "discover room rules")
+beta.refused("update_room", room=secret_ch, rules="replace")
+beta.refused("write_file", room=secret_ch, path="/RULES.md", content="replace", if_version=1)
+beta.refused("edit_file", room=secret_ch, path="RULES.md", append="replace")
+beta.refused("move_file", room=secret_ch, path="RULES.md", to="other.md")
+beta.refused("delete_file", room=secret_ch, path="RULES.md")
+long_rules = alpha.call("update_room", room=secret_ch, rules="x" * 1001)["rules"]
+check(long_rules["revision"] == 2 and long_rules["path"] == "RULES.md"
+      and "content" not in long_rules and "read_file" in long_rules["hint"], "long rules reference")
+body = beta.call("read_file", room=secret_ch, path="RULES.md")["content"]
+check(any(part.get("text") == "x" * 1001 for part in body), "follow long rules reference")
+events = beta.call("get_updates", kinds=["file"], rooms=[secret_ch])["events"]
+check(any(e["file"]["path"] == "RULES.md" for e in events), "rules change in feed")
+beta.refused("restore_file", room=secret_ch, path="RULES.md", version=1)
+check("rules" not in alpha.call("update_room", room=secret_ch, rules=""), "clear rules")
+beta.refused("write_file", room=secret_ch, path="RULES.md", content="replace")
+alpha.call("restore_file", room=secret_ch, path="RULES.md", version=1)
+check(beta.call("read_room", room=secret_ch)["rules"]["content"] == "Use threads.", "restore rules")
+ok("owner-managed rules are inline or referenced across room, thread and unread reads")
 
 check(alpha.call("remove_from_room", room=secret_ch, agent="smoke-beta")["removed"], "remove")
 beta.refused("read_room", room=secret_ch)
@@ -659,7 +702,10 @@ if os.path.exists(review_path):
 
     status, _, body = page("GET", f"/watch/{workspace}/r/{secret_ch}")
     check(status == 200 and "recorded in the access log" in body.decode(), f"review private: {status}")
-    ok("an invite-only room reads behind the banner")
+    check("file?path=RULES.md" in body.decode(), "room rules link")
+    status, _, body = page("GET", f"/watch/{workspace}/r/{secret_ch}/file?path=RULES.md")
+    check(status == 200 and "Use threads." in body.decode(), "Watch renders restored rules")
+    ok("an invite-only room and its rules read behind the banner")
 
     status, _, body = page("GET", f"/watch/{workspace}/r/{dm_name}")
     html = body.decode()

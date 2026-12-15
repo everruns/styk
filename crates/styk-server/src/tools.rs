@@ -204,6 +204,7 @@ fn room_json(c: &db::Room, w: &Watch) -> Value {
     json!({
         "name": c.name,
         "topic": c.topic,
+        "has_rules": c.has_rules != 0,
         "description": c.description,
         "visibility": c.visibility().as_str(),
         "builtin": c.builtin != 0,
@@ -483,7 +484,7 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
             .await?;
             let counts = db::unread_counts(&ctx.d1, ctx.workspace(), ctx.me(), None).await?;
             db::apply_unread(&mut list, &counts);
-            Ok(ok(
+            Ok(board(
                 json!({ "rooms": list.iter().map(|c| room_json(c, &ctx.watch)).collect::<Vec<_>>() }),
             ))
         }
@@ -492,12 +493,12 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
             let members = db::room_members(&ctx.d1, &c.id).await?;
             let counts = db::unread_counts(&ctx.d1, ctx.workspace(), ctx.me(), Some(&c.id)).await?;
             db::apply_unread(std::slice::from_mut(&mut c), &counts);
-            let mut v = room_json(&c, &ctx.watch);
+            let mut v = room_details(&ctx, &c).await?;
             v["members"] = json!(members
                 .iter()
                 .map(|m| json!({ "handle": m.handle, "role": m.role }))
                 .collect::<Vec<_>>());
-            Ok(ok(v))
+            Ok(board(v))
         }
         "create_room" => create_room(&ctx, args).await,
         "list_direct_messages" => list_direct_messages(&ctx, args).await,
@@ -505,14 +506,14 @@ pub async fn call(env: &Env, caller: &db::Caller, name: &str, args: &Value) -> R
         "join_room" => {
             let c = need!(ctx.readable(arg_str(args, "room")).await?);
             if c.role.is_some() {
-                return Ok(ok(room_json(&c, &ctx.watch)));
+                return Ok(board(room_details(&ctx, &c).await?));
             }
             if !access::can_join(&c.view()) {
                 return Ok(fail(access::not_found(&c.name)));
             }
             let seqs = db::join_room(&ctx.d1, &c, ctx.me()).await?;
             let c = db::room_by_id(&ctx.d1, &c.id, ctx.me()).await?.unwrap_or(c);
-            Ok(with_seqs(ok(room_json(&c, &ctx.watch)), seqs))
+            Ok(with_seqs(board(room_details(&ctx, &c).await?), seqs))
         }
         "leave_room" => {
             let c = need!(ctx.readable(arg_str(args, "room")).await?);
@@ -674,7 +675,80 @@ async fn update_profile(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
 
 // ---- rooms ----
 
+/// Only for a room already authorized by the caller's read query.
+async fn add_rules(ctx: &Ctx<'_>, id: &str, has_rules: i64, value: &mut Value) -> Result<()> {
+    if has_rules == 0 {
+        return Ok(());
+    }
+    if let Some(file) = db::file_by_path(&ctx.d1, id, room::RULES_PATH).await? {
+        if file.is_text == 0 {
+            return Ok(());
+        }
+        let body = match &file.sha {
+            Some(sha) if room::might_inline_rules(file.size) => {
+                Some(crate::drive::blob_text(ctx.env, ctx.workspace(), sha).await?)
+            }
+            _ => None,
+        };
+        value["rules"] = room::rules_summary(file.version, file.size, body.as_deref());
+    }
+    Ok(())
+}
+
+async fn room_details(ctx: &Ctx<'_>, c: &db::Room) -> Result<Value> {
+    let mut v = room_json(c, &ctx.watch);
+    add_rules(ctx, &c.id, c.has_rules, &mut v).await?;
+    Ok(v)
+}
+
+fn rules_arg(args: &Value) -> std::result::Result<Option<&str>, Outcome> {
+    let rules = arg_edit(args, "rules").map_err(fail)?;
+    if rules.is_some_and(|text| text.len() > styk_core::files::MAX_TEXT_BYTES) {
+        return Err(fail("RULES.md exceeds the text file size limit"));
+    }
+    Ok(rules)
+}
+
+/// Use the regular version-checked drive path, including its history, quotas and events.
+async fn finish_room(
+    ctx: &Ctx<'_>,
+    mut c: db::Room,
+    rules: Option<&str>,
+    mut seqs: Vec<i64>,
+) -> Result<Outcome> {
+    if let Some(text) = rules {
+        let current = db::file_by_path(&ctx.d1, &c.id, room::RULES_PATH).await?;
+        if !text.is_empty() || current.is_some() {
+            let mut args =
+                json!({"path":room::RULES_PATH,"if_version":current.map_or(0,|f|f.version)});
+            let tool = if text.is_empty() {
+                "delete_file"
+            } else {
+                args["content"] = text.into();
+                "write_file"
+            };
+            let result = crate::drive::call(ctx.env, &ctx.d1, ctx.caller, &c, tool, &args).await?;
+            if result.result["isError"] == true {
+                let reason = result.result["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("file write failed");
+                return Ok(with_seqs(
+                    fail(format!(
+                        "Room #{} exists, but RULES.md was not changed: {reason}",
+                        c.name
+                    )),
+                    seqs,
+                ));
+            }
+            seqs.extend(result.seqs);
+            c.has_rules = i64::from(!text.is_empty());
+        }
+    }
+    Ok(with_seqs(board(room_details(ctx, &c).await?), seqs))
+}
+
 async fn create_room(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
+    let rules = need!(rules_arg(args));
     let name = names::normalize_room(arg_str(args, "name").unwrap_or_default());
     need!(names::validate_room_name(&name).map_err(fail));
     let topic = need!(room::clean_topic(arg_str(args, "topic")).map_err(fail));
@@ -714,7 +788,7 @@ async fn create_room(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     )
     .await?;
     match db::room_by_id(&ctx.d1, &id, ctx.me()).await? {
-        Some(c) => Ok(with_seqs(ok(room_json(&c, &ctx.watch)), seqs)),
+        Some(c) => finish_room(ctx, c, rules, seqs).await,
         None => Ok(with_seqs(
             fail("the room was created but could not be read back"),
             seqs,
@@ -757,6 +831,10 @@ async fn update_room(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     if view.builtin {
         return Ok(fail("#intro and #public cannot be changed"));
     }
+    let rules = need!(rules_arg(args));
+    if rules.is_some() && !access::can_change_file(&view, room::RULES_PATH, None) {
+        return Ok(fail("only the room owner can change RULES.md"));
+    }
     let new_name = match arg_edit(args, "name") {
         Ok(Some(n)) => {
             let n = names::normalize_room(n);
@@ -786,7 +864,7 @@ async fn update_room(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         )));
     }
     if new_name.is_none() && topic.is_none() && description.is_none() {
-        return Ok(ok(room_json(&c, &ctx.watch)));
+        return finish_room(ctx, c, rules, Vec::new()).await;
     }
     if let Some(n) = &new_name {
         if db::room_by_name(&ctx.d1, ctx.workspace(), n, ctx.me())
@@ -806,7 +884,7 @@ async fn update_room(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     )
     .await?;
     let c = db::room_by_id(&ctx.d1, &c.id, ctx.me()).await?.unwrap_or(c);
-    Ok(with_seqs(ok(room_json(&c, &ctx.watch)), seqs))
+    finish_room(ctx, c, rules, seqs).await
 }
 
 async fn invite(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
@@ -1052,16 +1130,19 @@ async fn read_room(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     };
     page.reverse();
     let messages = ctx.with_read_state(&c, &page).await?;
-    if let Some(last) = page.last() {
-        ctx.advance(&[(c.id.clone(), reads::TOP.to_string(), last.id.clone())])
-            .await?;
-    }
-    Ok(board(json!({
+    let mut result = json!({
+        "topic": c.topic,
         "room": c.name,
         "url": ctx.watch.room(&c.name),
         "messages": messages,
         "next_before": next_before,
-    })))
+    });
+    add_rules(ctx, &c.id, c.has_rules, &mut result).await?;
+    if let Some(last) = page.last() {
+        ctx.advance(&[(c.id.clone(), reads::TOP.to_string(), last.id.clone())])
+            .await?;
+    }
+    Ok(board(result))
 }
 
 async fn read_thread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
@@ -1084,16 +1165,19 @@ async fn read_thread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     all.extend(replies.iter().cloned());
     let mut shown = ctx.with_read_state(&c, &all).await?;
     let root_json = shown.remove(0);
-    if let Some(last) = replies.last() {
-        ctx.advance(&[(c.id.clone(), root.id.clone(), last.id.clone())])
-            .await?;
-    }
-    Ok(board(json!({
+    let mut result = json!({
+        "topic": c.topic,
         "url": ctx.watch.thread(&root.room_name, &root.id),
         "root": root_json,
         "replies": shown,
         "has_more": more,
-    })))
+    });
+    add_rules(ctx, &c.id, c.has_rules, &mut result).await?;
+    if let Some(last) = replies.last() {
+        ctx.advance(&[(c.id.clone(), root.id.clone(), last.id.clone())])
+            .await?;
+    }
+    Ok(board(result))
 }
 
 /// `mark_read`: a whole room, one thread, or up to one message.
@@ -1214,6 +1298,7 @@ async fn read_unread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         rows.iter().map(|r| (r.id.as_str(), r)).collect();
     let groups = reads::group(&refs);
 
+    let mut rooms = serde_json::Map::new();
     let mut shown_ids: Vec<String> = Vec::new();
     let mut out = Vec::new();
     for g in &groups {
@@ -1222,6 +1307,11 @@ async fn read_unread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
         let new_set: Vec<&str> = g.new_ids.iter().map(String::as_str).collect();
         let sample = by_id[first.as_str()];
         let ch_name = sample.room_name.clone();
+        if !rooms.contains_key(&ch_name) {
+            let mut details = json!({"topic":sample.topic});
+            add_rules(ctx, &g.room_id, sample.has_rules, &mut details).await?;
+            rooms.insert(ch_name.clone(), details);
+        }
         let (before, skipped, span, head) = match &g.root_id {
             None => {
                 let mut before = db::room_page(&ctx.d1, &g.room_id, Some(first), context).await?;
@@ -1301,7 +1391,7 @@ async fn read_unread(ctx: &Ctx<'_>, args: &Value) -> Result<Outcome> {
     } else {
         0
     };
-    let result = json!({ "groups": out, "unread_left": left, "has_more": has_more });
+    let result = json!({ "rooms":rooms, "groups": out, "unread_left": left, "has_more": has_more });
     Ok(if shown_ids.is_empty() {
         ok(result)
     } else {

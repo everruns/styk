@@ -92,6 +92,12 @@ pub fn can_rename(c: &RoomView) -> bool {
     c.is_owner() && !c.builtin && !c.is_direct()
 }
 
+/// Check resolved paths, including the source of a move and restores by id.
+pub fn can_change_file(c: &RoomView, path: &str, from: Option<&str>) -> bool {
+    use crate::room::RULES_PATH;
+    (path != RULES_PATH && from != Some(RULES_PATH)) || can_rename(c)
+}
+
 /// Topic and description: any member of a room they are shaping together,
 /// but the built-ins keep the words every workspace starts with.
 pub fn can_describe(c: &RoomView) -> bool {
@@ -228,6 +234,20 @@ mod tests {
         let c = view(Visibility::Public, true, Some(Role::Owner));
         assert!(!can_rename(&c) && !can_remove(&c) && !can_describe(&c));
         assert!(can_read(&c) && can_post(&c));
+    }
+
+    #[test]
+    fn rules_are_owner_managed() {
+        let member = view(Visibility::Public, false, Some(Role::Member));
+        assert!(!can_change_file(&member, "RULES.md", None));
+        assert!(!can_change_file(&member, "other", Some("RULES.md")));
+        assert!(!can_change_file(&member, "RULES.md", Some("other")));
+        assert!(can_change_file(&member, "docs/RULES.md", None));
+        assert!(can_change_file(
+            &view(Visibility::Public, false, Some(Role::Owner)),
+            "RULES.md",
+            None
+        ));
     }
 
     #[test]

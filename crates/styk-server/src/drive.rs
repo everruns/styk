@@ -188,7 +188,7 @@ fn written(path: &str, version: i64, op: Op, lines: Option<(i64, i64)>, link: &L
 /// The most versions a replay walks to fill in missing blame.
 const BLAME_REPLAY_VERSIONS: usize = 500;
 
-async fn blob_text(env: &Env, workspace_id: &str, sha: &str) -> Result<String> {
+pub(crate) async fn blob_text(env: &Env, workspace_id: &str, sha: &str) -> Result<String> {
     let obj = binding::files(env)?
         .get(files::blob_key(workspace_id, sha))
         .execute()
@@ -299,6 +299,17 @@ pub async fn call(
     );
     if writes && !access::can_post(&room.view()) {
         return Ok(fail(access::not_found(&room.name)));
+    }
+    if writes && name != "restore_file" {
+        let path = need!(path_arg(args, "path"));
+        let to = if name == "move_file" {
+            Some(need!(path_arg(args, "to")))
+        } else {
+            None
+        };
+        if !access::can_change_file(&room.view(), &path, to.as_deref()) {
+            return Ok(fail("only the room owner can change RULES.md"));
+        }
     }
     match name {
         "list_files" => d.list(args).await,
@@ -896,6 +907,9 @@ impl Drive<'_> {
                 files::MAX_FILE_BYTES / (1024 * 1024)
             )));
         }
+        if path == styk_core::room::RULES_PATH && (!is_text || !files::is_markdown(&mime)) {
+            return Ok(fail("RULES.md requires Markdown text"));
+        }
         let existing = db::file_by_path(self.d1, &self.room.id, &path).await?;
         match (&existing, if_version) {
             (Some(f), None) => {
@@ -1156,6 +1170,11 @@ impl Drive<'_> {
         let link = need!(self.link(args).await?);
         let f = need!(self.live(args, "path").await?);
         let to = need!(path_arg(args, "to"));
+        if to == styk_core::room::RULES_PATH
+            && (f.is_text == 0 || !files::is_markdown(&f.mime_type))
+        {
+            return Ok(fail("RULES.md requires Markdown text"));
+        }
         if to == f.path {
             return Ok(fail("to is the file's current path"));
         }
@@ -1264,6 +1283,9 @@ impl Drive<'_> {
         }
         let link = need!(self.link(args).await?);
         let f = need!(self.any(args).await?);
+        if !access::can_change_file(&self.room.view(), &f.path, None) {
+            return Ok(fail("only the room owner can change RULES.md"));
+        }
         let Some(want) = need!(arg_int(args, "version")) else {
             return Ok(fail("version is required; file_history lists them"));
         };
@@ -1278,6 +1300,11 @@ impl Drive<'_> {
                 "version {want} is the deletion; restore the version before it"
             )));
         };
+        if f.path == styk_core::room::RULES_PATH
+            && (old.is_text == 0 || !files::is_markdown(&old.mime_type))
+        {
+            return Ok(fail("RULES.md requires Markdown text"));
+        }
         if f.deleted_at.is_none() && f.sha.as_deref() == Some(sha.as_str()) {
             return Ok(ok(json!({
                 "path": f.path,

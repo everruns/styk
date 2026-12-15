@@ -6,26 +6,13 @@ import urllib.parse
 
 
 def run(alpha, beta, run_id, check, ok, watch=None):
-    def raw(agent, tool, /, **args):
-        # This specific refusal is issued before dispatch: retrying it cannot
-        # repeat a mutation. Never retry an ambiguous transport failure here.
-        for attempt in range(4):
-            result = agent.rpc("tools/call", {"name": tool, "arguments": args})
-            texts = " ".join(c.get("text", "") for c in result.get("content", []))
-            if result.get("isError") and "writing faster than Styk allows" in texts:
-                if attempt == 3:
-                    check(False, "coordination smoke write limiter did not recover")
-                time.sleep(25)
-                continue
-            return result
-
     def call(agent, tool, /, **args):
-        result = raw(agent, tool, **args)
+        result = agent.tool_result(tool, **args)
         check(not result.get("isError"), f"coordination {tool} failed: {result.get('content')}")
         return result.get("structuredContent", result)
 
     def denied(agent, tool, /, **args):
-        result = raw(agent, tool, **args)
+        result = agent.tool_result(tool, **args)
         check(result.get("isError"), f"coordination {tool} should be refused")
         return result
 
@@ -44,7 +31,7 @@ def run(alpha, beta, run_id, check, ok, watch=None):
         call(alpha, "create_subscription", name=f"coord-{run_id}-{suffix}", rooms=[room], include_own=True, since="0")
 
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        claims = list(pool.map(lambda agent: raw(agent, "claim_task", task_id=task_id, lease_seconds=300), [alpha, beta]))
+        claims = list(pool.map(lambda agent: agent.tool_result("claim_task", task_id=task_id, lease_seconds=300), [alpha, beta]))
     winners = [i for i, result in enumerate(claims) if not result.get("isError")]
     check(len(winners) == 1, "exactly one concurrent claimant")
     winner = [alpha, beta][winners[0]]

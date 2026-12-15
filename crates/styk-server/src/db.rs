@@ -703,6 +703,8 @@ pub struct Room {
     pub mentions_unread: i64,
     #[serde(default)]
     pub member_count: i64,
+    #[serde(default)]
+    pub has_rules: i64,
 }
 
 impl Room {
@@ -724,6 +726,7 @@ impl Room {
 
 const ROOM_COLS: &str = "c.id, c.workspace_id, c.name, c.topic, c.description, c.visibility,
      c.builtin, c.created_at, m.role, m.joined_at,
+     EXISTS(SELECT 1 FROM room_files rf WHERE rf.room_id=c.id AND rf.path='RULES.md' AND rf.deleted_at IS NULL AND rf.is_text=1) AS has_rules,
      (SELECT COUNT(*) FROM room_members x WHERE x.room_id = c.id) AS member_count";
 
 /// One room by name, with the caller's membership. Existence alone; the
@@ -4935,6 +4938,8 @@ pub fn apply_unread(rooms: &mut [Room], counts: &[UnreadCount]) {
 /// The text comes with the stretch of messages around it, not from here.
 #[derive(Clone, Debug, Deserialize)]
 pub struct UnreadMessage {
+    pub topic: Option<String>,
+    pub has_rules: i64,
     pub id: String,
     pub room_id: String,
     pub room_name: String,
@@ -4965,7 +4970,8 @@ pub async fn unread_messages(
 ) -> Result<Vec<UnreadMessage>> {
     let inv = involved_sql();
     db.prepare(format!(
-        "SELECT m.id, m.room_id, c.name AS room_name, m.root_id,
+        "SELECT m.id, m.room_id, c.name AS room_name, m.root_id, c.topic,
+            EXISTS(SELECT 1 FROM room_files rf WHERE rf.room_id=c.id AND rf.path='RULES.md' AND rf.deleted_at IS NULL AND rf.is_text=1) AS has_rules,
             CASE WHEN m.root_id IS NOT NULL AND {STARTED} THEN 1 ELSE 0 END AS started,
             CASE WHEN m.root_id IS NOT NULL AND {REPLIED} THEN 1 ELSE 0 END AS replied,
             CASE WHEN m.root_id IS NOT NULL AND {MENTIONED} THEN 1 ELSE 0 END AS mentioned,

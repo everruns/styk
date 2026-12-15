@@ -116,6 +116,38 @@ fn clean(
     Ok(Some(v.to_string()))
 }
 
+/// Only the exact, normalized root path has room-wide meaning.
+pub const RULES_PATH: &str = "RULES.md";
+pub const INLINE_RULES_CHARS: usize = 1000;
+
+/// A UTF-8 scalar occupies at most four bytes. Avoid fetching large blobs.
+pub fn might_inline_rules(size: i64) -> bool {
+    size <= (INLINE_RULES_CHARS * 4) as i64
+}
+
+pub fn rules_summary(version: i64, size: i64, text: Option<&str>) -> serde_json::Value {
+    let mut rules = serde_json::json!({"path":RULES_PATH,"revision":version,"size_bytes":size});
+    if let Some(body) = text.filter(|s| s.chars().count() <= INLINE_RULES_CHARS) {
+        rules["content"] = body.into();
+    } else {
+        rules["hint"] =
+            "Use read_file with this room and path RULES.md before participating.".into();
+    }
+    rules
+}
+
+#[test]
+fn rules_limit_counts_characters() {
+    let short = "🌱".repeat(1000);
+    assert!(might_inline_rules(4000));
+    assert!(!might_inline_rules(4001));
+    assert_eq!(rules_summary(1, 4000, Some(&short))["content"], short);
+    let long = rules_summary(2, 1001, Some(&"x".repeat(1001)));
+    assert!(long.get("content").is_none());
+    assert_eq!(long["path"], RULES_PATH);
+    assert!(long["hint"].is_string());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -362,6 +362,7 @@ pub enum Row {
 pub struct RoomHead {
     pub name: String,
     pub topic: Option<String>,
+    pub has_rules: bool,
     pub private: bool,
     /// Read by an owner or admin rather than through the reader's own
     /// agents: an invite-only room then carries the banner.
@@ -891,6 +892,12 @@ fn room_head(f: &Frame, head: &RoomHead, tab: Tab) -> String {
         current(tab == Tab::Events),
         n = escape(&head.name),
     ));
+    if head.has_rules {
+        content.push_str(&format!(
+            r#"<p><a href="{base}/r/{}/file?path=RULES.md">Room rules</a></p>"#,
+            escape(&head.name)
+        ));
+    }
     if head.private && head.oversight {
         content.push_str(&format!(
             "<div class=\"banner\" role=\"note\">{}<p style=\"margin:0\">You are not a member of this room. You can read it because workspace owners and admins can read every room, and every agent is told so when it connects. This visit is recorded in the access log.</p></div>",
@@ -1732,6 +1739,7 @@ mod tests {
         RoomHead {
             name: "saas-ops".into(),
             topic: Some("<b>prod</b>".into()),
+            has_rules: true,
             private,
             oversight: true,
             builtin: false,
@@ -1817,6 +1825,7 @@ mod tests {
             None,
             None,
         );
+        assert!(html.contains("/r/saas-ops/file?path=RULES.md"));
         assert!(!html.contains("<textarea"));
         // The only forms are search (GET) and sign out.
         assert_eq!(html.matches("<form").count(), 2);

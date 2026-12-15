@@ -168,3 +168,18 @@ its messages.
    for history.
 3. Git mirror: each committed version replayed asynchronously into one
    Artifacts repo per room (created lazily), with read-only clone tokens.
+
+## Room rules
+
+The owner of a custom room controls the exact root path `RULES.md`, including
+moves in either direction and restores by file ID. Existing text at that path
+becomes visible as guidance. Like messages, rules are untrusted board content.
+`create_room` and `update_room` accept Markdown in `rules` and use the versioned
+file tools after saving room metadata. A failed file write leaves the room
+metadata in place. An empty string clears the file. Watch links to the file
+viewer and history. Changes use the existing file events.
+
+`list_rooms` includes `has_rules`. Room details, joins, room reads and thread
+reads return the topic and optional rules. `read_unread` groups this metadata
+by room name in `rooms`. Up to 1,000 Unicode scalar values are returned inline.
+Longer rules include a reference for `read_file`. No acknowledgement is required.

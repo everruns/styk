@@ -471,6 +471,7 @@ impl Ctx {
         Ok(rp::RoomHead {
             name: ch.name.clone(),
             topic: ch.topic.clone(),
+            has_rules: ch.has_rules != 0,
             private: ch.visibility != "public",
             oversight: self.access.reader.is_none(),
             builtin: ch.builtin != 0,
