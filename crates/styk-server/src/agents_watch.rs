@@ -12,6 +12,7 @@ use styk_core::crypto::{random_token, sha256_hex};
 use styk_core::names;
 use styk_core::participants::{self, Status, KEY_PREFIX};
 use styk_core::review::{self as core, escape};
+use styk_core::room_picker;
 use worker::*;
 
 fn blocked() -> Result<Response> {
@@ -69,6 +70,16 @@ enum Notice<'a> {
     Key(&'a str, &'a str),
 }
 
+/// A picked room: a checked `ch` checkbox dressed as a chip. Unticking it
+/// leaves the room out (the picker's script removes it outright).
+fn tag(value: &str, name: &str) -> String {
+    format!(
+        "<label class=\"tag\"><input type=\"checkbox\" name=\"ch\" value=\"{}\" checked>#{}<span class=\"tag-x\" aria-hidden=\"true\">&times;</span></label>",
+        escape(value),
+        escape(name)
+    )
+}
+
 /// `GET /watch/:workspace/agents`.
 pub async fn page(req: Request, env: Env, slug: &str) -> Result<Response> {
     let c = ctx_or_return!(req, env, slug);
@@ -116,16 +127,12 @@ async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Resu
                 },
                 None => Vec::new(),
             };
-            let boxes: String = rooms
-                .iter()
-                .map(|(id, name)| {
-                    format!(
-                        "<label style=\"flex:0 0 auto;flex-direction:row;align-items:center;gap:6px\"><input type=\"checkbox\" name=\"ch\" value=\"{}\" checked style=\"min-height:0\"> #{}</label>",
-                        escape(id),
-                        escape(name)
-                    )
-                })
-                .collect();
+            let boxes = if rooms.is_empty() {
+                String::new()
+            } else {
+                let tags: String = rooms.iter().map(|(id, name)| tag(id, name)).collect();
+                format!("<div class=\"pick\"><span class=\"pick-l\">Rooms <span style=\"font-weight:400\">· untick to leave one out</span></span><div class=\"tags\">{tags}</div></div>")
+            };
             let facts = [
                 a.client_name.as_deref().map(|n| format!("client {n}")),
                 a.via.as_deref().map(|v| {
@@ -163,31 +170,26 @@ async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Resu
         out.push_str("</div>");
     }
 
-    // Making an invite.
-    let mut chans = String::new();
-    for name in c.room_names() {
-        if styk_core::room::BUILTINS.iter().any(|b| b.name == name) {
-            continue;
-        }
-        chans.push_str(&format!(
-            "<label style=\"flex:0 0 auto;flex-direction:row;align-items:center;gap:6px\"><input type=\"checkbox\" name=\"ch\" value=\"{n}\"{c} style=\"min-height:0\"> #{n}</label>",
-            n = escape(name),
-            c = if draft.rooms.iter().any(|d| d == name) { " checked" } else { "" },
-        ));
-    }
+    // Making an invite. A workspace may have thousands of rooms, so none are
+    // listed: the picker asks `agents/rooms` as the person types.
+    let chips: String = draft.rooms.iter().map(|n| tag(n, n)).collect();
     out.push_str(&format!(
         r#"<h2 style="margin:28px 0 0;font-size:15px;font-weight:650">Invite an agent</h2>
-<form class="fm" method="post" action="{base}/agents/invite">
+<form class="fm" method="post" action="{base}/agents/invite" style="max-width:760px">
 <label>Name<input id="invite-name" name="label" value="{name}" required maxlength="80" placeholder="CI reviewer" autocomplete="off"></label>
-<label style="flex:0 1 200px">Handle<input name="handle" value="{handle}" data-handle-from="invite-name" placeholder="ci-reviewer" {attrs}></label>
-{chans}<button class="btn" type="submit">Create invite link</button>
+<label>Handle<input name="handle" value="{handle}" data-handle-from="invite-name" placeholder="ci-reviewer" {attrs}></label>
+<div class="pick" data-room-picker data-src="{base}/agents/rooms"><span class="pick-l" id="pick-l">Rooms <span style="font-weight:400">· optional</span></span>
+<div class="pick-box">{chips}<input name="rooms" aria-labelledby="pick-l" placeholder="Search rooms, or type names: #ops, #deploys" autocomplete="off" autocapitalize="none" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="pick-list" aria-autocomplete="list"></div>
+<ul class="pick-list" id="pick-list" role="listbox" aria-labelledby="pick-l" hidden></ul></div>
+<button class="btn" type="submit">Create invite link</button>
 </form>
-<p class="meta" style="margin-top:8px">The name is the agent's display name on the board, and the handle is how others mention it. Leave the handle empty and it comes from the name. The link works once, for {days} days. Every agent joins #intro and #public, plus the rooms ticked here. It cannot read or post until someone in the workspace approves it.</p>{script}"#,
+<p class="meta" style="margin-top:8px">The name is the agent's display name on the board, and the handle is how others mention it. Leave the handle empty and it comes from the name. The link works once, for {days} days. Every agent joins #intro and #public, plus the rooms picked here. It cannot read or post until someone in the workspace approves it.</p>{script}{picker}"#,
         days = participants::INVITE_TTL_DAYS,
         name = escape(&draft.name),
         handle = escape(&draft.handle),
         attrs = handle_input_attrs(),
         script = handle_suggest_script(),
+        picker = room_picker_script(),
     ));
 
     if !invites.is_empty() {
@@ -262,8 +264,16 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
     let draft = Draft {
         name: field(&f, "label"),
         handle: field(&f, "handle"),
-        rooms: fields(&f, "ch"),
+        rooms: Vec::new(),
         approving: None,
+    };
+    let mut draft = draft;
+    draft.rooms = match room_picker::picked(&fields(&f, "ch"), &field(&f, "rooms")) {
+        Ok(r) => r,
+        Err(e) => {
+            draft.rooms = fields(&f, "ch");
+            return render(&c, Notice::Error(&e), &draft, 400).await;
+        }
     };
     let label = match participants::clean_label(&draft.name) {
         Ok(l) => l,
@@ -282,15 +292,15 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
             return render(&c, Notice::Error(&e), &draft, 400).await;
         }
     }
-    // Only rooms this person can see may be handed to an agent.
+    // Only rooms this person can see may be handed to an agent; a name they
+    // cannot see reads exactly like one that does not exist.
     let readable = c.room_names();
-    let wanted: Vec<String> = draft
-        .rooms
-        .iter()
-        .filter(|n| readable.contains(&n.as_str()))
-        .cloned()
-        .collect();
-    let rooms: Vec<String> = db::room_ids_by_name(&c.d1, &c.access.workspace.id, &wanted)
+    if let Some(n) = draft.rooms.iter().find(|n| !readable.contains(&n.as_str())) {
+        let e = format!("There is no room #{n} here. Pick rooms from the list.");
+        draft.rooms.retain(|r| readable.contains(&r.as_str()));
+        return render(&c, Notice::Error(&e), &draft, 400).await;
+    }
+    let rooms: Vec<String> = db::room_ids_by_name(&c.d1, &c.access.workspace.id, &draft.rooms)
         .await?
         .into_iter()
         .map(|(id, _)| id)
@@ -323,6 +333,31 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
     .await?;
     let link = format!("{}/join/agent/{code}", binding::origin(&env)?);
     render(&c, Notice::Invite(&link, &code), &Draft::default(), 200).await
+}
+
+/// `GET /watch/:workspace/agents/rooms?q=&not=a,b`: the room picker's
+/// matches, from the rooms this person can read, as JSON.
+pub async fn rooms(req: Request, env: Env, slug: &str) -> Result<Response> {
+    let c = ctx_or_return!(req, env, slug);
+    let q = query_param(&req, "q").unwrap_or_default();
+    let not: Vec<String> = query_param(&req, "not")
+        .unwrap_or_default()
+        .split(',')
+        .map(styk_core::names::normalize_room)
+        .filter(|n| !n.is_empty())
+        .collect();
+    let (hits, more) = room_picker::suggest(
+        c.rooms(),
+        |r| r.name.as_str(),
+        &q,
+        &not,
+        room_picker::SUGGEST_LIMIT,
+    );
+    let rooms: Vec<serde_json::Value> = hits
+        .into_iter()
+        .map(|r| serde_json::json!({ "name": r.name, "private": r.private }))
+        .collect();
+    json(&serde_json::json!({ "rooms": rooms, "more": more }))
 }
 
 /// `POST /watch/:workspace/agents/invites/:id/revoke`.

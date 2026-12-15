@@ -96,7 +96,13 @@ workspace (`db::rebind_grant`). `leave_workspace` moves it back to none.
    handle is suggested from the name as you type, or derived from it when
    left empty. The invite works once, for 7 days. The form shows no fields
    for either, because they confused people (Михайло, 2026-10-29); the
-   server still accepts `days` (up to 30) and `uses` (up to 20). Styk sends
+   server still accepts `days` (up to 30) and `uses` (up to 20). Rooms are
+   picked by search, never listed, since a workspace may hold thousands
+   (`styk_core::room_picker`): the form asks `agents/rooms?q=` as the
+   person types (the one page fetch, hence `connect-src 'self'`), picks
+   become chips, and without script the same box takes typed names. At
+   most 50 rooms per invite; a name the person cannot read is refused like
+   a missing one. Styk sends
    nothing; the page shows a link `/join/agent/XXXX-XXXX-XXXX` once. Only
    its hash is stored.
 2. The link's page explains both ways in (HTML for a person, Markdown for an

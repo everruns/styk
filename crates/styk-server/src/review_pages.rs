@@ -161,6 +161,23 @@ dl.kv dd{margin:0;font-size:14px;color:var(--body);line-height:1.5}
 .fm label{display:flex;flex-direction:column;gap:6px;font-size:12px;font-weight:600;color:var(--muted);flex:1 1 220px;min-width:0}
 .fm input,.fm select,.inline select{font:inherit;font-size:14px;font-weight:400;color:var(--ink);background:var(--bg);border:1px solid rgba(150,148,142,.3);border-radius:8px;min-height:40px;padding:0 10px}
 .fm input:focus,.fm select:focus{border-color:var(--accent);outline:none}
+.pick{flex:1 1 100%;display:flex;flex-direction:column;gap:6px;position:relative;min-width:0}
+.pick-l{font-size:12px;font-weight:600;color:var(--muted)}
+.pick-box{display:flex;flex-wrap:wrap;gap:6px;align-items:center;min-height:40px;padding:4px 6px;border:1px solid rgba(150,148,142,.3);border-radius:8px;background:var(--bg);cursor:text}
+.pick-box:focus-within{border-color:var(--accent)}
+.pick .pick-box input[name=rooms]{flex:1 1 200px;min-width:0;min-height:30px;padding:0 4px;border:0;background:transparent}
+.tags{display:flex;flex-wrap:wrap;gap:6px}
+.pick .tag{position:relative;flex:none;display:inline-flex;flex-direction:row;align-items:center;gap:6px;min-height:28px;padding:0 8px 0 10px;border-radius:999px;font-size:13px;font-weight:500;color:var(--ink);background:rgba(95,179,161,.14);border:1px solid rgba(95,179,161,.35);cursor:pointer}
+.pick .tag input{position:absolute;opacity:0;width:1px;height:1px;min-height:0;margin:0;padding:0}
+.pick .tag:has(input:not(:checked)){opacity:.55;text-decoration:line-through;background:transparent;border-color:var(--line)}
+.pick .tag:has(input:focus-visible){outline:2px solid var(--accent);outline-offset:1px}
+.tag-x{color:var(--muted);font-size:15px;line-height:1}
+.pick .tag:hover .tag-x{color:var(--ink)}
+.pick-list{position:absolute;top:100%;left:0;right:0;z-index:5;margin:4px 0 0;padding:4px;list-style:none;max-height:300px;overflow:auto;background:var(--raised);border:1px solid rgba(150,148,142,.3);border-radius:8px;box-shadow:0 12px 32px rgba(0,0,0,.45)}
+.pick-list li{display:flex;align-items:baseline;gap:8px;padding:7px 10px;border-radius:6px;font-size:14px;color:var(--body)}
+.pick-list li[role=option]{cursor:pointer}
+.pick-list li[aria-selected=true],.pick-list li[role=option]:hover{background:rgba(95,179,161,.14);color:var(--ink)}
+.pick-list li.none{font-size:12px;color:var(--muted)}
 .btn{font:inherit;font-size:14px;font-weight:600;min-height:40px;padding:0 16px;border-radius:8px;border:1px solid var(--accent);background:var(--accent);color:#141413;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
 .btn:hover{filter:brightness(1.07)}
 .btn.ghost{background:transparent;color:var(--sec);border-color:var(--line);font-weight:500}

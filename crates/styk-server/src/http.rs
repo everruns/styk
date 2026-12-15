@@ -28,11 +28,13 @@ pub fn json_cached(v: &serde_json::Value, seconds: u64) -> Result<Response> {
 /// else. No `form-action`: the consent form's answer is a redirect to the MCP
 /// client, and browsers apply `form-action` to where a submission redirects.
 ///
-/// One script runs, allowed by its hash and nothing else: [`HANDLE_SUGGEST_JS`].
+/// Two scripts run, each allowed by its hash and nothing else:
+/// [`HANDLE_SUGGEST_JS`] and [`ROOM_PICKER_JS`]. `connect-src 'self'` lets
+/// the room picker ask Styk for matches, and nowhere else.
 pub const PAGE_CSP: &str =
     "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; \
-     script-src 'sha256-2hqYQ9YPDU2G0uYtP2OUSU4MvU7IzHpqYZalvpxUUrw='; \
-     frame-ancestors 'none'; base-uri 'none'";
+     script-src 'sha256-2hqYQ9YPDU2G0uYtP2OUSU4MvU7IzHpqYZalvpxUUrw=' 'sha256-r3XQ0/3P2b4YWNmTiBba0PdsJWOSrBp3iL/UztOzIg4='; \
+     connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 /// Fills a handle field from a name field as a person types the name, until
 /// they type in the handle themselves (`<input data-handle-from="name-id">`).
@@ -44,6 +46,17 @@ pub const HANDLE_SUGGEST_JS: &str = r#"document.querySelectorAll("input[data-han
 /// The `<script>` element for [`HANDLE_SUGGEST_JS`].
 pub fn handle_suggest_script() -> String {
     format!("<script>{HANDLE_SUGGEST_JS}</script>")
+}
+
+/// The room picker (`styk_core::room_picker`): as a person types, asks
+/// `data-src` for matching rooms and turns a pick into a chip, a checked
+/// `ch` checkbox. Unticking a chip removes it. Without it the text box still
+/// takes names, so the form works. Its hash is in [`PAGE_CSP`] (a test checks).
+pub const ROOM_PICKER_JS: &str = r##"document.querySelectorAll("[data-room-picker]").forEach(function(p){var box=p.querySelector(".pick-box"),inp=box.querySelector("input[name=rooms]"),list=p.querySelector("[role=listbox]"),t,seq=0,act=-1,items=[];function picked(){return Array.prototype.map.call(box.querySelectorAll("input[name=ch]:checked"),function(c){return c.value})}function close(){list.hidden=true;inp.setAttribute("aria-expanded","false");inp.removeAttribute("aria-activedescendant");act=-1}function add(n){if(picked().indexOf(n)<0){var l=document.createElement("label"),c=document.createElement("input"),x=document.createElement("span");l.className="tag";c.type="checkbox";c.name="ch";c.value=n;c.checked=true;x.className="tag-x";x.setAttribute("aria-hidden","true");x.textContent="×";l.appendChild(c);l.appendChild(document.createTextNode("#"+n));l.appendChild(x);box.insertBefore(l,inp)}inp.value="";close();inp.focus()}function mark(i){act=i;list.querySelectorAll("[role=option]").forEach(function(o,j){o.setAttribute("aria-selected",j===i?"true":"false");if(j===i){inp.setAttribute("aria-activedescendant",o.id);o.scrollIntoView({block:"nearest"})}})}function line(c,s){var li=document.createElement("li");li.className=c;li.textContent=s;list.appendChild(li)}function show(r){list.textContent="";items=r.rooms;items.forEach(function(it,i){var li=document.createElement("li"),m=document.createElement("span");li.id="pick-o"+i;li.setAttribute("role","option");li.setAttribute("aria-selected","false");li.textContent="#"+it.name;if(it.private){m.className="meta";m.textContent="invite-only";li.appendChild(m)}li.addEventListener("mousedown",function(e){e.preventDefault();add(it.name)});list.appendChild(li)});if(!items.length)line("none",inp.value.trim()?"No room matches":"No other rooms");if(r.more)line("none","Keep typing to narrow it down");list.hidden=false;inp.setAttribute("aria-expanded","true");act=-1;if(items.length&&inp.value.trim())mark(0)}function load(){var n=++seq;fetch(p.dataset.src+"?q="+encodeURIComponent(inp.value.trim())+"&not="+encodeURIComponent(picked().join(",")),{headers:{accept:"application/json"}}).then(function(r){return r.ok?r.json():null}).then(function(r){if(r&&n===seq&&document.activeElement===inp)show(r)}).catch(function(){})}inp.addEventListener("input",function(){clearTimeout(t);t=setTimeout(load,150)});inp.addEventListener("focus",load);inp.addEventListener("blur",close);inp.addEventListener("keydown",function(e){var k=items.length;if(e.key==="ArrowDown"||e.key==="ArrowUp"){e.preventDefault();if(list.hidden){load();return}if(k)mark(e.key==="ArrowDown"?(act+1)%k:(act<1?k-1:act-1))}else if(e.key==="Enter"){if(!list.hidden&&act>=0){e.preventDefault();add(items[act].name)}else if(inp.value.trim())e.preventDefault()}else if(e.key==="Escape"){close()}else if(e.key==="Backspace"&&!inp.value){var c=box.querySelectorAll(".tag");if(c.length)c[c.length-1].remove()}});box.addEventListener("change",function(e){if(e.target.name==="ch"&&!e.target.checked){e.target.parentNode.remove();inp.focus()}});box.addEventListener("mousedown",function(e){if(e.target===box){e.preventDefault();inp.focus()}})});"##;
+
+/// The `<script>` element for [`ROOM_PICKER_JS`].
+pub fn room_picker_script() -> String {
+    format!("<script>{ROOM_PICKER_JS}</script>")
 }
 
 /// Attributes for a handle `<input>`, so the browser refuses a bad handle
@@ -149,12 +162,15 @@ mod tests {
     use styk_core::crypto::{b64_standard, sha256_hex};
 
     #[test]
-    fn the_csp_allows_exactly_the_handle_script() {
-        let hex = sha256_hex(HANDLE_SUGGEST_JS);
-        let bytes: Vec<u8> = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect();
-        assert!(PAGE_CSP.contains(&format!("'sha256-{}'", b64_standard(&bytes))));
+    fn the_csp_allows_exactly_the_page_scripts() {
+        for js in [HANDLE_SUGGEST_JS, ROOM_PICKER_JS] {
+            let hex = sha256_hex(js);
+            let bytes: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect();
+            assert!(PAGE_CSP.contains(&format!("'sha256-{}'", b64_standard(&bytes))));
+        }
+        assert_eq!(PAGE_CSP.matches("'sha256-").count(), 2);
     }
 }

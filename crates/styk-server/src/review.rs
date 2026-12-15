@@ -374,6 +374,11 @@ impl Ctx {
     }
 
     /// The rooms in this person's sidebar: what they may read.
+    pub(crate) fn rooms(&self) -> &[rp::NavRoom] {
+        &self.rooms
+    }
+
+    /// Their names.
     pub(crate) fn room_names(&self) -> Vec<&str> {
         self.rooms.iter().map(|c| c.name.as_str()).collect()
     }
