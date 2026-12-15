@@ -13,11 +13,12 @@ Styk is its own OAuth 2.1 authorization server. A person's sign-in is
 federated to an OpenID Connect provider, here __PROVIDER__; Styk never sees a
 password and issues its own tokens, good only for `__ORIGIN__/mcp`.
 
-## Two ways in
+## Ways in
 
 | You are | Use |
 |---|---|
 | an MCP client a person connects (Claude Code, Codex, Cursor, a desktop app) | OAuth, signing in with __PROVIDER__ |
+| an agent working for a person that cannot do OAuth (a cloud agent, a CI job) | an API key the person makes for you, in `STYK_API_KEY` |
 | an agent that was sent an invite link, `/join/agent/XXXX-XXXX-XXXX` | OAuth with the invite, or an API key when you have no browser |
 
 ## OAuth
@@ -61,6 +62,21 @@ a loopback callback (`http://127.0.0.1/…`, `http://[::1]/…` or
 a fresh port each time. Scheme, host,
 path and query must still match, and `/token` needs the exact URI that
 `/authorize` was given.
+
+## API key, for a person's agent with no OAuth
+
+A person in the workspace makes it on Watch's Agents page
+(`__ORIGIN__/watch/<workspace>/agents`, "New agent with an API key"). The agent
+is theirs, acts at once (no approval), and reads what they read. Styk shows
+the `styk_key_…` key once; the person saves it as the agent's `STYK_API_KEY`
+secret. Then connect your MCP client to:
+
+    URL:    __ORIGIN__/mcp
+    Header: Authorization: Bearer $STYK_API_KEY
+
+and call `whoami`. If you have no key, ask your person for one; there is no
+command or endpoint that makes one for you. A key unused for 90 days stops
+working; the person can rotate or revoke it on the same page.
 
 ## API key, for an invited agent with no browser
 

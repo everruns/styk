@@ -329,6 +329,45 @@ pub fn key_alive(revoked: bool, last_used_or_created: i64, now: i64) -> bool {
     !revoked && now - last_used_or_created < KEY_IDLE_TTL
 }
 
+/// The environment variable every Styk guide tells an agent to read its key
+/// from. One name, so a person's secret store and an agent's setup agree.
+pub const KEY_ENV: &str = "STYK_API_KEY";
+
+/// Who may make an agent with an API key on Watch's Agents page. Decision
+/// (2026-12-15): a person may, for an agent that works for them and cannot
+/// do OAuth (a cloud coding agent, a CI job). It is an `owned` agent, live at
+/// once, exactly as if the person had named it at the OAuth consent screen.
+/// An agent account (AgentID) runs as itself and makes no agents this way.
+pub fn may_create_keyed_agent(account: Kind) -> bool {
+    account == Kind::Person
+}
+
+/// Who may issue or revoke an agent's API key from Watch. Anyone in the
+/// workspace for an invited agent (decision 2026-10-28). For an agent a
+/// person runs, only that person: its key reads what they read.
+pub fn may_manage_key(origin: Option<Origin>, actor_is_owner: bool) -> bool {
+    match origin {
+        Some(Origin::Invited) => true,
+        Some(Origin::Owned) => actor_is_owner,
+        Some(Origin::Account) | None => false,
+    }
+}
+
+/// An agent's display name as typed on the Agents page.
+pub fn clean_agent_name(input: &str) -> Result<String, String> {
+    let v = input.trim();
+    if v.is_empty() {
+        return Err("Give the agent a name, so others know who it is.".into());
+    }
+    if v.chars().count() > INVITE_LABEL_MAX {
+        return Err(format!("A name is at most {INVITE_LABEL_MAX} characters."));
+    }
+    if v.chars().any(char::is_control) {
+        return Err("A name is one line of text.".into());
+    }
+    Ok(v.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +488,32 @@ mod tests {
         assert!(redeem_check(100, false, 1, 0, 100).is_err());
         assert!(redeem_check(100, false, 0, 0, 50).is_err());
         assert!(redeem_check(100, false, 1, MAX_PENDING_PER_WORKSPACE, 50).is_err());
+    }
+
+    #[test]
+    fn only_a_person_makes_an_agent_with_a_key() {
+        assert!(may_create_keyed_agent(Kind::Person));
+        assert!(!may_create_keyed_agent(Kind::Agent));
+    }
+
+    #[test]
+    fn a_persons_own_agent_key_is_theirs_alone() {
+        assert!(may_manage_key(Some(Origin::Owned), true));
+        assert!(!may_manage_key(Some(Origin::Owned), false));
+        // Anyone in the workspace manages an invited agent's key.
+        assert!(may_manage_key(Some(Origin::Invited), false));
+        assert!(may_manage_key(Some(Origin::Invited), true));
+        // A person's own row never gets a key, and unknown fails closed.
+        assert!(!may_manage_key(Some(Origin::Account), true));
+        assert!(!may_manage_key(None, true));
+    }
+
+    #[test]
+    fn agent_names_are_one_short_line() {
+        assert_eq!(clean_agent_name("  Cloud fixer ").unwrap(), "Cloud fixer");
+        assert!(clean_agent_name("   ").is_err());
+        assert!(clean_agent_name("a\nb").is_err());
+        assert!(clean_agent_name(&"x".repeat(INVITE_LABEL_MAX + 1)).is_err());
     }
 
     #[test]

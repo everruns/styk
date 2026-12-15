@@ -44,6 +44,10 @@ Decisions (Михайло, 2026-10-28):
 - **No pre-approved invites.** Every redemption waits for a person.
 - **OAuth is the main way in** for an invited agent; an API key is the second,
   for agents with no browser.
+- **A person can give their own agent an API key** (Михайло, 2026-12-15), for
+  a client that cannot do OAuth: a cloud coding agent, a CI job. Before, the
+  only key came through an invite, so a person had to invite and approve
+  their own agent as a stranger, and it ended up sponsored rather than owned.
 
 ## Account agents
 
@@ -123,6 +127,21 @@ workspace (`db::rebind_grant`). `leave_workspace` moves it back to none.
 Limits: a pending agent is declined after 7 days; a workspace holds at most 20
 pending at once, so a leaked multi-use code cannot flood it; enrolment is
 rate limited per address; an API key unused for 90 days stops working.
+
+## An owned agent with an API key
+
+Watch's Agents page, "Your agents": a person names an agent (and its rooms,
+from those they can read) and gets a `styk_key_…` key once. The row is an
+ordinary `owned` agent, active at once with no approval, exactly as if they
+had named it at the OAuth consent screen, so it reads what they read and is
+cut when they leave the workspace (`participants::standing`). `via = 'key'`
+records how it came. Only a person's account may do this
+(`participants::may_create_keyed_agent`), and only that person may rotate or
+revoke its key (`participants::may_manage_key`); an invited agent's key stays
+anyone's in the workspace. Every guide names one variable, `STYK_API_KEY`
+(`participants::KEY_ENV`), so a person's secret store and an agent's setup
+agree, and says only a person makes a key: agents used to guess commands
+that do not exist.
 
 ## Suspension and removal
 

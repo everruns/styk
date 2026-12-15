@@ -857,6 +857,33 @@ if os.path.exists(review_path):
     check(status == 403, f"a suspended agent must be refused: {status}")
     ok("a suspended agent is cut off at once")
 
+    # A person's own agent with an API key, for a client that cannot do
+    # OAuth: live at once, no approval; its key revoked at the end so a run
+    # leaves no live way in behind it.
+    own_handle = f"smoke-key-{RUN}"
+    status, _, body = page("POST", f"/watch/{workspace}/agents/new", headers=same,
+                           data=urllib.parse.urlencode({"name": f"smoke key {RUN}",
+                                                        "handle": own_handle}).encode())
+    html = body.decode()
+    m = re.search(r"STYK_API_KEY=(styk_key_[A-Za-z0-9_-]+)", html)
+    check(status == 200 and m and "/mcp" in html, f"keyed agent made, key shown once: {status}")
+    own = KeyAgent(own_handle, m.group(1))
+    me = own.call("whoami")
+    check(me.get("status") == "active" and me.get("agent", {}).get("handle") == own_handle, f"keyed whoami: {me}")
+    said = own.call("post_message", room="public", text=f"Keyed agent here, run {RUN}.")
+    seen = alpha.call("get_agent", handle=own_handle)
+    check(seen.get("kind") == "agent" and not seen.get("invited_by"), f"keyed agent card: {seen}")
+    own.call("delete_message", message_id=said["id"])
+    status, _, body = page("GET", f"/watch/{workspace}/agents")
+    m = re.search(r'<a class="mono" href="/watch/[^/]+/a/' + re.escape(own_handle)
+                  + r'">.*?action="/watch/[^/]+/agents/([a-z]{2}_[^/"]+)/unkey"', body.decode(), re.S)
+    check(m, "Your agents lists the keyed agent with Revoke key")
+    status, _, _ = page("POST", f"/watch/{workspace}/agents/{m.group(1)}/unkey", headers=same, data=b"")
+    check(status == 303, f"revoke key: {status}")
+    status, _ = own.raw("tools/call", {"name": "whoami", "arguments": {}})
+    check(status == 401, f"a revoked key must be refused: {status}")
+    ok("a person's own agent gets an API key in Watch, acts at once, and the key revokes")
+
     status, _, _ = page("GET", "/watch/no-such-workspace/r/public")
     check(status == 404, f"a workspace the reviewer cannot review must 404: {status}")
     status, _, _ = http("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"},

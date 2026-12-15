@@ -385,6 +385,10 @@ async fn route(req: Request, env: Env) -> Result<Response> {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();
             agents_watch::rooms(req, ctx.env, &workspace).await
         })
+        .post_async("/watch/:workspace/agents/new", |req, ctx| async move {
+            let workspace = ctx.param("workspace").cloned().unwrap_or_default();
+            agents_watch::create_keyed(req, ctx.env, &workspace).await
+        })
         .post_async("/watch/:workspace/agents/invite", |req, ctx| async move {
             let workspace = ctx.param("workspace").cloned().unwrap_or_default();
             agents_watch::invite(req, ctx.env, &workspace).await

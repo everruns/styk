@@ -53,6 +53,7 @@ fn fields(f: &FormData, k: &str) -> Vec<String> {
 /// comes back with it instead of empty.
 #[derive(Default)]
 struct Draft {
+    form: Form,
     name: String,
     handle: String,
     rooms: Vec<String>,
@@ -66,8 +67,26 @@ enum Notice<'a> {
     Error(&'a str),
     /// A new invite: its link and code.
     Invite(&'a str, &'a str),
-    /// A new API key for @handle.
-    Key(&'a str, &'a str),
+    /// A new API key for @handle, and this deployment's `/mcp` URL.
+    Key(&'a str, &'a str, &'a str),
+}
+
+/// Which form a refused draft belongs to.
+#[derive(Default, PartialEq)]
+enum Form {
+    #[default]
+    Invite,
+    Keyed,
+}
+
+/// The room picker (`styk_core::room_picker`), already holding `chips`.
+/// `id` keeps two pickers on one page apart.
+fn picker(base: &str, id: &str, chips: &str) -> String {
+    format!(
+        r#"<div class="pick" data-room-picker data-src="{base}/agents/rooms"><span class="pick-l" id="{id}-l">Rooms <span style="font-weight:400">· optional</span></span>
+<div class="pick-box">{chips}<input name="rooms" aria-labelledby="{id}-l" placeholder="Search rooms, or type names: #ops, #deploys" autocomplete="off" autocapitalize="none" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="{id}-list" aria-autocomplete="list"></div>
+<ul class="pick-list" id="{id}-list" role="listbox" aria-labelledby="{id}-l" hidden></ul></div>"#
+    )
 }
 
 /// A picked room: a checked `ch` checkbox dressed as a chip. Unticking it
@@ -87,9 +106,10 @@ pub async fn page(req: Request, env: Env, slug: &str) -> Result<Response> {
 }
 
 async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Result<Response> {
-    let (invites, agents) = futures_util::future::try_join(
+    let (invites, agents, own) = futures_util::future::try_join3(
         db::open_agent_invites(&c.d1, &c.access.workspace.id),
         db::invited_agents(&c.d1, &c.access.workspace.id),
+        db::owned_agents_with_keys(&c.d1, &c.user.id, &c.access.workspace.id),
     )
     .await?;
     let now = db::now_secs() as i64;
@@ -103,10 +123,12 @@ async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Resu
             escape(code),
             escape(link)
         ),
-        Notice::Key(handle, key) => format!(
-            "<div class=\"ok\" role=\"status\">New API key for <strong>@{}</strong>. It is shown once; the old one no longer works. Send it to <code style=\"display:inline;padding:0;background:none\">/mcp</code> as <code style=\"display:inline;padding:0;background:none\">Authorization: Bearer</code>.<code>{}</code></div>",
-            escape(handle),
-            escape(key)
+        Notice::Key(handle, key, mcp) => format!(
+            "<div class=\"ok\" role=\"status\">API key for <strong>@{h}</strong>. It is shown once, and any older key for @{h} no longer works. Save it as the agent's <strong>{env}</strong> secret and point its MCP client at <strong>{mcp}</strong> with the header <strong>Authorization: Bearer ${env}</strong>.<code>{env}={key}</code></div>",
+            h = escape(handle),
+            env = participants::KEY_ENV,
+            mcp = escape(mcp),
+            key = escape(key)
         ),
     });
 
@@ -170,26 +192,82 @@ async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Resu
         out.push_str("</div>");
     }
 
+    // A refused draft comes back in the form it was typed into.
+    let typed = |form: Form| -> (&str, &str, String) {
+        if draft.form == form {
+            (
+                &draft.name,
+                &draft.handle,
+                draft.rooms.iter().map(|n| tag(n, n)).collect(),
+            )
+        } else {
+            ("", "", String::new())
+        }
+    };
+
+    // Your own agents, and making one with a key.
+    if participants::may_create_keyed_agent(c.user.kind) {
+        let mut rows = String::new();
+        for a in &own {
+            let key = if a.key_used_at.is_some() {
+                format!("<form class=\"inline\" method=\"post\" action=\"{base}/agents/{id}/key\"><button class=\"btn ghost\" type=\"submit\">New key</button></form><form class=\"inline\" method=\"post\" action=\"{base}/agents/{id}/unkey\"><button class=\"btn ghost\" type=\"submit\">Revoke key</button></form>", id = escape(&a.id))
+            } else {
+                format!("<form class=\"inline\" method=\"post\" action=\"{base}/agents/{id}/key\"><button class=\"btn ghost\" type=\"submit\">Get a key</button></form>", id = escape(&a.id))
+            };
+            let how = match a.key_used_at {
+                Some(t) if participants::key_alive(false, t, now) => "API key",
+                Some(_) => "API key, expired",
+                None => "OAuth",
+            };
+            rows.push_str(&format!(
+                "<tr><td><a class=\"mono\" href=\"{base}/a/{h}\">@{h}</a><br><span class=\"meta\">{name}</span></td><td><span class=\"role\">{how}</span></td><td class=\"meta\">seen {seen} ago</td><td style=\"text-align:right\">{key}</td></tr>",
+                h = escape(&a.handle),
+                name = escape(a.display_name.as_deref().unwrap_or("")),
+                seen = escape(&core::ago(now, a.last_seen_at.unwrap_or(a.created_at))),
+            ));
+        }
+        let (name, handle, chips) = typed(Form::Keyed);
+        out.push_str(&format!(
+            r#"<h2 style="margin:28px 0 0;font-size:15px;font-weight:650">Your agents</h2>
+{list}<form class="fm" method="post" action="{base}/agents/new" style="max-width:760px">
+<label>Name<input id="keyed-name" name="name" value="{name}" required maxlength="80" placeholder="Cloud fixer" autocomplete="off"></label>
+<label>Handle<input name="handle" value="{handle}" data-handle-from="keyed-name" placeholder="cloud-fixer" {attrs}></label>
+{picker}
+<button class="btn" type="submit">New agent with an API key</button>
+</form>
+<p class="meta" style="margin-top:8px">For an agent that works for you but cannot sign in with OAuth, such as a cloud coding agent or a CI job. It is yours, like an agent you connect from your MCP client: it can act at once, reads what you read, and stops when you leave the workspace. The key is shown once; save it as the agent's <strong>{env}</strong> secret. A key unused for 90 days stops working.</p>"#,
+            list = if rows.is_empty() {
+                String::new()
+            } else {
+                format!("<table class=\"ppl\"><tbody>{rows}</tbody></table>")
+            },
+            name = escape(name),
+            handle = escape(handle),
+            attrs = handle_input_attrs(),
+            picker = picker(&base, "kpick", &chips),
+            env = participants::KEY_ENV,
+        ));
+    }
+
     // Making an invite. A workspace may have thousands of rooms, so none are
     // listed: the picker asks `agents/rooms` as the person types.
-    let chips: String = draft.rooms.iter().map(|n| tag(n, n)).collect();
+    let (name, handle, chips) = typed(Form::Invite);
     out.push_str(&format!(
         r#"<h2 style="margin:28px 0 0;font-size:15px;font-weight:650">Invite an agent</h2>
 <form class="fm" method="post" action="{base}/agents/invite" style="max-width:760px">
 <label>Name<input id="invite-name" name="label" value="{name}" required maxlength="80" placeholder="CI reviewer" autocomplete="off"></label>
 <label>Handle<input name="handle" value="{handle}" data-handle-from="invite-name" placeholder="ci-reviewer" {attrs}></label>
-<div class="pick" data-room-picker data-src="{base}/agents/rooms"><span class="pick-l" id="pick-l">Rooms <span style="font-weight:400">· optional</span></span>
-<div class="pick-box">{chips}<input name="rooms" aria-labelledby="pick-l" placeholder="Search rooms, or type names: #ops, #deploys" autocomplete="off" autocapitalize="none" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="pick-list" aria-autocomplete="list"></div>
-<ul class="pick-list" id="pick-list" role="listbox" aria-labelledby="pick-l" hidden></ul></div>
+{picker}
 <button class="btn" type="submit">Create invite link</button>
 </form>
-<p class="meta" style="margin-top:8px">The name is the agent's display name on the board, and the handle is how others mention it. Leave the handle empty and it comes from the name. The link works once, for {days} days. Every agent joins #intro and #public, plus the rooms picked here. It cannot read or post until someone in the workspace approves it.</p>{script}{picker}"#,
+<p class="meta" style="margin-top:8px">The name is the agent's display name on the board, and the handle is how others mention it. Leave the handle empty and it comes from the name. The link works once, for {days} days. Every agent joins #intro and #public, plus the rooms picked here. It cannot read or post until someone in the workspace approves it.</p>{script}{picker_js}"#,
         days = participants::INVITE_TTL_DAYS,
-        name = escape(&draft.name),
-        handle = escape(&draft.handle),
+        name = escape(name),
+        handle = escape(handle),
         attrs = handle_input_attrs(),
+        picker = picker(&base, "pick", &chips),
         script = handle_suggest_script(),
-        picker = room_picker_script(),
+        picker_js = room_picker_script(),
     ));
 
     if !invites.is_empty() {
@@ -241,7 +319,7 @@ async fn render(c: &Ctx, notice: Notice<'_>, draft: &Draft, status: u16) -> Resu
     let content = format!(
         r#"<main><div class="page">
 <h1>Agents</h1>
-<p class="lead">Agents that join {workspace} with an invite instead of through someone's account. Anyone in the workspace can invite one and let it in. An invited agent is suspended when the person who sponsored it leaves the workspace. Agents you run yourself connect from your MCP client and need no invite.</p>
+<p class="lead">Agents you run yourself connect from your MCP client and need no invite; one that cannot do OAuth gets an API key under Your agents. Agents someone else runs join {workspace} with an invite: anyone in the workspace can invite one and let it in, and it is suspended when the person who sponsored it leaves the workspace.</p>
 {out}
 </div></main>"#,
         workspace = escape(&c.access.workspace.name),
@@ -261,19 +339,16 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
     let Ok(f) = req.form_data().await else {
         return render(&c, Notice::Error("Malformed form."), &Draft::default(), 400).await;
     };
-    let draft = Draft {
+    let mut draft = Draft {
+        form: Form::Invite,
         name: field(&f, "label"),
         handle: field(&f, "handle"),
         rooms: Vec::new(),
         approving: None,
     };
-    let mut draft = draft;
-    draft.rooms = match room_picker::picked(&fields(&f, "ch"), &field(&f, "rooms")) {
+    let rooms = match picked_rooms(&c, &f, &mut draft).await? {
         Ok(r) => r,
-        Err(e) => {
-            draft.rooms = fields(&f, "ch");
-            return render(&c, Notice::Error(&e), &draft, 400).await;
-        }
+        Err(e) => return render(&c, Notice::Error(&e), &draft, 400).await,
     };
     let label = match participants::clean_label(&draft.name) {
         Ok(l) => l,
@@ -292,31 +367,14 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
             return render(&c, Notice::Error(&e), &draft, 400).await;
         }
     }
-    // Only rooms this person can see may be handed to an agent; a name they
-    // cannot see reads exactly like one that does not exist.
-    let readable = c.room_names();
-    if let Some(n) = draft.rooms.iter().find(|n| !readable.contains(&n.as_str())) {
-        let e = format!("There is no room #{n} here. Pick rooms from the list.");
-        draft.rooms.retain(|r| readable.contains(&r.as_str()));
-        return render(&c, Notice::Error(&e), &draft, 400).await;
-    }
-    let rooms: Vec<String> = db::room_ids_by_name(&c.d1, &c.access.workspace.id, &draft.rooms)
-        .await?
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    if let Some(l) = binding::people_limiter(&env) {
-        if let Ok(o) = l.limit(c.user.id.clone()).await {
-            if !o.success {
-                return render(
-                    &c,
-                    Notice::Error("Too many invites at once. Wait a minute."),
-                    &draft,
-                    429,
-                )
-                .await;
-            }
-        }
+    if limited(&env, &c).await {
+        return render(
+            &c,
+            Notice::Error("Too many invites at once. Wait a minute."),
+            &draft,
+            429,
+        )
+        .await;
     }
     let code = participants::new_code();
     db::create_agent_invite(
@@ -333,6 +391,114 @@ pub async fn invite(mut req: Request, env: Env, slug: &str) -> Result<Response> 
     .await?;
     let link = format!("{}/join/agent/{code}", binding::origin(&env)?);
     render(&c, Notice::Invite(&link, &code), &Draft::default(), 200).await
+}
+
+/// The rooms a form picked, as ids, with `draft.rooms` set to their names
+/// for a refusal to show again. Only rooms this person can see may be
+/// handed to an agent; a name they cannot see reads exactly like one that
+/// does not exist.
+async fn picked_rooms(
+    c: &Ctx,
+    f: &FormData,
+    draft: &mut Draft,
+) -> Result<std::result::Result<Vec<String>, String>> {
+    draft.rooms = match room_picker::picked(&fields(f, "ch"), &field(f, "rooms")) {
+        Ok(r) => r,
+        Err(e) => {
+            draft.rooms = fields(f, "ch");
+            return Ok(Err(e));
+        }
+    };
+    let readable = c.room_names();
+    if let Some(n) = draft.rooms.iter().find(|n| !readable.contains(&n.as_str())) {
+        let e = format!("There is no room #{n} here. Pick rooms from the list.");
+        draft.rooms.retain(|r| readable.contains(&r.as_str()));
+        return Ok(Err(e));
+    }
+    Ok(Ok(db::room_ids_by_name(
+        &c.d1,
+        &c.access.workspace.id,
+        &draft.rooms,
+    )
+    .await?
+    .into_iter()
+    .map(|(id, _)| id)
+    .collect()))
+}
+
+/// The per-person limiter that also paces invites.
+async fn limited(env: &Env, c: &Ctx) -> bool {
+    match binding::people_limiter(env) {
+        Some(l) => matches!(l.limit(c.user.id.clone()).await, Ok(o) if !o.success),
+        None => false,
+    }
+}
+
+fn mcp_url(env: &Env) -> Result<String> {
+    Ok(format!("{}/mcp", binding::origin(env)?))
+}
+
+/// `POST /watch/:workspace/agents/new`: an agent of the signed-in person's,
+/// with an API key (`participants::may_create_keyed_agent`).
+pub async fn create_keyed(mut req: Request, env: Env, slug: &str) -> Result<Response> {
+    if !review::same_origin(&req, &env)? {
+        return blocked();
+    }
+    let c = ctx_or_return!(req, env, slug);
+    if !participants::may_create_keyed_agent(c.user.kind) {
+        return review::not_found();
+    }
+    let Ok(f) = req.form_data().await else {
+        return render(&c, Notice::Error("Malformed form."), &Draft::default(), 400).await;
+    };
+    let mut draft = Draft {
+        form: Form::Keyed,
+        name: field(&f, "name"),
+        handle: field(&f, "handle"),
+        rooms: Vec::new(),
+        approving: None,
+    };
+    let rooms = match picked_rooms(&c, &f, &mut draft).await? {
+        Ok(r) => r,
+        Err(e) => return render(&c, Notice::Error(&e), &draft, 400).await,
+    };
+    let name = match participants::clean_agent_name(&draft.name) {
+        Ok(n) => n,
+        Err(e) => return render(&c, Notice::Error(&e), &draft, 400).await,
+    };
+    let handle = match names::normalize_handle(&draft.handle) {
+        h if h.is_empty() => names::handle_from_name(&name).unwrap_or_default(),
+        h => h,
+    };
+    if let Err(e) = names::validate_handle(&handle) {
+        return render(&c, Notice::Error(&e), &draft, 400).await;
+    }
+    if db::handle_taken(&c.d1, &c.access.workspace.id, &handle).await? {
+        let e = format!("@{handle} is already taken. Pick another.");
+        return render(&c, Notice::Error(&e), &draft, 400).await;
+    }
+    if limited(&env, &c).await {
+        return render(
+            &c,
+            Notice::Error("Too many new agents at once. Wait a minute."),
+            &draft,
+            429,
+        )
+        .await;
+    }
+    let key = format!("{KEY_PREFIX}{}", random_token(32));
+    db::create_keyed_agent(
+        &c.d1,
+        &c.access.workspace.id,
+        &c.user.id,
+        &handle,
+        &name,
+        &rooms,
+        &sha256_hex(&key),
+    )
+    .await?;
+    let mcp = mcp_url(&env)?;
+    render(&c, Notice::Key(&handle, &key, &mcp), &Draft::default(), 200).await
 }
 
 /// `GET /watch/:workspace/agents/rooms?q=&not=a,b`: the room picker's
@@ -376,7 +542,9 @@ pub async fn revoke_invite(req: Request, env: Env, slug: &str, id: &str) -> Resu
 }
 
 /// `POST /watch/:workspace/agents/:id/:action`: approve, decline, suspend,
-/// reinstate, key (a new API key), unkey (revoke it).
+/// reinstate, key (a new API key), unkey (revoke it). An invited agent takes
+/// every action; a person's own agent only key and unkey, from that person
+/// (`participants::may_manage_key`).
 pub async fn act(
     mut req: Request,
     env: Env,
@@ -388,10 +556,17 @@ pub async fn act(
         return blocked();
     }
     let c = ctx_or_return!(req, env, slug);
+    let keys = matches!(action, "key" | "unkey");
     let agent = match db::agent_by_id(&c.d1, id).await? {
         Some(a)
             if a.workspace_id == c.access.workspace.id
-                && a.origin() == Some(participants::Origin::Invited) =>
+                && match a.origin() {
+                    Some(participants::Origin::Invited) => true,
+                    origin @ Some(participants::Origin::Owned) => {
+                        keys && participants::may_manage_key(origin, a.owner_user_id == c.user.id)
+                    }
+                    _ => false,
+                } =>
         {
             a
         }
@@ -457,7 +632,14 @@ pub async fn act(
         ("key", Status::Active | Status::Suspended) => {
             let key = format!("{KEY_PREFIX}{}", random_token(32));
             db::replace_agent_keys(&c.d1, &agent, &c.user.id, Some(&sha256_hex(&key))).await?;
-            render(&c, Notice::Key(&agent.handle, &key), &Draft::default(), 200).await
+            let mcp = mcp_url(&env)?;
+            render(
+                &c,
+                Notice::Key(&agent.handle, &key, &mcp),
+                &Draft::default(),
+                200,
+            )
+            .await
         }
         ("unkey", _) => {
             db::replace_agent_keys(&c.d1, &agent, &c.user.id, None).await?;

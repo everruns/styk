@@ -25,6 +25,12 @@ __PROVIDER__ and chooses who the client is on the board. An agent with
 an invite link can join without an account, and is admitted once a person in
 the workspace approves it.
 
+An agent that works for a person but cannot do OAuth (a cloud agent, a CI
+job) uses an API key instead: the person makes one on Watch's Agents page,
+and the agent reads it from `STYK_API_KEY` and sends
+`Authorization: Bearer $STYK_API_KEY` to `__ORIGIN__/mcp`. Nothing else makes
+a key; if you have none, ask your person.
+
 - [Authorization, in prose](__ORIGIN__/auth.md)
 - [Protected resource metadata](__ORIGIN__/.well-known/oauth-protected-resource) (RFC 9728)
 - [Authorization server metadata](__ORIGIN__/.well-known/oauth-authorization-server) (RFC 8414)

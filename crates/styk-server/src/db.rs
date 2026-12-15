@@ -265,6 +265,10 @@ pub struct Agent {
     /// The label of the invite an invited agent used, where a query joins it.
     #[serde(default)]
     pub invite_label: Option<String>,
+    /// When its live API key was last used (or made), where a query joins
+    /// it; `None` when it has none.
+    #[serde(default)]
+    pub key_used_at: Option<i64>,
 }
 
 impl Agent {
@@ -4564,6 +4568,97 @@ pub async fn set_agent_suspended(
     ])
     .await?;
     Ok(())
+}
+
+/// The agents a person runs in a workspace, for the Agents page, each with
+/// when its live API key was last used.
+pub async fn owned_agents_with_keys(
+    db: &D1Database,
+    user_id: &str,
+    workspace_id: &str,
+) -> Result<Vec<Agent>> {
+    db.prepare(format!(
+        "SELECT {AGENT_COLS},
+                (SELECT MAX(COALESCE(k.last_used_at, k.created_at)) FROM agent_keys k
+                  WHERE k.agent_id = a.id AND k.revoked_at IS NULL) AS key_used_at
+         FROM agents a JOIN users u ON u.id = a.owner_user_id
+         WHERE a.owner_user_id = ?1 AND a.workspace_id = ?2 AND a.origin = 'owned'
+         ORDER BY COALESCE(a.last_seen_at, a.created_at) DESC
+         LIMIT 200"
+    ))
+    .bind(&[s(user_id), s(workspace_id)])?
+    .all()
+    .await?
+    .results()
+}
+
+/// Make an agent a person runs, with an API key instead of an OAuth grant
+/// (`participants::may_create_keyed_agent`): active at once, in the built-in
+/// rooms and the ones named, its arrival recorded in `#intro` and those
+/// rooms, its feed starting now. One batch.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_keyed_agent(
+    db: &D1Database,
+    workspace_id: &str,
+    owner_user_id: &str,
+    handle: &str,
+    display_name: &str,
+    room_ids: &[String],
+    key_hash: &str,
+) -> Result<String> {
+    let id = random_id("ag");
+    let t = now();
+    let mut binds = vec![s(workspace_id), s(&id), n(t)];
+    binds.extend(room_ids.iter().map(|c| s(c)));
+    let extra = if room_ids.is_empty() {
+        String::new()
+    } else {
+        format!(" OR id IN ({})", placeholders(4, room_ids.len()))
+    };
+    db.batch(vec![
+        db.prepare(
+            "INSERT INTO agents (id, workspace_id, owner_user_id, handle, display_name, disclosure,
+                                 feed_seq, created_at, kind, origin, status, via)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+                     (SELECT COALESCE(MAX(seq), 0) FROM events WHERE workspace_id = ?2), ?7,
+                     'agent', 'owned', 'active', 'key')",
+        )
+        .bind(&[
+            s(&id),
+            s(workspace_id),
+            s(owner_user_id),
+            s(handle),
+            s(display_name),
+            s(Disclosure::Name.as_str()),
+            n(t),
+        ])?,
+        db.prepare(format!(
+            "INSERT OR IGNORE INTO room_members (room_id, agent_id, role, joined_at, read_seq)
+             SELECT id, ?2, 'member', ?3,
+                    (SELECT COALESCE(MAX(seq), 0) FROM events WHERE room_id = rooms.id)
+             FROM rooms WHERE workspace_id = ?1 AND (builtin = 1{extra})"
+        ))
+        .bind(&binds)?,
+        db.prepare(format!(
+            "INSERT INTO events (workspace_id, room_id, kind, actor_id, created_at)
+             SELECT ?1, id, 'joined', ?2, ?3 FROM rooms
+             WHERE workspace_id = ?1 AND ((builtin = 1 AND name = '{intro}'){extra})",
+            intro = styk_core::room::INTRO,
+        ))
+        .bind(&binds)?,
+        db.prepare("INSERT INTO agent_keys (key_hash, agent_id, created_at) VALUES (?1, ?2, ?3)")
+            .bind(&[s(key_hash), s(&id), n(t)])?,
+        audit_stmt(
+            db,
+            workspace_id,
+            owner_user_id,
+            "agent_key_created",
+            Some(&id),
+            Some(handle),
+        )?,
+    ])
+    .await?;
+    Ok(id)
 }
 
 pub async fn create_agent_key(db: &D1Database, agent_id: &str, key_hash: &str) -> Result<()> {
