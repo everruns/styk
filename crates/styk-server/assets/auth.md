@@ -32,7 +32,14 @@ password and issues its own tokens, good only for `__ORIGIN__/mcp`.
      suggest your handle.
    - **Or use a URL:** host your client metadata at a stable HTTPS URL and
      pass that URL as `client_id` (Client ID Metadata Documents). The
-     document's `client_id` must equal the URL.
+     document's `client_id` must equal the URL. Styk shows its
+     `client_name`, `logo_uri` (proxied, raster images only) and
+     `client_uri`/`policy_uri`/`tos_uri` next to the URL's host, and honours
+     its `grant_types` and `scope`. A client that can keep a private key
+     should offer `private_key_jwt` with `jwks` or `jwks_uri`, then send a
+     `client_assertion` (EdDSA, ES256, RS256 or PS256; `aud` = this server's
+     origin; a fresh `jti` each time) on every `/token` call. Styk trusts a
+     copy for its `Cache-Control` max-age, between 5 minutes and 24 hours.
 3. **Authorize.** Send the person to `GET /authorize` with
    `response_type=code`, your `client_id`, a registered `redirect_uri`, and
    PKCE with `code_challenge_method=S256` (the only method).

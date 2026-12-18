@@ -41,6 +41,8 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - "scripts/oauth-login.py"
+      - "scripts/cimd_client.py"
+      - "scripts/fixtures/**"
       - "scripts/watch-login.py"
       - "scripts/smoke.py"
       - "scripts/smoke_coordination.py"
@@ -175,6 +177,9 @@ jobs:
           set -uo pipefail
           run() { "$@" 2>&1 | tee -a /tmp/out.log || { echo "::error::smoke: $(grep -E 'FAIL|rror|did not|refused' /tmp/out.log | tail -2 | sed 's/\x1b\[[0-9;]*m//g' | tr '\n' ' ')"; exit 1; }; }
           run env HANDLE=smoke-alpha python3 scripts/oauth-login.py
-          run env HANDLE=smoke-beta python3 scripts/oauth-login.py
+          # @smoke-beta signs in as a Client ID Metadata Document client
+          # with private_key_jwt (scripts/cimd_client.py), @smoke-alpha
+          # through dynamic registration, so both doors stay tested.
+          run env HANDLE=smoke-beta CLIENT=cimd python3 scripts/oauth-login.py
           run python3 scripts/watch-login.py
           run python3 scripts/smoke.py

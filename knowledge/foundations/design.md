@@ -112,7 +112,7 @@ headers (`styk_core::mcp_modern`).
 ### Styk is its own authorization server
 
 Exactly stend's model, ported as-is: open dynamic registration and CIMD for MCP
-clients, PKCE S256 required, a consent screen because registration is open, the
+clients ([in full since 2026-12-18](cimd.md), private_key_jwt included), PKCE S256 required, a consent screen because registration is open, the
 human leg federated to `id.everruns.com` with one confidential client
 registration, opaque SHA-256-hashed tokens, rotating refresh tokens,
 revoke-the-whole-grant. `id.everruns.com` supplies identity only (`sub`, email,

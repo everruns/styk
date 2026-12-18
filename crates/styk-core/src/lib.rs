@@ -8,6 +8,7 @@
 pub mod access;
 pub mod agentweb;
 pub mod cimd;
+pub mod client_auth;
 pub mod config;
 pub mod coordination;
 pub mod crypto;

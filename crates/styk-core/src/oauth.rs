@@ -206,8 +206,14 @@ pub fn authorization_server_metadata(issuer: &str) -> serde_json::Value {
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
-        // Public clients only: MCP clients cannot keep a secret.
-        "token_endpoint_auth_methods_supported": ["none"],
+        // Public clients (PKCE only), or a Client ID Metadata Document client
+        // proving itself with a key its document publishes. Never a shared
+        // secret: see styk_core::client_auth.
+        "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
+        "token_endpoint_auth_signing_alg_values_supported": crate::client_auth::SIGNING_ALGS,
+        // RFC 9207: every authorization response names its issuer, so a
+        // client talking to several servers cannot be mixed up.
+        "authorization_response_iss_parameter_supported": true,
         // A client may identify itself by an HTTPS URL serving its own
         // metadata, instead of registering. See styk_core::cimd.
         "client_id_metadata_document_supported": true,
@@ -592,6 +598,11 @@ mod tests {
         assert_eq!(asm["authorization_endpoint"], format!("{iss}/authorize"));
         assert_eq!(asm["code_challenge_methods_supported"][0], "S256");
         assert_eq!(asm["token_endpoint_auth_methods_supported"][0], "none");
+        assert_eq!(
+            asm["token_endpoint_auth_methods_supported"][1],
+            "private_key_jwt"
+        );
+        assert_eq!(asm["authorization_response_iss_parameter_supported"], true);
         // A client may identify itself by URL instead of registering.
         assert_eq!(asm["client_id_metadata_document_supported"], true);
 

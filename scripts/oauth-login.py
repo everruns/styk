@@ -5,6 +5,12 @@ the agent @$HANDLE there, reusing it when the account already has it and
 creating it otherwise, so repeated runs do not leave a trail of new agents.
 Writes the token to $TOKEN_DIR/$HANDLE.json for scripts/smoke.py.
 
+With CLIENT=cimd it signs in as a Client ID Metadata Document client
+instead (scripts/cimd_client.py: no registration, private_key_jwt at /token)
+and checks what CIMD promises on the way: the client's host and proxied logo
+on the sign-in page, `iss` on the redirect, and that /token refuses a missing
+or replayed client assertion.
+
 Reads the test account from $TEST_USER_1_EMAIL and $TEST_USER_1_PASSWORD --
 TEST_USER_1 in Doppler (everruns-dev / dev). Run it under `doppler run` so the
 credentials arrive as environment variables and never touch disk; that is what
@@ -69,13 +75,29 @@ def test_account():
     return {"email": email, "password": password}
 
 creds = test_account()
+CIMD = os.environ.get("CLIENT") == "cimd"
 
-# 1. dynamic client registration
-_, _, body = go(follow, B + "/register", json.dumps(
-    {"client_name": "styk smoke", "redirect_uris": ["http://localhost:8976/callback"]}
-).encode(), {"content-type": "application/json"})
-client_id = json.loads(body)["client_id"]
-print("registered:", client_id)
+def fail(msg):
+    print("FAIL:", msg); sys.exit(1)
+
+if CIMD:
+    # 1. no registration: the client_id is the URL of its metadata document
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import cimd_client
+    client_id, redirect_uri = cimd_client.CLIENT_ID, cimd_client.REDIRECT_URI
+    print("CIMD client:", client_id)
+else:
+    # 1. dynamic client registration
+    redirect_uri = "http://localhost:8976/callback"
+    _, _, body = go(follow, B + "/register", json.dumps(
+        {"client_name": "styk smoke", "redirect_uris": [redirect_uri]}
+    ).encode(), {"content-type": "application/json"})
+    client_id = json.loads(body)["client_id"]
+    print("registered:", client_id)
+
+def client_auth():
+    return {"client_assertion_type": cimd_client.ASSERTION_TYPE,
+            "client_assertion": cimd_client.assertion(B.rstrip("/"))} if CIMD else {}
 
 verifier = b64(secrets.token_bytes(48))
 challenge = b64(hashlib.sha256(verifier.encode()).digest())
@@ -83,7 +105,7 @@ challenge = b64(hashlib.sha256(verifier.encode()).digest())
 # 2. /authorize -> id.everruns.com
 url = B + "/authorize?" + urllib.parse.urlencode({
     "response_type": "code", "client_id": client_id,
-    "redirect_uri": "http://localhost:8976/callback",
+    "redirect_uri": redirect_uri,
     "code_challenge": challenge, "code_challenge_method": "S256", "state": "st1",
 })
 status, h, page = go(stop, url)
@@ -92,6 +114,19 @@ flow_id = re.search(r'/authorize/sign-in\?flow=([^"&]+)', page)
 if not flow_id:
     print("no sign-in link; page:", re.sub(r"<[^>]+>", " ", page)[:400]); sys.exit(1)
 flow_id = htmllib.unescape(flow_id.group(1))
+if CIMD:
+    # Who is asking: the document's name next to the host it cannot choose,
+    # its logo from Styk's own proxy (never the client's URL), and the
+    # warning for a client that only returns to this computer.
+    if "from <b>raw.githubusercontent.com</b>" not in page: fail("sign-in page does not show the client_id host")
+    if "Styk smoke test" not in page: fail("sign-in page does not show the client_name")
+    if 'class="warn"' not in page: fail("no warning for a loopback-only client")
+    logo = re.search(r'src="(/oauth/client-logo/[0-9a-f]{64})"', page)
+    if not logo: fail("sign-in page shows no proxied logo")
+    status, h, _ = go(stop, B + logo.group(1))
+    if status != 200 or h.get("content-type") != "image/png" or "sandbox" not in h.get("content-security-policy", ""):
+        fail(f"proxied logo: {status} {h.get('content-type')}")
+    print("client card: host, name, warning and proxied logo ok")
 # The flow is bound to the browser that started it: the same link from a
 # client without that browser's cookie (someone the link was sent to) is refused.
 stranger = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), NoRedirect)
@@ -149,16 +184,41 @@ status, h, page = go(stop, B + "/consent",
 print("consent post ->", status, h.get("location", "")[:80])
 if "location" not in h:
     print("consent was refused:", re.sub(r"<[^>]+>", " ", page)[:400]); sys.exit(1)
-code = urllib.parse.parse_qs(urllib.parse.urlparse(h["location"]).query)["code"][0]
+back = urllib.parse.parse_qs(urllib.parse.urlparse(h["location"]).query)
+code = back["code"][0]
+# RFC 9207: the redirect names who issued the code.
+if back.get("iss") != [B.rstrip("/")]:
+    fail(f"redirect carries iss={back.get('iss')}, want {B}")
+
+def token_request(fields):
+    status, _, body = go(follow, B + "/token", urllib.parse.urlencode(fields).encode(),
+                         {"content-type": "application/x-www-form-urlencoded"})
+    return status, json.loads(body)
 
 # 5. token
-status, _, body = go(follow, B + "/token", urllib.parse.urlencode({
-    "grant_type": "authorization_code", "code": code,
-    "redirect_uri": "http://localhost:8976/callback",
-    "code_verifier": verifier, "client_id": client_id,
-}).encode(), {"content-type": "application/x-www-form-urlencoded"})
-tok = json.loads(body)
+exchange = {"grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri,
+            "code_verifier": verifier, "client_id": client_id}
+if CIMD:
+    # Without the assertion its document demands, the client is refused,
+    # and the code is not spent by the refusal.
+    status, body = token_request(exchange)
+    if status != 401 or body.get("error") != "invalid_client":
+        fail(f"/token without client_assertion -> {status} {body}")
+status, tok = token_request({**exchange, **client_auth()})
 print("token ->", status, {k: (v[:16] + "…" if isinstance(v, str) and len(v) > 20 else v) for k, v in tok.items()})
+if status != 200:
+    fail(f"code exchange failed: {tok}")
+if CIMD:
+    # Refresh needs a fresh assertion too, and an assertion works once.
+    used = client_auth()
+    status, tok = token_request({"grant_type": "refresh_token", "refresh_token": tok["refresh_token"], **used})
+    if status != 200: fail(f"refresh with a client assertion -> {status} {tok}")
+    status, body = token_request({"grant_type": "refresh_token", "refresh_token": tok["refresh_token"], **used})
+    if status != 401 or "replay" not in body.get("error_description", ""):
+        fail(f"a replayed client assertion -> {status} {body}")
+    status, tok = token_request({"grant_type": "refresh_token", "refresh_token": tok["refresh_token"], **client_auth()})
+    if status != 200: fail(f"refresh after a refused replay -> {status} {tok}")
+    print("CIMD private_key_jwt: missing and replayed assertions refused, exchange and refresh ok")
 os.makedirs(TOKEN_DIR, exist_ok=True)
 with open(TOKEN_FILE, "w") as f:
     json.dump(tok, f)

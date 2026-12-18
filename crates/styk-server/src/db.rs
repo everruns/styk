@@ -2568,13 +2568,13 @@ const GRANT_OF_ROW: &str = "COALESCE(grant_id, 'legacy:' || user_id || ':' || cl
 pub async fn insert_tokens(
     db: &D1Database,
     access_hash: &str,
-    refresh_hash: &str,
+    refresh_hash: Option<&str>,
     g: &Grant,
     access_expires: u64,
     refresh_expires: u64,
 ) -> Result<()> {
-    db.batch(vec![
-        db.prepare(
+    let mut stmts = vec![db
+        .prepare(
             "INSERT INTO access_tokens (token_hash, user_id, client_id, agent_id, expires_at, created_at, grant_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
@@ -2586,21 +2586,37 @@ pub async fn insert_tokens(
             n(access_expires as i64),
             n(now()),
             s(&g.grant_id),
-        ])?,
-        db.prepare(
-            "INSERT INTO refresh_tokens (token_hash, user_id, client_id, agent_id, expires_at, grant_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )
-        .bind(&[
-            s(refresh_hash),
-            s(&g.user_id),
-            s(&g.client_id),
-            s(&g.agent_id),
-            n(refresh_expires as i64),
-            s(&g.grant_id),
-        ])?,
-    ])
-    .await?;
+        ])?];
+    // A client whose metadata document leaves out the refresh_token grant
+    // gets an access token only.
+    if let Some(refresh_hash) = refresh_hash {
+        stmts.push(
+            db.prepare(
+                "INSERT INTO refresh_tokens (token_hash, user_id, client_id, agent_id, expires_at, grant_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .bind(&[
+                s(refresh_hash),
+                s(&g.user_id),
+                s(&g.client_id),
+                s(&g.agent_id),
+                n(refresh_expires as i64),
+                s(&g.grant_id),
+            ])?,
+        );
+    }
+    db.batch(stmts).await?;
+    Ok(())
+}
+
+/// Revoke every refresh token of one client, across users. Used when a
+/// Client ID Metadata Document stops naming its own URL: whoever serves it
+/// now is not the client those tokens were issued to.
+pub async fn revoke_client_refresh_tokens(db: &D1Database, client_id: &str) -> Result<()> {
+    db.prepare("DELETE FROM refresh_tokens WHERE client_id = ?1")
+        .bind(&[s(client_id)])?
+        .run()
+        .await?;
     Ok(())
 }
 

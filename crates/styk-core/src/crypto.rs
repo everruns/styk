@@ -23,6 +23,10 @@ pub fn sha256_hex(input: &str) -> String {
     hex(&Sha256::digest(input.as_bytes()))
 }
 
+pub fn sha256_hex_bytes(input: &[u8]) -> String {
+    hex(&Sha256::digest(input))
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

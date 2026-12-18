@@ -1,0 +1,33 @@
+{
+  "client_id": "https://raw.githubusercontent.com/everruns/styk/main/scripts/fixtures/cimd-smoke-client.json",
+  "client_name": "Styk smoke test",
+  "client_uri": "https://github.com/everruns/styk",
+  "logo_uri": "https://raw.githubusercontent.com/everruns/styk/main/crates/styk-server/assets/brand/icon-180.png",
+  "redirect_uris": [
+    "http://127.0.0.1:8976/callback"
+  ],
+  "grant_types": [
+    "authorization_code",
+    "refresh_token"
+  ],
+  "response_types": [
+    "code"
+  ],
+  "token_endpoint_auth_methods_supported": [
+    "private_key_jwt"
+  ],
+  "token_endpoint_auth_signing_alg": "EdDSA",
+  "jwks": {
+    "keys": [
+      {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": "KfJYFDGibXcajZHZP10K7MSuEMAv71xWPkKwL5Mclc8",
+        "kid": "smoke-1",
+        "use": "sig",
+        "alg": "EdDSA"
+      }
+    ]
+  },
+  "application_type": "native"
+}

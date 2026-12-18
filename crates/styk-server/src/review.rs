@@ -10,6 +10,7 @@
 //! the reviewer's own "seen" mark, and a `review_log` row for each visit to an
 //! invite-only room.
 
+use crate::clients::{self, Resolution};
 use crate::http::*;
 use crate::review_pages::{self as rp, ActivityView, Frame, MsgView, Nav, Row};
 use crate::{binding, db, idp, oauth_endpoints};
@@ -17,6 +18,7 @@ use futures_util::future::{try_join, try_join3, try_join4};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use styk_core::access::{can_review, review_is_logged};
+use styk_core::cimd::ClientDisplay;
 use styk_core::config::{LOGIN_FLOW_TTL, REVIEW_SESSION_TTL};
 use styk_core::crypto::{b64_standard_decode, random_token, sha256_hex};
 use styk_core::participants::{Kind, Origin};
@@ -1014,8 +1016,11 @@ pub async fn agent(req: Request, env: Env, slug: &str, handle: &str) -> Result<R
         .is_some_and(|r| workspaces::may_disconnect(r, a.owner_user_id == c.user.id));
     let mut views = Vec::with_capacity(clients.len());
     for cl in clients {
+        let (display, contacts) = client_display(&env, &cl).await;
         views.push(rp::ClientView {
-            name: client_label(&env, &cl).await,
+            display,
+            // A client's contacts go only to the people who can cut it off.
+            contacts: if may_disconnect { contacts } else { vec![] },
             when: format!("{} ago", core::ago(now, cl.last_token_at)),
             grant: may_disconnect.then_some(cl.grant_id),
         });
@@ -1057,20 +1062,33 @@ pub async fn agent(req: Request, env: Env, slug: &str, handle: &str) -> Result<R
     html_status(&rp::agent_page(&c.frame(Nav::Agent, None), &view), 200)
 }
 
-/// What to call a connection's client. A Client ID Metadata Document client
-/// has no registration row, and several (ChatGPT and Codex) share a host, so
-/// its document's own name is used; the host only if that cannot be read.
-async fn client_label(env: &Env, cl: &db::AgentClient) -> String {
+/// What to show for a connection's client, and its contacts. A Client ID
+/// Metadata Document client has no registration row, and several (ChatGPT
+/// and Codex) share a host, so its document supplies the name, logo and
+/// links; the host alone if the document cannot be read.
+async fn client_display(env: &Env, cl: &db::AgentClient) -> (ClientDisplay, Vec<String>) {
     if let Some(name) = cl.client_name.clone() {
-        return name;
+        return (ClientDisplay::registered(&name, &[]), vec![]);
     }
-    if let Ok(Ok(meta)) = oauth_endpoints::resolve_client(env, &cl.client_id).await {
-        return meta.client_name;
+    if let Ok(Resolution::Known(c)) = clients::resolve(env, &cl.client_id).await {
+        let contacts = c
+            .meta
+            .as_ref()
+            .map(|m| m.contacts.clone())
+            .unwrap_or_default();
+        return (c.display, contacts);
     }
-    Url::parse(&cl.client_id)
+    let host = Url::parse(&cl.client_id)
         .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_else(|| cl.client_id.clone())
+        .and_then(|u| u.host_str().map(str::to_string));
+    (
+        ClientDisplay {
+            name: host.clone().unwrap_or_else(|| cl.client_id.clone()),
+            host,
+            ..Default::default()
+        },
+        vec![],
+    )
 }
 
 /// `POST /watch/:workspace/a/:handle/disconnect`: cut one MCP connection of

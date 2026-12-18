@@ -269,6 +269,10 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         .post_async("/agents/enroll", |req, ctx| async move {
             agent_join::enroll(req, ctx.env).await
         })
+        .get_async("/oauth/client-logo/:id", |_req, ctx| async move {
+            let id = ctx.param("id").cloned().unwrap_or_default();
+            crate::clients::logo(ctx.env, &id).await
+        })
         .get_async("/oauth/callback", |req, ctx| async move {
             oauth_endpoints::idp_callback(req, ctx.env).await
         })

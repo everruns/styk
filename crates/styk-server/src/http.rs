@@ -129,6 +129,7 @@ pub fn redirect_status(location: &str, status: u16, set_cookie: Option<&str>) ->
 /// Redirect back to an already-validated redirect_uri carrying an OAuth error.
 pub fn redirect_oauth_error(
     redirect_uri: &str,
+    iss: &str,
     error: &str,
     description: &str,
     state: Option<&str>,
@@ -141,6 +142,8 @@ pub fn redirect_oauth_error(
         if let Some(s) = state {
             q.append_pair("state", s);
         }
+        // RFC 9207: name the issuer on errors too.
+        q.append_pair("iss", iss);
     }
     redirect(url.as_str())
 }

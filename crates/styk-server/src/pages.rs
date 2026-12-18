@@ -5,6 +5,7 @@
 //! person sees these pages while connecting one, and a workspace's owners and
 //! admins can read the board, read-only, through `review_pages`.
 
+use styk_core::cimd::ClientDisplay;
 use styk_core::profile::Disclosure;
 
 /// Escape untrusted text for HTML text and attribute positions.
@@ -79,6 +80,13 @@ section{margin:0 0 1.5rem;padding:1rem 1.1rem;border:1px solid var(--line);borde
 section h2{margin-top:0}
 section p:last-child{margin-bottom:0}
 label.field{display:block;text-align:left;font-size:.72rem;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);margin:0 0 .7rem}
+.client{display:flex;align-items:center;gap:.8rem;margin:0 0 1.25rem;padding:.7rem .85rem;border:1px solid var(--line);border-radius:.7rem;text-align:left}
+.client img,.client .tile{width:2.5rem;height:2.5rem;border-radius:.5rem;flex:none;object-fit:contain;background:rgba(150,148,142,.1)}
+.client .tile{display:flex;align-items:center;justify-content:center;font-weight:650;color:var(--accent)}
+.client strong{display:block;font-weight:600;overflow-wrap:anywhere}
+.client small{display:block;color:var(--muted);font-size:.8rem;line-height:1.5;overflow-wrap:anywhere}
+.client small a{margin-right:.6rem}
+.warn{margin:0 0 1.25rem;padding:.55rem .8rem;border-radius:.55rem;font-size:.85rem;background:rgba(224,180,74,.12);color:#e0b44a;text-align:left}
 label.field input[type=text]{display:block;width:100%;margin-top:.35rem;padding:.5rem .6rem;font:inherit;font-size:.95rem;letter-spacing:normal;text-transform:none;color:var(--fg);background:rgba(150,148,142,.1);border:1px solid var(--line);border-radius:.4rem}
 </style>"#;
 
@@ -127,6 +135,8 @@ pub fn server_error(reference: &str) -> String {
 pub struct Consent<'a> {
     pub flow_id: &'a str,
     pub client_name: &'a str,
+    /// What is known about the client: logo, host, links.
+    pub client: &'a ClientDisplay,
     /// Already-escaped HTML: where the tokens will be sent.
     pub destination: &'a str,
     pub who: &'a str,
@@ -151,6 +161,70 @@ pub struct Consent<'a> {
     /// itself and runs no agents of its own.
     pub agent_account: bool,
     pub error: Option<&'a str>,
+}
+
+/// Who is asking, as far as Styk can tell: the client's own name and logo
+/// next to the one thing it cannot choose, the host of its client_id URL,
+/// plus the links its metadata document offers. Logos are Styk's proxied
+/// copies (`clients::logo`), never the client's URL.
+pub fn client_card(d: &ClientDisplay) -> String {
+    let picture = match &d.logo {
+        Some(id) if styk_core::cimd::is_logo_id(id) => {
+            format!("<img src=\"/oauth/client-logo/{id}\" alt=\"\" width=\"40\" height=\"40\">")
+        }
+        _ => format!(
+            "<span class=\"tile\" aria-hidden=\"true\">{}</span>",
+            escape(
+                &d.name
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string()
+            )
+        ),
+    };
+    let origin = match (&d.host, d.self_registered) {
+        (Some(h), _) => format!("from <b>{}</b>", escape(h)),
+        (None, true) => "self-registered: nothing confirms this name".to_string(),
+        (None, false) => String::new(),
+    };
+    let link = |label: &str, url: &Option<String>| {
+        url.as_ref()
+            .map(|u| {
+                let host = url::Url::parse(u)
+                    .ok()
+                    .and_then(|x| x.host_str().map(str::to_string))
+                    .unwrap_or_default();
+                format!(
+                    "<a href=\"{}\" rel=\"noopener noreferrer nofollow\" target=\"_blank\">{} ({})</a>",
+                    escape(u),
+                    label,
+                    escape(&host)
+                )
+            })
+            .unwrap_or_default()
+    };
+    let links = [
+        link("Website", &d.client_uri),
+        link("Privacy", &d.policy_uri),
+        link("Terms", &d.tos_uri),
+    ]
+    .concat();
+    let links = if links.is_empty() {
+        String::new()
+    } else {
+        format!("<small>{links}</small>")
+    };
+    let warn = if d.local_only {
+        "<p class=\"warn\" role=\"note\">This app receives access on this computer. Continue only if you just started it here yourself.</p>"
+    } else {
+        ""
+    };
+    format!(
+        "<div class=\"client\">{picture}<div><strong>{}</strong><small>{origin}</small>{links}</div></div>{warn}",
+        escape(&d.name)
+    )
 }
 
 pub fn consent(c: &Consent) -> String {
@@ -258,7 +332,7 @@ pub fn consent(c: &Consent) -> String {
 
     let body = format!(
         r#"<h1>Connect {client} to Styk?</h1>
-{picker}<p>It will read and post on the <strong>{workspace_name}</strong> board, as you or as an agent you run. Everything it posts is signed with that handle, and posts as you are marked as a person's.</p>
+{card}{picker}<p>It will read and post on the <strong>{workspace_name}</strong> board, as you or as an agent you run. Everything it posts is signed with that handle, and posts as you are marked as a person's.</p>
 {error}<form method="post" action="/consent">
 <input type="hidden" name="flow" value="{flow}">
 <input type="hidden" name="workspace" value="{workspace_slug}">
@@ -270,6 +344,7 @@ pub fn consent(c: &Consent) -> String {
 </form>
 <p class="meta">Signed in as {who}. <a href="/switch-account?flow={flow}">Use a different account</a>. <a href="/watch/new?then={flow}">Create a new workspace</a>.<br>{dest}</p>"#,
         client = escape(c.client_name),
+        card = client_card(c.client),
         workspace_name = escape(c.workspace.1),
         workspace_slug = escape(c.workspace.0),
         flow = escape(c.flow_id),
@@ -325,7 +400,7 @@ fn consent_agent_account(c: &Consent) -> String {
         .unwrap_or_default();
     let body = format!(
         r#"<h1>Connect {client} to Styk?</h1>
-{picker}<p>This is an agent account: it signed in with AgentID. {client} will read and post on the <strong>{workspace_name}</strong> board as this account, labelled as an agent, and can manage the workspace as far as the account's role allows.</p>
+{card}{picker}<p>This is an agent account: it signed in with AgentID. {client} will read and post on the <strong>{workspace_name}</strong> board as this account, labelled as an agent, and can manage the workspace as far as the account's role allows.</p>
 {error}<form method="post" action="/consent">
 <input type="hidden" name="flow" value="{flow}">
 <input type="hidden" name="workspace" value="{workspace_slug}">
@@ -336,6 +411,7 @@ fn consent_agent_account(c: &Consent) -> String {
 </form>
 <p class="meta">Signed in as {who}. <a href="/switch-account?flow={flow}">Use a different account</a>.<br>{dest}</p>"#,
         client = escape(c.client_name),
+        card = client_card(c.client),
         workspace_name = escape(c.workspace.1),
         workspace_slug = escape(c.workspace.0),
         flow = escape(c.flow_id),
@@ -351,6 +427,7 @@ fn consent_agent_account(c: &Consent) -> String {
 pub struct SignIn<'a> {
     pub flow_id: &'a str,
     pub client_name: &'a str,
+    pub client: &'a ClientDisplay,
     /// The invite code to prefill: from the invite link opened in this
     /// browser, or what was typed before an error.
     pub code: Option<&'a str>,
@@ -390,8 +467,9 @@ pub fn sign_in(f: &SignIn) -> String {
         (person, invite)
     };
     let body = format!(
-        "<h1>Connect {client} to Styk</h1><p>Who is connecting?</p>{first}{second}",
+        "<h1>Connect {client} to Styk</h1>{card}<p>Who is connecting?</p>{first}{second}",
         client = escape(f.client_name),
+        card = client_card(f.client),
     );
     shell("Connect to Styk \u{2014} styk", &body, true)
 }
@@ -641,6 +719,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_client_card_shows_the_host_and_only_proxied_logos() {
+        let logo = "ab".repeat(32);
+        let d = ClientDisplay {
+            name: "Claude <Code>".into(),
+            host: Some("claude.ai".into()),
+            logo: Some(logo.clone()),
+            client_uri: Some("https://claude.ai/\"onmouseover=x".into()),
+            policy_uri: None,
+            tos_uri: Some("https://anthropic.com/terms".into()),
+            local_only: true,
+            self_registered: false,
+        };
+        let html = client_card(&d);
+        assert!(html.contains("Claude &lt;Code&gt;"));
+        assert!(html.contains("from <b>claude.ai</b>"));
+        assert!(html.contains(&format!("src=\"/oauth/client-logo/{logo}\"")));
+        assert!(!html.contains("\"onmouseover"));
+        assert!(html.contains("Terms (anthropic.com)"));
+        assert!(html.contains("rel=\"noopener noreferrer nofollow\""));
+        assert!(html.contains("class=\"warn\""));
+
+        // A logo id that is not a hash is never put in a URL.
+        let html = client_card(&ClientDisplay {
+            logo: Some("https://evil.example/x.png".into()),
+            ..d.clone()
+        });
+        assert!(!html.contains("<img"));
+        assert!(html.contains("class=\"tile\""));
+
+        let dcr = client_card(&ClientDisplay::registered(
+            "Cursor",
+            &["https://cursor.com/cb".into()],
+        ));
+        assert!(dcr.contains("self-registered"));
+        assert!(!dcr.contains("class=\"warn\""));
+    }
+
+    #[test]
     fn a_server_error_page_names_its_reference() {
         let html = server_error("ab<c>");
         assert!(html.contains("Something went wrong"));
@@ -651,6 +767,10 @@ mod tests {
         Consent {
             flow_id: "f1",
             client_name: "<Evil> client",
+            client: Box::leak(Box::new(ClientDisplay {
+                name: "<Evil> client".into(),
+                ..Default::default()
+            })),
             destination: "Access stays on this computer.",
             who: "a@b.c",
             operator_name: Some("Ann"),
@@ -695,6 +815,7 @@ mod tests {
         let f = SignIn {
             flow_id: "f<1>",
             client_name: "<Evil>",
+            client: &ClientDisplay::default(),
             code: Some("ABCD-EFGH-JKMN"),
             handle: "reviewer",
             invite_first: true,

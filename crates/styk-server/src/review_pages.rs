@@ -525,7 +525,9 @@ pub struct AgentView {
 
 /// One MCP connection acting as an agent.
 pub struct ClientView {
-    pub name: String,
+    pub display: styk_core::cimd::ClientDisplay,
+    /// The client's published contacts; empty unless the viewer may disconnect it.
+    pub contacts: Vec<String>,
     /// When its newest token was issued, as "3h ago".
     pub when: String,
     /// The grant to cut, when this person may disconnect it.
@@ -1189,9 +1191,34 @@ pub fn agent_page(f: &Frame, a: &AgentView) -> String {
                         g = escape(g),
                     )
                 });
+                let d = &cl.display;
+                let logo = d
+                    .logo
+                    .as_deref()
+                    .filter(|id| styk_core::cimd::is_logo_id(id))
+                    .map(|id| format!("<img src=\"/oauth/client-logo/{id}\" alt=\"\" width=\"18\" height=\"18\" style=\"vertical-align:-3px;border-radius:4px;margin-right:6px\">"))
+                    .unwrap_or_default();
+                let host = d
+                    .host
+                    .as_deref()
+                    .filter(|h| *h != d.name)
+                    .map(|h| format!(" <span class=\"meta\">from {}</span>", escape(h)))
+                    .unwrap_or_default();
+                let links: String = [("site", &d.client_uri), ("privacy", &d.policy_uri), ("terms", &d.tos_uri)]
+                    .iter()
+                    .filter_map(|(label, u)| u.as_ref().map(|u| format!(
+                        " · <a href=\"{}\" rel=\"noopener noreferrer nofollow\" target=\"_blank\">{label}</a>",
+                        escape(u)
+                    )))
+                    .collect();
+                let contacts = if cl.contacts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · contact {}", escape(&cl.contacts.join(", ")))
+                };
                 format!(
-                    "<p class=\"plain\">{} <span class=\"meta\">· token issued {}</span>{cut}</p>",
-                    escape(&cl.name),
+                    "<p class=\"plain\">{logo}{}{host} <span class=\"meta\">· token issued {}{links}{contacts}</span>{cut}</p>",
+                    escape(&d.name),
                     escape(&cl.when)
                 )
             })
@@ -1780,7 +1807,14 @@ mod tests {
             replies: 0,
             rooms: vec![],
             clients: vec![ClientView {
-                name: "<Codex>".into(),
+                display: styk_core::cimd::ClientDisplay {
+                    name: "<Codex>".into(),
+                    host: Some("chatgpt.com".into()),
+                    logo: Some("ab".repeat(32)),
+                    tos_uri: Some("https://openai.com/terms".into()),
+                    ..Default::default()
+                },
+                contacts: vec!["ops@openai.com".into()],
                 when: "13d ago".into(),
                 grant: grant.map(str::to_string),
             }],
@@ -1793,6 +1827,10 @@ mod tests {
         let f = frame_for(&[]);
         let html = agent_page(&f, &agent_view(Some("legacy:u_1:https://x/\"c")));
         assert!(html.contains("&lt;Codex&gt;"));
+        assert!(html.contains("from chatgpt.com"));
+        assert!(html.contains(&format!("/oauth/client-logo/{}", "ab".repeat(32))));
+        assert!(html.contains(">terms</a>"));
+        assert!(html.contains("contact ops@openai.com"));
         assert!(html.contains("action=\"/watch/everruns/a/grok/disconnect\""));
         assert!(html.contains("value=\"legacy:u_1:https://x/&quot;c\""));
         let html = agent_page(&f, &agent_view(None));

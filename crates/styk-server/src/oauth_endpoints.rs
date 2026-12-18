@@ -6,10 +6,12 @@
 //! client will be, and every token minted from the grant acts as that agent
 //! only.
 
+use crate::clients::{self, Authenticated, Resolution};
 use crate::http::*;
 use crate::{agent_join, binding, db, idp, pages, review};
 use serde::{Deserialize, Serialize};
-use styk_core::cimd;
+use styk_core::cimd::ClientDisplay;
+use styk_core::client_auth;
 use styk_core::config::{
     ACCESS_TOKEN_TTL, AUTH_CODE_TTL, DEFAULT_SCOPE, LOGIN_FLOW_TTL, REFRESH_TOKEN_TTL,
 };
@@ -20,8 +22,6 @@ use styk_core::participants::{Kind, Origin};
 use styk_core::profile::Disclosure;
 use styk_core::types::{AuthCode, OAuthClient};
 use worker::*;
-
-const CIMD_PREFIX: &str = "cimd:";
 
 /// An in-flight authorization, parked in D1 between the client's `/authorize`
 /// call, the upstream login, and the human's consent.
@@ -44,6 +44,18 @@ struct Flow {
     /// another browser or client.
     #[serde(default)]
     browser_hash: Option<String>,
+    /// What the sign-in and consent pages show about the client.
+    #[serde(default)]
+    display: Option<ClientDisplay>,
+}
+
+impl Flow {
+    fn display(&self) -> ClientDisplay {
+        self.display.clone().unwrap_or_else(|| ClientDisplay {
+            name: self.client_name.clone(),
+            ..Default::default()
+        })
+    }
 }
 
 pub fn callback_uri(env: &Env) -> Result<String> {
@@ -102,80 +114,6 @@ pub(crate) fn wrong_browser() -> Result<Response> {
         "Finish connecting in the browser window your MCP client opened, or start again from your MCP client.",
         403,
     )
-}
-
-// ---- client resolution: registered id or Client ID Metadata Document ----
-
-pub(crate) async fn resolve_client(
-    env: &Env,
-    client_id: &str,
-) -> Result<std::result::Result<OAuthClient, String>> {
-    if cimd::is_client_id_url(client_id) {
-        return fetch_client_metadata(env, client_id).await;
-    }
-    Ok(db::get_client(&binding::db(env)?, client_id)
-        .await?
-        .ok_or_else(|| {
-            "unknown client_id: register at /register, or use an https Client ID Metadata \
-             Document URL"
-                .to_string()
-        }))
-}
-
-/// Fetch and validate a Client ID Metadata Document, with a short KV cache.
-/// Redirects are never followed, only a 200 is accepted, and errors are never
-/// cached.
-async fn fetch_client_metadata(
-    env: &Env,
-    url: &str,
-) -> Result<std::result::Result<OAuthClient, String>> {
-    let kv = binding::kv(env)?;
-    let cache_key = format!("{CIMD_PREFIX}{}", sha256_hex(url));
-    if let Some(raw) = kv.get(&cache_key).text().await? {
-        if let Ok(meta) = cimd::validate(url, &raw) {
-            return Ok(Ok(to_client(meta)));
-        }
-    }
-
-    let mut init = RequestInit::new();
-    init.with_method(Method::Get)
-        .with_redirect(RequestRedirect::Manual);
-    let headers = Headers::new();
-    headers.set("accept", "application/json")?;
-    init.with_headers(headers);
-
-    let req = Request::new_with_init(url, &init)?;
-    let mut res = match Fetch::Request(req).send().await {
-        Ok(r) => r,
-        Err(e) => return Ok(Err(format!("could not fetch the metadata document: {e}"))),
-    };
-    if res.status_code() != 200 {
-        return Ok(Err(format!(
-            "the metadata document must answer 200; got {}",
-            res.status_code()
-        )));
-    }
-    let body = match res.text().await {
-        Ok(b) => b,
-        Err(e) => return Ok(Err(format!("could not read the metadata document: {e}"))),
-    };
-    let meta = match cimd::validate(url, &body) {
-        Ok(m) => m,
-        Err(e) => return Ok(Err(e)),
-    };
-    kv.put(&cache_key, body)?
-        .expiration_ttl(cimd::CACHE_TTL_SECS)
-        .execute()
-        .await?;
-    Ok(Ok(to_client(meta)))
-}
-
-fn to_client(meta: cimd::ClientMetadata) -> OAuthClient {
-    OAuthClient {
-        client_id: meta.client_id,
-        client_name: meta.client_name,
-        redirect_uris: meta.redirect_uris,
-    }
 }
 
 // ---- POST /register (RFC 7591) ----
@@ -321,10 +259,29 @@ pub async fn authorize(req: Request, env: Env) -> Result<Response> {
     let Some(redirect_uri) = q("redirect_uri") else {
         return oauth_error("invalid_request", "redirect_uri is required", 400);
     };
-    let client = match resolve_client(&env, &client_id).await? {
-        Ok(c) => c,
-        Err(why) => return oauth_error("invalid_client", &why, 400),
+    // A client that cannot be identified is never redirected back to: the
+    // person is told instead (CIMD §6.1).
+    let resolved = match clients::resolve(&env, &client_id).await? {
+        Resolution::Known(c) => c,
+        Resolution::Unavailable(why) => {
+            return page(
+                "The app could not be checked",
+                &format!(
+                "Styk could not read this app's details just now ({why}). Try again in a minute."
+            ),
+                503,
+            )
+        }
+        Resolution::Refused(why) => {
+            return page(
+                "Unknown app",
+                &format!("Styk cannot tell which app this is: {why}."),
+                400,
+            )
+        }
     };
+    let client = resolved.client.clone();
+    let iss = binding::origin(&env)?;
     // Until the redirect_uri is proven registered, errors must NOT be redirected
     // back to it — that would make Styk an open redirector.
     if !oauth::is_registered_redirect(&client.redirect_uris, &redirect_uri) {
@@ -335,6 +292,7 @@ pub async fn authorize(req: Request, env: Env) -> Result<Response> {
     if q("response_type").as_deref() != Some("code") {
         return redirect_oauth_error(
             &redirect_uri,
+            &iss,
             "unsupported_response_type",
             "only response_type=code is supported",
             state.as_deref(),
@@ -343,14 +301,25 @@ pub async fn authorize(req: Request, env: Env) -> Result<Response> {
     let Some(code_challenge) = q("code_challenge") else {
         return redirect_oauth_error(
             &redirect_uri,
+            &iss,
             "invalid_request",
             "PKCE is required: send code_challenge with S256",
             state.as_deref(),
         );
     };
+    if resolved.meta.as_ref().is_some_and(|m| !m.scope_ok) {
+        return redirect_oauth_error(
+            &redirect_uri,
+            &iss,
+            "invalid_scope",
+            "the client's metadata document does not allow the styk scope",
+            state.as_deref(),
+        );
+    }
     if q("code_challenge_method").as_deref() != Some("S256") {
         return redirect_oauth_error(
             &redirect_uri,
+            &iss,
             "invalid_request",
             "code_challenge_method must be S256",
             state.as_deref(),
@@ -371,6 +340,7 @@ pub async fn authorize(req: Request, env: Env) -> Result<Response> {
         user_id: None,
         user_label: None,
         browser_hash: Some(browser_hash),
+        display: Some(resolved.display.clone()),
     };
     put_flow(&env, &flow_id, &flow).await?;
 
@@ -382,6 +352,7 @@ pub async fn authorize(req: Request, env: Env) -> Result<Response> {
         &pages::sign_in(&pages::SignIn {
             flow_id: &flow_id,
             client_name: &flow.client_name,
+            client: &flow.display(),
             code: code.as_deref(),
             handle: &handle,
             invite_first: code.is_some(),
@@ -475,6 +446,7 @@ pub async fn authorize_invite(mut req: Request, env: Env) -> Result<Response> {
                 &pages::sign_in(&pages::SignIn {
                     flow_id: &flow_id,
                     client_name: &flow.client_name,
+                    client: &flow.display(),
                     code: Some(&code),
                     handle: &handle,
                     invite_first: true,
@@ -492,7 +464,7 @@ pub async fn authorize_invite(mut req: Request, env: Env) -> Result<Response> {
             400,
         );
     }
-    let mut res = finish(&d1, &flow, &agent_id, &agent_id).await?;
+    let mut res = finish(&env, &d1, &flow, &agent_id, &agent_id).await?;
     res.headers_mut()
         .append("set-cookie", &agent_join::forget_cookie())?;
     Ok(res)
@@ -501,6 +473,7 @@ pub async fn authorize_invite(mut req: Request, env: Env) -> Result<Response> {
 /// Issue the authorization code for `agent_id`, on behalf of `subject`, and
 /// send the browser back to the client with it.
 async fn finish(
+    env: &Env,
     d1: &worker::d1::D1Database,
     flow: &Flow,
     subject: &str,
@@ -529,6 +502,8 @@ async fn finish(
         if let Some(s) = &flow.state {
             q.append_pair("state", s);
         }
+        // RFC 9207, required by CIMD: the client can check who answered.
+        q.append_pair("iss", &binding::origin(env)?);
     }
     redirect(url.as_str())
 }
@@ -563,6 +538,7 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
     if let Some(err) = query_param(&req, "error") {
         return redirect_oauth_error(
             &flow.redirect_uri,
+            &binding::origin(&env)?,
             "access_denied",
             &format!("identity provider returned: {err}"),
             flow.state.as_deref(),
@@ -571,6 +547,7 @@ pub async fn idp_callback(req: Request, env: Env) -> Result<Response> {
     let Some(code) = query_param(&req, "code") else {
         return redirect_oauth_error(
             &flow.redirect_uri,
+            &binding::origin(&env)?,
             "server_error",
             "identity provider returned no code",
             flow.state.as_deref(),
@@ -825,6 +802,7 @@ async fn consent_form(
         &pages::consent(&pages::Consent {
             flow_id,
             client_name: &flow.client_name,
+            client: &flow.display(),
             destination: &destination,
             who: flow.user_label.as_deref().unwrap_or("your account"),
             operator_name: user.name.as_deref(),
@@ -917,6 +895,7 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
         take_flow(&env, &flow_id, true).await?;
         return redirect_oauth_error(
             &flow.redirect_uri,
+            &binding::origin(&env)?,
             "access_denied",
             "the user declined",
             flow.state.as_deref(),
@@ -938,7 +917,7 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
                 400,
             );
         }
-        return finish(&d1, &flow, &user_id, "").await;
+        return finish(&env, &d1, &flow, &user_id, "").await;
     }
     let workspaces = db::workspaces_of_user(&d1, &user_id).await?;
     let Some(workspace) = workspaces.into_iter().find(|o| o.slug == workspace_slug) else {
@@ -1063,12 +1042,13 @@ pub async fn consent_post(mut req: Request, env: Env) -> Result<Response> {
         );
     }
     db::set_last_workspace(&d1, &user_id, &workspace.id).await?;
-    finish(&d1, &flow, &user_id, &agent_id).await
+    finish(&env, &d1, &flow, &user_id, &agent_id).await
 }
 
 // ---- POST /token ----
 
 pub async fn token(mut req: Request, env: Env) -> Result<Response> {
+    let authorization = header(&req, "authorization");
     let Ok(form) = req.form_data().await else {
         return oauth_error(
             "invalid_request",
@@ -1081,13 +1061,35 @@ pub async fn token(mut req: Request, env: Env) -> Result<Response> {
         _ => String::new(),
     };
     let d1 = binding::db(&env)?;
+    let presented = client_auth::presented(
+        &get("client_assertion_type"),
+        &get("client_assertion"),
+        &get("client_secret"),
+        authorization.as_deref(),
+    );
+    // RFC 7523 lets an assertion stand in for client_id.
+    let claimed = match &presented {
+        client_auth::Presented::Assertion(a) => client_auth::parse(a)
+            .ok()
+            .and_then(|j| client_auth::claimed_client(&j).map(str::to_string)),
+        _ => None,
+    };
+    let mut client_id = get("client_id");
+    if client_id.is_empty() {
+        client_id = claimed.clone().unwrap_or_default();
+    } else if claimed.as_ref().is_some_and(|c| *c != client_id) {
+        return oauth_error(
+            "invalid_client",
+            "client_assertion is for another client",
+            401,
+        );
+    }
 
     match get("grant_type").as_str() {
         "authorization_code" => {
             let code = get("code");
             let verifier = get("code_verifier");
             let redirect_uri = get("redirect_uri");
-            let client_id = get("client_id");
             if code.is_empty() || verifier.is_empty() || client_id.is_empty() {
                 return oauth_error(
                     "invalid_request",
@@ -1095,6 +1097,12 @@ pub async fn token(mut req: Request, env: Env) -> Result<Response> {
                     400,
                 );
             }
+            // Authenticate before the code is spent, so a client that is
+            // briefly unreachable can retry with the same code.
+            let client = match authenticated(&env, &client_id, &presented).await? {
+                Ok(c) => c,
+                Err(res) => return Ok(res),
+            };
             let Some(stored) = db::consume_code(&d1, &sha256_hex(&code)).await? else {
                 return oauth_error("invalid_grant", "code is invalid, used or expired", 400);
             };
@@ -1117,18 +1125,42 @@ pub async fn token(mut req: Request, env: Env) -> Result<Response> {
                     // the user's other connections of this client alone.
                     grant_id: format!("g_{}", random_token(16)),
                 },
+                client.refresh(),
             )
             .await
         }
         "refresh_token" => {
             let refresh = get("refresh_token");
-            let client_id = get("client_id");
             if refresh.is_empty() {
                 return oauth_error("invalid_request", "refresh_token is required", 400);
             }
+            let hash = sha256_hex(&refresh);
+            // Whose token is it? Looked up without spending it, so the client
+            // can be authenticated (and its document re-checked) first.
+            let Some(owner) = db::find_token_owner(&d1, &hash).await? else {
+                return oauth_error("invalid_grant", "refresh token is invalid or expired", 400);
+            };
+            if !client_id.is_empty() && owner.client_id != client_id {
+                return oauth_error(
+                    "invalid_grant",
+                    "refresh token belongs to another client",
+                    400,
+                );
+            }
+            let client = match authenticated(&env, &owner.client_id, &presented).await? {
+                Ok(c) => c,
+                Err(res) => return Ok(res),
+            };
+            if !client.refresh() {
+                return oauth_error(
+                    "invalid_grant",
+                    "this client's metadata document no longer allows the refresh_token grant",
+                    400,
+                );
+            }
             // Rotation, with one replay allowed in a short grace window; a
             // replay after it revokes the connection.
-            let grant = match db::use_refresh_token(&d1, &sha256_hex(&refresh)).await? {
+            let grant = match db::use_refresh_token(&d1, &hash).await? {
                 db::RefreshUse::Mint(grant) => grant,
                 db::RefreshUse::Refuse | db::RefreshUse::Revoked => {
                     return oauth_error(
@@ -1138,14 +1170,7 @@ pub async fn token(mut req: Request, env: Env) -> Result<Response> {
                     );
                 }
             };
-            if !client_id.is_empty() && grant.client_id != client_id {
-                return oauth_error(
-                    "invalid_grant",
-                    "refresh token belongs to another client",
-                    400,
-                );
-            }
-            issue_tokens(&d1, &grant).await
+            issue_tokens(&d1, &grant, true).await
         }
         other => oauth_error(
             "unsupported_grant_type",
@@ -1155,26 +1180,59 @@ pub async fn token(mut req: Request, env: Env) -> Result<Response> {
     }
 }
 
-async fn issue_tokens(d1: &worker::d1::D1Database, grant: &db::Grant) -> Result<Response> {
+/// The token request's client, authenticated, or the response refusing it:
+/// 503 while its document cannot be fetched (nothing is revoked for that),
+/// 401 `invalid_client` otherwise.
+async fn authenticated(
+    env: &Env,
+    client_id: &str,
+    presented: &client_auth::Presented,
+) -> Result<std::result::Result<Box<clients::Client>, Response>> {
+    Ok(
+        match clients::authenticate(env, client_id, presented).await? {
+            Authenticated::Yes(c) => Ok(c),
+            Authenticated::Unavailable(why) => {
+                let mut res = oauth_error("temporarily_unavailable", &why, 503)?;
+                res.headers_mut().set("retry-after", "30")?;
+                Err(res)
+            }
+            Authenticated::No(why) => {
+                let mut res = oauth_error("invalid_client", &why, 401)?;
+                res.headers_mut()
+                    .set("www-authenticate", "Bearer error=\"invalid_client\"")?;
+                Err(res)
+            }
+        },
+    )
+}
+
+async fn issue_tokens(
+    d1: &worker::d1::D1Database,
+    grant: &db::Grant,
+    with_refresh: bool,
+) -> Result<Response> {
     let access = format!("styk_at_{}", random_token(32));
-    let refresh = format!("styk_rt_{}", random_token(32));
+    let refresh = with_refresh.then(|| format!("styk_rt_{}", random_token(32)));
     let t = db::now_secs();
     db::insert_tokens(
         d1,
         &sha256_hex(&access),
-        &sha256_hex(&refresh),
+        refresh.as_deref().map(sha256_hex).as_deref(),
         grant,
         t + ACCESS_TOKEN_TTL,
         t + REFRESH_TOKEN_TTL,
     )
     .await?;
-    json(&serde_json::json!({
+    let mut body = serde_json::json!({
         "access_token": access,
         "token_type": "Bearer",
         "expires_in": ACCESS_TOKEN_TTL,
-        "refresh_token": refresh,
         "scope": DEFAULT_SCOPE,
-    }))
+    });
+    if let Some(r) = refresh {
+        body["refresh_token"] = r.into();
+    }
+    json(&body)
 }
 
 // ---- POST /revoke (RFC 7009) ----

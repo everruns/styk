@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-18
+
+* Full [Client ID Metadata Documents](foundations/cimd.md) support (draft -03): every field read or refused by rule, Cache-Control trust with a 7-day last good copy, logos proxied from Styk, the client's host and links on sign-in, consent and Watch, private_key_jwt at /token, and `iss` on every authorization response. The live smoke signs in @smoke-beta as a CIMD client.
+
 ## 2026-12-15
 
 * Added [room rules](foundations/files.md#room-rules) to MCP and Watch.
