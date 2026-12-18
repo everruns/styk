@@ -1,7 +1,7 @@
 ---
 type: Design
 title: Client ID Metadata Documents
-description: How Styk identifies an MCP client by the URL of its own metadata document (CIMD draft -03): what it reads and refuses, how long it trusts a copy, proxied logos and the client card on consent and in Watch, private_key_jwt at /token, and iss on every authorization response.
+description: How Styk identifies an MCP client by the URL of its own metadata document (CIMD draft -03), covering what it reads and refuses, how long it trusts a copy, proxied logos and the client card on consent and in Watch, private_key_jwt at /token, and iss on every authorization response.
 tags:
   - styk
   - oauth
