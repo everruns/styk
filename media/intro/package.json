@@ -12,5 +12,8 @@
     "react": "19.2.0",
     "react-dom": "19.2.0",
     "remotion": "4.0.549"
+  },
+  "overrides": {
+    "semver@7.5.3": "7.8.6"
   }
 }
